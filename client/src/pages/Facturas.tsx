@@ -98,6 +98,7 @@ import {
   canRevertAccountedInvoices,
 } from "@shared/invoices";
 import { getInvoiceReceiptFiscalDifferences } from "@shared/invoice-receipt-fiscal";
+import { roundDecimalAmount } from "@shared/money";
 import { calculateInvoiceSettlement } from "@shared/invoice-settlement";
 import {
   ASSET_CONDITION_LABELS,
@@ -614,6 +615,7 @@ function DocumentAdjustmentPercentageRow({
   disabled,
   onPercentageChange,
   onAmountChange,
+  amountStep = "0.0001",
 }: {
   label: string;
   description: string;
@@ -624,6 +626,7 @@ function DocumentAdjustmentPercentageRow({
   disabled: boolean;
   onPercentageChange: (value: string) => void;
   onAmountChange: (value: string) => void;
+  amountStep?: string;
 }) {
   return (
     <div className="grid gap-3 rounded-lg border border-border/70 p-3 md:grid-cols-[minmax(220px,1fr)_150px_130px_150px] md:items-end">
@@ -674,7 +677,7 @@ function DocumentAdjustmentPercentageRow({
             type="number"
             min="0"
             max={baseAmount}
-            step="0.0001"
+            step={amountStep}
             inputMode="decimal"
             value={amount}
             disabled={disabled}
@@ -1733,6 +1736,7 @@ export default function Facturas() {
   const canLookupFiscalRange =
     selectedId !== null &&
     canEditInvoices &&
+    !detail?.qualityOnlyReversal &&
     (detail?.invoice.status === "borrador" ||
       detail?.invoice.status === "rechazada");
   const updateMutation = trpc.invoices.update.useMutation({
@@ -1987,6 +1991,18 @@ export default function Facturas() {
     },
     onError: error => toast.error(getFriendlyMutationError(error.message)),
   });
+  const saveReversalQuality =
+    trpc.invoices.setReversalQualityAmount.useMutation({
+      onSuccess: async (_result, { id }) => {
+        await Promise.all([
+          utils.invoices.getById.invalidate({ id }),
+          utils.invoices.listPage.invalidate(),
+          utils.treasury.invoiceAccountingQueue.invalidate(),
+        ]);
+        toast.success("Retención de calidad guardada");
+      },
+      onError: error => toast.error(getFriendlyMutationError(error.message)),
+    });
   const reversalMutation = trpc.invoices.revertToTreasury.useMutation({
     onSuccess: async result => {
       toast.success(
@@ -2360,6 +2376,17 @@ export default function Facturas() {
     0
   );
   const invoiceTotal = toNumber(detail?.invoice.total);
+  const qualityOnlyReversal = detail?.qualityOnlyReversal === true;
+  const qualityByPercentage =
+    documentAdjustmentDraft.qualityRetentionInputMode === "percentage";
+  const correctedQualityAmount = qualityByPercentage
+    ? roundDecimalAmount(
+        (toNumber(detail?.invoice.subtotal) *
+          Number(documentAdjustmentDraft.qualityRetentionPercent)) /
+          100,
+        2
+      )
+    : Number(documentAdjustmentDraft.qualityRetentionAmount);
   const documentBaseIsvAmount = getInvoiceBaseIsvAmount(detail?.items ?? []);
   const documentAdjustmentPreview = calculateInvoiceDocumentAdjustments({
     subtotal: detail?.invoice.subtotal,
@@ -2367,11 +2394,12 @@ export default function Facturas() {
     advanceAmortizationBaseAmount: detail?.contractualAmortization?.baseAmount,
     input: {
       qualityRetentionPercent:
-        documentAdjustmentDraft.qualityRetentionInputMode === "percentage"
+        qualityByPercentage && !qualityOnlyReversal
           ? documentAdjustmentDraft.qualityRetentionPercent
           : undefined,
-      qualityRetentionAmount:
-        documentAdjustmentDraft.qualityRetentionInputMode === "amount"
+      qualityRetentionAmount: qualityOnlyReversal
+        ? correctedQualityAmount
+        : documentAdjustmentDraft.qualityRetentionInputMode === "amount"
           ? documentAdjustmentDraft.qualityRetentionAmount
           : undefined,
       advanceAmortizationPercent:
@@ -2412,6 +2440,24 @@ export default function Facturas() {
   const otherRetentionTotal = documentAdjustmentPreview.otherRetentionTotal;
   const documentDiscountTotal = documentAdjustmentPreview.documentDiscountTotal;
   const storedDocumentAdjustments = detail?.documentAdjustments ?? [];
+  const storedQuality = getInvoiceDocumentAdjustment(
+    storedDocumentAdjustments,
+    "quality_retention"
+  );
+  const savedQualityAmount = Number(storedQuality?.amount ?? 0);
+  const qualityChanged = correctedQualityAmount !== savedQualityAmount;
+  const qualityLimit = Math.min(
+    toNumber(detail?.invoice.subtotal),
+    toNumber(detail?.invoice.netPayable) + savedQualityAmount
+  );
+  const qualityInput = qualityByPercentage
+    ? documentAdjustmentDraft.qualityRetentionPercent
+    : documentAdjustmentDraft.qualityRetentionAmount;
+  const validQualityInput =
+    /^\d+(?:\.\d{0,2})?$/.test(qualityInput) &&
+    (!qualityByPercentage || Number(qualityInput) <= 100) &&
+    correctedQualityAmount > 0 &&
+    correctedQualityAmount <= qualityLimit;
   const hasDocumentAdjustmentChanged = (
     adjustmentType: Parameters<typeof getInvoiceDocumentAdjustment>[1]
   ) => {
@@ -2441,10 +2487,12 @@ export default function Facturas() {
   };
   const documentAdjustmentsDirty =
     Boolean(detail?.invoice) &&
-    (hasDocumentAdjustmentChanged("quality_retention") ||
-      hasDocumentAdjustmentChanged("advance_amortization") ||
-      hasDocumentAdjustmentChanged("prompt_payment_discount") ||
-      hasDocumentAdjustmentChanged("tc_discount"));
+    (qualityOnlyReversal
+      ? qualityChanged
+      : hasDocumentAdjustmentChanged("quality_retention") ||
+        hasDocumentAdjustmentChanged("advance_amortization") ||
+        hasDocumentAdjustmentChanged("prompt_payment_discount") ||
+        hasDocumentAdjustmentChanged("tc_discount"));
   const withholdingBase = (detail?.items ?? [])
     .filter((item: any) => item.allowsTaxWithholding !== false)
     .reduce((sum: number, item: any) => sum + toNumber(item.subtotal), 0);
@@ -3134,15 +3182,36 @@ export default function Facturas() {
   const isAccounted = detail?.invoice.status === "registrada";
   const canRevertSelectedInvoice =
     isAccounted && canRevertAccountedInvoices(user);
+  const reverseForQuality =
+    detail?.qualityReversalAvailable === true &&
+    detail.contractualAmortization?.saved?.treatment === "contractual" &&
+    Number(detail.contractualAmortization.saved.amount) > 0 &&
+    !storedQuality &&
+    detail.advanceApplications.every(
+      a => a.applicationMode === "contractual"
+    ) &&
+    roundDecimalAmount(
+      detail.advanceApplications.reduce(
+        (sum, entry) => sum + Number(entry.amount),
+        0
+      ),
+      4
+    ) === Number(detail.contractualAmortization.saved.amount);
   const isVoided = detail?.invoice.status === "anulada";
-  const canEditSelectedInvoice = canEditInvoices && isDraft;
+  const canEditSelectedInvoice =
+    canEditInvoices && isDraft && !qualityOnlyReversal;
   const canEditRetentions = canEditSelectedInvoice && canRetainSelectedInvoice;
   const canEditDocumentAdjustments =
-    (canEditInvoices && isDraft) || (canAccountInvoices && isReviewed);
-  const canManageInvoiceAttachments = canReviewInvoices && isDraft;
+    !qualityOnlyReversal &&
+    ((canEditInvoices && isDraft) || (canAccountInvoices && isReviewed));
+  const canEditReversalQuality =
+    qualityOnlyReversal && isRejected && canEditInvoices;
+  const canManageInvoiceAttachments =
+    canReviewInvoices && isDraft && !qualityOnlyReversal;
   const canReviewSelectedInvoice = canReviewInvoices && isDraft;
   const canSubmitSelectedInvoice = canAccountInvoices && isReviewed;
   const canCorrectSelectedReceipt =
+    !qualityOnlyReversal &&
     canEditInvoices &&
     Boolean(detail?.receipt) &&
     !isAccounted &&
@@ -3902,6 +3971,20 @@ export default function Facturas() {
 
   const handleReviewInvoice = () => {
     if (!selectedId) return;
+    if (qualityOnlyReversal) {
+      if (
+        qualityChanged ||
+        !savedQualityAmount ||
+        saveReversalQuality.isPending
+      ) {
+        toast.error(
+          "Guarde la retención de calidad antes de enviar a revisión"
+        );
+        return;
+      }
+      reviewMutation.mutate({ id: selectedId });
+      return;
+    }
     if (documentAdjustmentsDirty) {
       toast.error(
         "Guarde las retenciones y descuentos por documento antes de registrar la factura"
@@ -4393,7 +4476,9 @@ export default function Facturas() {
                       }}
                     >
                       <RotateCcw className="mr-2 h-4 w-4" />
-                      Revertir a Tesorería
+                      {reverseForQuality
+                        ? "Revertir para corregir calidad"
+                        : "Revertir a Tesorería"}
                     </Button>
                   )}
                   {(Number(detail.invoice.retentionTotal) > 0 ||
@@ -4443,8 +4528,10 @@ export default function Facturas() {
                         reviewMutation.isPending ||
                         reviewSendConfirmed ||
                         documentAdjustmentsDirty ||
-                        attachmentState.isLoading ||
-                        attachmentState.count === 0
+                        (qualityOnlyReversal
+                          ? !savedQualityAmount || saveReversalQuality.isPending
+                          : attachmentState.isLoading ||
+                            attachmentState.count === 0)
                       }
                     >
                       {reviewSendConfirmed ? (
@@ -4546,12 +4633,20 @@ export default function Facturas() {
                 {detail.invoice.status === "pendiente_contabilizar" ? (
                   <Alert>
                     <AlertDescription>
-                      Factura pendiente de segunda validación en Tesorería. Allí
-                      se puede contabilizar definitivamente o rechazar para
-                      corregir y volver a revisión.
+                      {qualityOnlyReversal && !savedQualityAmount
+                        ? "En Tesorería, use Enviar a revisión para habilitar la captura de la retención de calidad."
+                        : "Factura pendiente de segunda validación en Tesorería. Allí se puede contabilizar definitivamente o rechazar para corregir y volver a revisión."}
                     </AlertDescription>
                   </Alert>
                 ) : null}
+                {qualityOnlyReversal && isRejected && (
+                  <Alert>
+                    <AlertDescription>
+                      Registre la retención de calidad en Retenciones y
+                      descuentos por documento y envíe la factura a revisión.
+                    </AlertDescription>
+                  </Alert>
+                )}
                 {isRejected && detail.invoice.rejectionComment ? (
                   <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-800">
                     <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -5408,6 +5503,9 @@ export default function Facturas() {
                 <Accordion
                   type="single"
                   collapsible
+                  defaultValue={
+                    canEditReversalQuality ? "document-adjustments" : undefined
+                  }
                   className="min-w-0 rounded-lg border border-border/70"
                 >
                   <AccordionItem
@@ -5475,7 +5573,12 @@ export default function Facturas() {
                           currencySymbol={getPurchaseCurrencySymbol(
                             selectedInvoiceCurrency
                           )}
-                          disabled={!canEditDocumentAdjustments}
+                          amountStep={qualityOnlyReversal ? "0.01" : "0.0001"}
+                          disabled={
+                            (!canEditDocumentAdjustments &&
+                              !canEditReversalQuality) ||
+                            saveReversalQuality.isPending
+                          }
                           onPercentageChange={value =>
                             updateDocumentAdjustmentDraft(current => ({
                               ...current,
@@ -5491,6 +5594,39 @@ export default function Facturas() {
                             }))
                           }
                         />
+                        {canEditReversalQuality && (
+                          <div className="space-y-2">
+                            {qualityInput && !validQualityInput && (
+                              <p
+                                role="alert"
+                                className="text-sm text-destructive"
+                              >
+                                Ingrese un porcentaje o monto positivo con hasta
+                                dos decimales. El monto máximo es{" "}
+                                {formatSelectedInvoiceCurrency(qualityLimit)}.
+                              </p>
+                            )}
+                            <Button
+                              type="button"
+                              disabled={
+                                !validQualityInput ||
+                                !qualityChanged ||
+                                saveReversalQuality.isPending
+                              }
+                              onClick={() =>
+                                saveReversalQuality.mutate({
+                                  id: detail.invoice.id,
+                                  amount: correctedQualityAmount,
+                                })
+                              }
+                            >
+                              <Save className="mr-2 h-4 w-4" />
+                              {saveReversalQuality.isPending
+                                ? "Guardando…"
+                                : "Guardar retención de calidad"}
+                            </Button>
+                          </div>
+                        )}
                         {isAccounted && qualityReleaseOverview?.adjustment ? (
                           <div className="rounded-lg border border-blue-200 bg-blue-50/60 p-3">
                             <div className="flex flex-wrap items-start justify-between gap-3">
@@ -6863,12 +6999,22 @@ export default function Facturas() {
                       key={entry.id}
                       className="mt-3 rounded-md border p-3 text-sm"
                     >
-                      <p className="font-medium">Revertida a Tesorería</p>
+                      <p className="font-medium">
+                        {entry.scope === "quality_only"
+                          ? "Revertida para corregir retención de calidad"
+                          : "Revertida a Tesorería"}
+                      </p>
                       <p className="text-muted-foreground">
                         {formatDateTimeLabel(entry.createdAt)} ·{" "}
                         {entry.actorName}
                       </p>
                       <p className="mt-1 break-words">{entry.reason}</p>
+                      {entry.qualityAmount != null && (
+                        <p className="mt-1">
+                          Retención de calidad registrada:{" "}
+                          {formatSelectedInvoiceCurrency(entry.qualityAmount)}
+                        </p>
+                      )}
                       {entry.originalAccountedAt && (
                         <p className="mt-1 text-muted-foreground">
                           Contabilización anterior:{" "}
@@ -6936,13 +7082,19 @@ export default function Facturas() {
           }}
         >
           <DialogHeader>
-            <DialogTitle>Revertir factura a Tesorería</DialogTitle>
+            <DialogTitle>
+              {reverseForQuality
+                ? "Revertir para corregir calidad"
+                : "Revertir factura a Tesorería"}
+            </DialogTitle>
             <DialogDescription>
               {detail?.invoice.invoiceDocumentNumber} volverá a estar pendiente
-              de contabilizar en Tesorería. Si tiene un comprobante de
-              retención, se anulará conservando su historial y soportes.
-              Tesorería podrá contabilizarla nuevamente o enviarla a revisión
-              para corregirla.
+              de contabilizar.
+              {reverseForQuality
+                ? " Tesorería deberá enviarla a revisión para registrar la retención de calidad. La factura conservará la amortización contractual aplicada."
+                : " Tesorería podrá contabilizarla nuevamente o enviarla a revisión para corregirla."}{" "}
+              Si tiene un comprobante de retención, se anulará conservando su
+              historial y soportes.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-2">
@@ -6978,6 +7130,7 @@ export default function Facturas() {
                   reversalMutation.mutate({
                     id: selectedId,
                     reason: reversalReason.trim(),
+                    scope: reverseForQuality ? "quality_only" : "standard",
                   });
               }}
             >

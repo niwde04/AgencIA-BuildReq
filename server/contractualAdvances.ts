@@ -107,8 +107,13 @@ export async function getContractualInvoiceContext(
   }>(
     executor,
     sql`
-    select coalesce((select sum(c.amount) from "invoiceContractualAmortizations" c join invoices i on i.id=c."invoiceId"
-      where c."purchaseOrderId"=${invoice.purchaseOrderId} and c."invoiceId"<>${invoiceId} and i.status in ('revisada','pendiente_contabilizar','registrada')),0)::text committed,
+    select coalesce((select sum(case when i.status='rechazada' then
+        (select sum(p.amount) from "purchaseOrderAdvanceApplications" p
+          where p."invoiceId"=i.id and p."applicationMode"=c.treatment)
+        else c.amount end)
+      from "invoiceContractualAmortizations" c join invoices i on i.id=c."invoiceId"
+      where c."purchaseOrderId"=${invoice.purchaseOrderId} and c."invoiceId"<>${invoiceId}
+        and i.status in ('revisada','pendiente_contabilizar','registrada','rechazada')),0)::text committed,
     coalesce((select sum(round(t."bankPaidAmount",2)) from "treasuryPaymentItems" t join "purchaseOrderAdvances" a on a.id=t."purchaseOrderAdvanceId"
       where a."purchaseOrderId"=${invoice.purchaseOrderId} and a."cancelledAt" is null and t."sourceType"='purchase_order_advance' and t.status='contabilizada'),0)::text covered,
     coalesce((select sum(p.amount) from "purchaseOrderAdvanceApplications" p join "purchaseOrderAdvances" a on a.id=p."purchaseOrderAdvanceId"

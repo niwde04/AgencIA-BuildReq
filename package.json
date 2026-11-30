@@ -33,6 +33,7 @@
     "test:contractual-advances:db": "tsx scripts/test-contractual-advances-db.ts",
     "db:migrate-retention-documents": "tsx scripts/migrate-retention-documents.ts",
     "db:migrate-invoice-reversals": "tsx scripts/migrate-invoice-reversals.ts",
+    "db:migrate-invoice-quality-reversal": "tsx scripts/migrate-invoice-reversals.ts --quality",
     "db:migrate-treasury-payment-reversals": "tsx scripts/migrate-treasury-payment-reversals.ts",
     "test:treasury-payment-reversals:db": "tsx scripts/test-treasury-payment-reversals-db.ts",
     "db:migrate-retention-print": "tsx scripts/migrate-retention-print.ts",

@@ -844,6 +844,371 @@ suite(
         await reversals.revertInvoiceToTreasury(1, 2, "Corregir factura")
       ).toMatchObject({ voidedRetentionCount: 1 });
     });
+    describe("quality-only reversal of a fully consumed contractual advance", () => {
+      const reason = "Agregar la retención de calidad omitida";
+      const invoiceId = 7104;
+      const orderId = 9700;
+      const actorId = 2;
+      const quality = 330.77;
+
+      async function startCorrection() {
+        return reversals.revertInvoiceToTreasury(
+          invoiceId,
+          actorId,
+          reason,
+          "quality_only"
+        );
+      }
+
+      async function advanceLedger() {
+        return (
+          await client.query(
+            `select p.id,p."invoiceId",p."purchaseOrderAdvanceId",p."applicationMode",
+                  p.amount,p."invoiceDocumentAdjustmentId",p."appliedAt",
+                  c.amount as committed,d.amount as deduction
+           from "purchaseOrderAdvanceApplications" p
+           join "invoiceContractualAmortizations" c on c."invoiceId"=p."invoiceId"
+           join "invoiceDocumentAdjustments" d on d.id=p."invoiceDocumentAdjustmentId"
+           where c."purchaseOrderId"=$1 order by p."invoiceId"`,
+            [orderId]
+          )
+        ).rows;
+      }
+
+      beforeEach(async () => {
+        for (const migrationFile of [
+          "20260930_contractual_advances.sql",
+          "20261005223104_legacy_manual_advances.sql",
+          "20261130000000_invoice_quality_reversal.sql",
+          "20261130000000_invoice_quality_reversal.sql",
+        ]) {
+          await client.query(
+            readFileSync(
+              new URL(`../drizzle/${migrationFile}`, import.meta.url),
+              "utf8"
+            )
+          );
+        }
+        await client.query(`
+          insert into "purchaseOrders"(id,"orderNumber","projectId","supplierId","createdById","appliesContract")
+          values (9700,'OC-CALIDAD',1,1,1,true);
+          insert into "purchaseOrderAdvances"(id,"advanceNumber","purchaseOrderId","projectId","supplierId",currency,
+            "requestedAmount","requestedPaymentDate","createdById","applicationMode","amortizationMode","amortizationValue","amortizationBase")
+          values(7201,'ANT-CALIDAD',9700,1,1,'HNL',1897.19,current_date,1,'contractual','percentage',20,'subtotal');
+          insert into "treasuryPaymentBatches"(id,"batchNumber","projectId",currency,"requestedPaymentDate","createdById","paymentKind",status)
+          values(7301,'TES-ANTICIPO',1,'HNL',current_date,1,'purchase_order_advance','cerrado'),
+                (7302,'TES-FACTURA-ANULADO',1,'HNL',current_date,1,'invoice','anulado');
+          insert into "treasuryPaymentItems"("batchId","sourceType","purchaseOrderAdvanceId","supplierId","supplierCode","supplierName",
+            "invoiceDocumentNumber",currency,"invoiceNetPayable","requestedAmount","bankPaidAmount",status,"activeReservation","accountedAt")
+          values(7301,'purchase_order_advance',7201,1,'S1','Proveedor Uno','ANT-CALIDAD','HNL',1897.19,1897.19,1897.19,'contabilizada',false,now());
+          insert into receipts(id,"receiptNumber","sourceType","sourceId","projectId","receivedById")
+          select id,'REC-CALIDAD-'||id,'purchase_order',9700,1,1 from unnest(array[7101,7102,7103,7104,7105]) id;
+          insert into invoices(id,"invoiceDocumentNumber","receiptId","purchaseOrderId","projectId","supplierId",status,
+            "postingDate","receiptDate","emissionDeadline",subtotal,total,"otherRetentionTotal","netPayable")
+          select id,'FT-CALIDAD-'||id,id,9700,1,1,'pendiente_contabilizar',now(),now(),now()+interval '1 year',
+                 subtotal,subtotal,amount,subtotal-amount
+          from (values(7101,3510.20,702.04),(7102,2701.75,540.35),(7103,1856.55,371.31),
+                      (7104,6615.37,283.49),(7105,200.00,0)) f(id,subtotal,amount);
+          update invoices set "isFiscalDocument"=true,cai='111111-222222-333333-444444-555555-66',
+            "invoiceNumber"='000-001-01-00007104',"documentRangeStart"='000-001-01-00007100',
+            "documentRangeEnd"='000-001-01-00007199',"documentDate"=current_date,"documentDueDate"=current_date where id=7104;
+          insert into "receiptItems"(id,"receiptId","itemName","quantityExpected","quantityReceived","warehouseId")
+          values(7104,7104,'Planilla de prueba',1,1,1);
+          insert into "invoiceItems"("invoiceId","receiptItemId","itemName",quantity,"unitPrice",subtotal,"taxAmount",total)
+          values(7104,7104,'Planilla de prueba',1,6615.37,6615.37,0,6615.37);
+          insert into attachments(id,"entityType","entityId","fileName","fileKey","fileUrl","mimeType","fileSize","uploadedById")
+          values(7104,'invoice',7104,'factura.pdf','test/factura-7104','/factura-7104.pdf','application/pdf',20,1),
+                (7105,'supplier',1,'cpc.pdf','test/cpc-7105','/cpc-7105.pdf','application/pdf',20,1);
+          insert into "supplierDocumentTypes"(code,name) values('constancia_pagos_a_cuenta','CPC de prueba') on conflict(code) do nothing;
+          insert into "supplierDocuments"("supplierId","documentTypeId","attachmentId","documentDate","expirationDate","createdById")
+          select 1,id,7105,current_date-1,current_date+30,1 from "supplierDocumentTypes" where code='constancia_pagos_a_cuenta';
+          insert into "invoiceDocumentAdjustments"("invoiceId","adjustmentType","inputMode",percentage,"baseAmount",amount)
+          select id,'advance_amortization','amount',round("otherRetentionTotal"*100/subtotal,8),subtotal,"otherRetentionTotal"
+          from invoices where "purchaseOrderId"=9700 and "otherRetentionTotal">0;
+          insert into "invoiceContractualAmortizations"("invoiceId","purchaseOrderId","invoiceDocumentAdjustmentId","inputMode","inputValue",
+            "baseKind","baseAmount","proposedAmount",amount,"updatedById")
+          select d."invoiceId",9700,d.id,'amount',d.amount,'subtotal',d."baseAmount",d.amount,d.amount,1
+          from "invoiceDocumentAdjustments" d join invoices i on i.id=d."invoiceId" where i."purchaseOrderId"=9700;
+          insert into "treasuryPaymentItems"("batchId","sourceType","invoiceId","supplierId","supplierCode","supplierName",
+             "invoiceDocumentNumber",currency,"invoiceNetPayable","requestedAmount",status,"activeReservation")
+          values (7302,'invoice',7104,1,'S1','Proveedor Uno','FT-CALIDAD-7104','HNL',6331.88,6331.88,'aprobada',false)
+        `);
+        for (const id of [7101, 7102, 7103, 7104]) await account(id);
+      });
+
+      it("returns through Treasury, saves quality exactly once and re-accounts at L6,001.11 without reallocating any advance", async () => {
+        const ledger = await advanceLedger();
+        expect(ledger.map(row => Number(row.amount))).toEqual([
+          702.04, 540.35, 371.31, 283.49,
+        ]);
+        expect(ledger.at(-1)).toMatchObject({
+          amount: "283.4900",
+          committed: "283.4900",
+          deduction: "283.4900",
+        });
+        await expect(
+          reversals.revertInvoiceToTreasury(invoiceId, actorId, reason)
+        ).rejects.toThrow(/amortización/);
+        const { appRouter } = await import("./routers");
+        const user = (
+          await client.query("select * from users where id=$1", [actorId])
+        ).rows[0];
+        const { invoices: api } = appRouter.createCaller({
+          user,
+          req: { headers: {} },
+          res: {},
+        } as any);
+        const data = await api.getById({ id: invoiceId });
+        expect(data.accountPaymentCertificate?.status).toBe("vigente");
+        expect(data.invoice.isFiscalDocument).toBe(true);
+        const start = () =>
+          api.revertToTreasury({
+            id: invoiceId,
+            reason,
+            scope: "quality_only",
+          });
+        const attempts = await Promise.allSettled([start(), start()]);
+        const successful = attempts.filter(
+          attempt => attempt.status === "fulfilled"
+        );
+        if (successful.length === 0 && attempts[0].status === "rejected")
+          throw attempts[0].reason;
+        expect(successful).toHaveLength(1);
+        await api.reject({
+          id: invoiceId,
+          rejectionComment: reason,
+          stage: "treasury",
+        });
+        await expect(api.review({ id: invoiceId })).rejects.toThrow(
+          /retención de calidad/
+        );
+        const { getContractualInvoiceContext } = await import(
+          "./contractualAdvances"
+        );
+        const later = await getContractualInvoiceContext(
+          (await db.getDb())!,
+          7105
+        );
+        expect(later?.remainingAmount).toBe(0);
+        expect(later?.amount).toBe(0);
+
+        await Promise.all([
+          api.setReversalQualityAmount({ id: invoiceId, amount: quality }),
+          api.setReversalQualityAmount({ id: invoiceId, amount: quality }),
+        ]);
+        await api.review({ id: invoiceId });
+        await api.submitForAccounting({ id: invoiceId });
+        await expect(
+          client.query(`update "treasuryPaymentBatches" set status='borrador' where id=7302;
+            update "treasuryPaymentItems" set "activeReservation"=true where "batchId"=7302`)
+        ).rejects.toThrow();
+        const reservation =
+          await client.query(`select b.status, t."activeReservation"
+          from "treasuryPaymentItems" t join "treasuryPaymentBatches" b on b.id=t."batchId" where b.id=7302`);
+        expect(reservation.rows).toEqual([
+          { status: "anulado", activeReservation: false },
+        ]);
+        await api.account({ id: invoiceId });
+        await expect(api.account({ id: invoiceId })).rejects.toThrow();
+        expect(await advanceLedger()).toEqual(ledger);
+        expect(
+          (
+            await client.query(
+              `select status,"otherRetentionTotal","netPayable",
+                  private.invoice_quality_reversal_active(id) as active
+           from invoices where id=$1`,
+              [invoiceId]
+            )
+          ).rows
+        ).toEqual([
+          {
+            status: "registrada",
+            otherRetentionTotal: "614.2600",
+            netPayable: "6001.1100",
+            active: false,
+          },
+        ]);
+        expect(
+          (
+            await client.query(
+              `select amount,"baseAmount" from "invoiceDocumentAdjustments"
+           where "invoiceId"=$1 and "adjustmentType"='quality_retention'`,
+              [invoiceId]
+            )
+          ).rows
+        ).toEqual([{ amount: "330.7700", baseAmount: "6615.3700" }]);
+        const { listEligibleTreasuryInvoices } = await import("./treasury");
+        const eligible = await listEligibleTreasuryInvoices({
+          projectId: 1,
+          currency: "HNL",
+        });
+        expect(
+          eligible.find(row => row.invoice.id === invoiceId)?.money
+            .availableAmount
+        ).toBe(6001.11);
+        const { getQualityRetentionOverview } = await import(
+          "./qualityRetentionReleases"
+        );
+        expect(
+          (await getQualityRetentionOverview(invoiceId)).summary
+        ).toMatchObject({
+          originalAmount: quality,
+          availableAmount: quality,
+          paidAmount: 0,
+        });
+        const audit = await client.query(
+          `select c.actor_id, c.previous_amount, c.amount from private.invoice_quality_corrections c
+           join "invoiceAccountingReversals" r on r.id=c.reversal_id where r."invoiceId"=$1`,
+          [invoiceId]
+        );
+        expect(audit.rows).toEqual([
+          { actor_id: actorId, previous_amount: "0.00", amount: "330.77" },
+        ]);
+        expect(
+          await reversals.getInvoiceReversalHistory(invoiceId)
+        ).toHaveLength(1);
+      });
+
+      it("keeps quality correction closed to direct advances, reservations, and executed bank payments", async () => {
+        await client.query(
+          `update "invoiceContractualAmortizations" set "baseAmount"=6616.37 where "invoiceId"=$1`,
+          [invoiceId]
+        );
+        await expect(startCorrection()).rejects.toThrow();
+        expect(
+          await reversals.getInvoiceReversalHistory(invoiceId)
+        ).toHaveLength(0);
+        await client.query(
+          `update "invoiceContractualAmortizations" set "baseAmount"=6615.37 where "invoiceId"=$1`,
+          [invoiceId]
+        );
+        await client.query(`update "treasuryPaymentBatches" set status='borrador' where id=7302;
+          update "treasuryPaymentItems" set "activeReservation"=true where "batchId"=7302`);
+        await expect(startCorrection()).rejects.toThrow();
+        await client.query(
+          `update "treasuryPaymentItems" set status='pagada',"bankPaidAmount"=5,"activeReservation"=false where "batchId"=7302`
+        );
+        await expect(startCorrection()).rejects.toThrow();
+        await client.query(`update "treasuryPaymentItems" set status='aprobada',"bankPaidAmount"=null where "batchId"=7302;
+          update "treasuryPaymentBatches" set status='anulado' where id=7302;
+          insert into "purchaseOrderAdvances"(id,"advanceNumber","purchaseOrderId","projectId","supplierId",currency,"requestedAmount","requestedPaymentDate","createdById")
+          values (7202,'ANT-DIRECTO',9700,1,1,'HNL',10,current_date,1);
+          insert into "purchaseOrderAdvanceApplications"("invoiceId","purchaseOrderAdvanceId","appliedById",amount)
+          values(7104,7202,1,10)`);
+        await expect(startCorrection()).rejects.toThrow();
+        expect(
+          (
+            await client.query("select status from invoices where id=$1", [
+              invoiceId,
+            ])
+          ).rows[0].status
+        ).toBe("registrada");
+        expect(
+          await reversals.getInvoiceReversalHistory(invoiceId)
+        ).toHaveLength(0);
+      });
+
+      it("protects all other document fields and rejects an invalid quality amount without changing balances", async () => {
+        await expect(
+          reversals.revertInvoiceToTreasury(
+            invoiceId,
+            1,
+            reason,
+            "quality_only"
+          )
+        ).rejects.toThrow();
+        await startCorrection();
+        await expect(
+          db.accountInvoice({ id: invoiceId, accountedById: actorId })
+        ).rejects.toThrow();
+        await db.rejectInvoiceFromAccounting({
+          id: invoiceId,
+          rejectedById: actorId,
+          rejectionComment: reason,
+          expectedStatus: "pendiente_contabilizar",
+        });
+        await expect(
+          client.query("update invoices set subtotal=10000 where id=$1", [
+            invoiceId,
+          ])
+        ).rejects.toThrow();
+        await expect(
+          client.query(
+            `update "invoiceDocumentAdjustments" set amount=1 where "invoiceId"=$1 and "adjustmentType"='advance_amortization'`,
+            [invoiceId]
+          )
+        ).rejects.toThrow();
+        await expect(
+          client.query(
+            `update "purchaseOrderAdvanceApplications" set amount=1 where "invoiceId"=$1`,
+            [invoiceId]
+          )
+        ).rejects.toThrow();
+        await client.query(`insert into users(id,"openId",name,"isActive",role,"buildreqRole")
+          values(9,'inactive-quality','Inactive admin',false,'admin',null),
+                (10,'unassigned-quality','Unassigned project administrator',true,'user','administrador_proyecto')`);
+        for (const unauthorizedId of [9, 10]) {
+          await expect(
+            reversals.setReversalQualityAmount(
+              invoiceId,
+              unauthorizedId,
+              quality
+            )
+          ).rejects.toThrow();
+        }
+        const grants = await client.query(`select rolname,
+          has_function_privilege(rolname,'private.set_invoice_quality_reversal_amount(integer,integer,numeric)','execute') as can_save,
+          has_function_privilege(rolname,'private.revert_accounted_invoice(integer,integer,text,text)','execute') as can_revert,
+          has_table_privilege(rolname,'private.invoice_quality_corrections','insert') as can_write_audit
+          from pg_roles where rolname in ('anon','authenticated') order by rolname`);
+        expect(grants.rows).toEqual(
+          ["anon", "authenticated"].map(rolname => ({
+            rolname,
+            can_save: false,
+            can_revert: false,
+            can_write_audit: false,
+          }))
+        );
+        await client.query(`create function private.test_quality_save_failure() returns trigger language plpgsql as $body$
+          begin raise exception 'injected update failure'; end $body$;
+          create trigger test_quality_save_failure before update of "netPayable" on invoices
+          for each row execute function private.test_quality_save_failure()`);
+        try {
+          await expect(
+            reversals.setReversalQualityAmount(invoiceId, actorId, quality)
+          ).rejects.toThrow();
+          expect(
+            (
+              await client.query(
+                `select (select count(*)::int from private.invoice_quality_corrections) audit,
+                    (select count(*)::int from "invoiceDocumentAdjustments" where "invoiceId"=$1 and "adjustmentType"='quality_retention') quality`,
+                [invoiceId]
+              )
+            ).rows
+          ).toEqual([{ audit: 0, quality: 0 }]);
+        } finally {
+          await client.query(
+            "drop trigger test_quality_save_failure on invoices; drop function private.test_quality_save_failure()"
+          );
+        }
+        for (const invalid of [0, 330.771, 6331.89]) {
+          await expect(
+            reversals.setReversalQualityAmount(invoiceId, actorId, invalid)
+          ).rejects.toThrow();
+        }
+        expect(
+          (
+            await client.query(
+              `select "netPayable","otherRetentionTotal" from invoices where id=$1`,
+              [invoiceId]
+            )
+          ).rows[0]
+        ).toEqual({
+          netPayable: "6331.8800",
+          otherRetentionTotal: "283.4900",
+        });
+      });
+    });
     it("blocks applied advances", async () => {
       await account();
       await client.query(`INSERT INTO "purchaseOrderAdvances"(id,"advanceNumber","purchaseOrderId","projectId","supplierId",currency,"requestedAmount","requestedPaymentDate","createdById") VALUES(1,'ANT-REV',1,1,1,'HNL',100,current_date,1);

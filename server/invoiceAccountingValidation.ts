@@ -7,6 +7,32 @@ import type { getInvoiceById } from "./db";
 
 type InvoiceDetail = NonNullable<Awaited<ReturnType<typeof getInvoiceById>>>;
 
+export function assertUnrestrictedInvoiceEdit(detail: InvoiceDetail) {
+  if (detail.qualityOnlyReversal) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message:
+        "Esta factura está abierta únicamente para registrar la retención de calidad.",
+    });
+  }
+}
+
+export function assertReversalQualityRecorded(detail: InvoiceDetail) {
+  if (
+    detail.qualityOnlyReversal &&
+    !detail.documentAdjustments.some(
+      row =>
+        row.adjustmentType === "quality_retention" && Number(row.amount) > 0
+    )
+  ) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message:
+        "Envíe la factura a revisión y registre la retención de calidad antes de continuar.",
+    });
+  }
+}
+
 export function assertInvoicePendingAccounting(detail: InvoiceDetail) {
   if (detail.invoice.status !== "pendiente_contabilizar") {
     throw new TRPCError({

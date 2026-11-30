@@ -1,5 +1,6 @@
 import { assertContractualInvoiceReady, getContractualInvoiceContext, getInvoiceAdvanceReconciliationMap, lockInvoiceAdvanceOrder, prepareContractualAmortization, saveContractualSnapshot } from "./contractualAdvances";
 import { enrollNewInvoiceSettlement, getInvoiceSettlementMap } from "./invoiceSettlement";
+import { hasInvoiceQualityReversal } from "./invoiceReversals";
 import { TRPCError } from "@trpc/server";
 import {
   omitUserProfileFields,
@@ -15818,9 +15819,13 @@ export async function getInvoiceById(id: number) {
   if (!db) return undefined;
   const voidedByUsers = alias(users, "invoice_voided_by_users");
   const invoiceCreatedByUsers = alias(users, "invoice_detail_created_by_users");
+  const qualityReversalAvailable = await hasInvoiceQualityReversal(db);
 
   const rows = await db
     .select({
+      qualityOnlyReversal: qualityReversalAvailable
+        ? sql<boolean>`private.invoice_quality_reversal_active(${invoices.id})`
+        : sql<boolean>`false`,
       invoice: invoices,
       receipt: receipts,
       purchaseOrder: purchaseOrders,
@@ -16015,6 +16020,7 @@ export async function getInvoiceById(id: number) {
   return {
     ...rows[0],
     settlement,
+    qualityReversalAvailable,
     settlementNetPayable: settlement.amount.toFixed(2),
     items: itemsWithFixedAssetArticles,
     contractualAmortization: await getContractualInvoiceContext(db, id),
@@ -16321,11 +16327,18 @@ export async function reviewInvoice(id: number, reviewedById: number) {
   if (!db) throw new Error("DB not available");
 
   const now = new Date();
+  const qualityReversalAvailable = await hasInvoiceQualityReversal(db);
   return db.transaction(async tx => {
     await lockInvoiceAdvanceOrder(tx, id);
-    await tx.execute(sql`select id from invoices where id=${id} for update`);
+    const correction = await tx.execute(sql`
+      select ${qualityReversalAvailable ? sql`private.invoice_quality_reversal_active(id)` : sql`false`} as active
+      from invoices where id=${id} for update
+    `);
     await assertContractualInvoiceReady(tx, id);
-    await tx.execute(buildDraftInvoiceItemTaxWithholdingSync(id));
+    // The original accounting froze the tax treatment on these lines.
+    if (!correction.rows[0]?.active) {
+      await tx.execute(buildDraftInvoiceItemTaxWithholdingSync(id));
+    }
 
     const [updated] = await tx
       .update(invoices)
@@ -16405,6 +16418,7 @@ export async function accountInvoice(params: {
 }) {
   const db = await getDb();
   if (!db) throw new Error("DB not available");
+  const qualityReversalAvailable = await hasInvoiceQualityReversal(db);
 
   return db.transaction(async tx => {
     await lockInvoiceAdvanceOrder(tx, params.id);
@@ -16412,7 +16426,12 @@ export async function accountInvoice(params: {
     await assertContractualInvoiceReady(tx, params.id);
     const now = new Date();
     const [currentInvoice] = await tx
-      .select({ purchaseOrderId: invoices.purchaseOrderId })
+      .select({
+        purchaseOrderId: invoices.purchaseOrderId,
+        qualityOnlyReversal: qualityReversalAvailable
+          ? sql<boolean>`private.invoice_quality_reversal_active(${invoices.id})`
+          : sql<boolean>`false`,
+      })
       .from(invoices)
       .where(eq(invoices.id, params.id))
       .limit(1);
@@ -16451,6 +16470,8 @@ export async function accountInvoice(params: {
       );
     const { createInvoiceRetentionDocument } = await import("./retentionDocuments");
     await createInvoiceRetentionDocument(tx, updated.id);
+    // The fully applied advance was retained throughout this correction.
+    if (currentInvoice?.qualityOnlyReversal) return updated;
     const { applyAvailableAdvancesForPurchaseOrder } = await import(
       "./purchaseOrderAdvances"
     );

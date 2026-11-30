@@ -6,6 +6,7 @@ import {
   router,
 } from "../_core/trpc";
 import * as db from "../db";
+import { assertUnrestrictedInvoiceEdit } from "../invoiceAccountingValidation";
 import { storageDelete, storageGet, storagePut } from "../storage";
 import { canAccessProject } from "../projectAccess";
 import {
@@ -353,6 +354,7 @@ async function assertInvoiceAttachmentAccess(
         message: "No tiene permisos para administrar adjuntos de facturas",
       });
     }
+    assertUnrestrictedInvoiceEdit(detail);
     if (
       detail.invoice.status !== "borrador" &&
       detail.invoice.status !== "rechazada"

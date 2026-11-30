@@ -75,7 +75,12 @@ describe("invoice reversal authorization", () => {
         actorId: 999,
       } as any)
     ).toEqual(result);
-    expect(write).toHaveBeenCalledWith(1884, 193, "Corregir factura");
+    expect(write).toHaveBeenCalledWith(
+      1884,
+      193,
+      "Corregir factura",
+      undefined
+    );
     expect(
       canRevertAccountedInvoices({
         ...authorized,
@@ -93,6 +98,93 @@ describe("invoice reversal authorization", () => {
       })
     ).rejects.toMatchObject({ code: "NOT_FOUND" });
     expect(write).not.toHaveBeenCalled();
+  });
+  it("passes the explicit quality-only scope and the signed-in actor", async () => {
+    vi.spyOn(db, "getInvoiceById").mockResolvedValue({
+      invoice: { id: 7104, projectId: 22, status: "registrada", isFiscalDocument: false },
+      qualityReversalAvailable: true,
+    } as any);
+    vi.spyOn(db, "getAttachmentsByEntity").mockResolvedValue([{ id: 1 }] as any);
+    const write = vi
+      .spyOn(reversals, "revertInvoiceToTreasury")
+      .mockResolvedValue({
+        id: 7104,
+        status: "pendiente_contabilizar",
+        reversalId: 12,
+        voidedRetentionCount: 0,
+      });
+    await caller(authorized).invoices.revertToTreasury({
+      id: 7104,
+      reason: "Agregar calidad omitida",
+      scope: "quality_only",
+    });
+    expect(write).toHaveBeenCalledWith(
+      7104,
+      193,
+      "Agregar calidad omitida",
+      "quality_only"
+    );
+  });
+  it("only lets the project's editor save a cent-rounded quality amount in review", async () => {
+    const detail = {
+      invoice: { projectId: 22, status: "rechazada" },
+      qualityOnlyReversal: true,
+    };
+    const read = vi
+      .spyOn(db, "getInvoiceById")
+      .mockResolvedValue(detail as any);
+    const write = vi
+      .spyOn(reversals, "setReversalQualityAmount")
+      .mockResolvedValue({ id: 7104 });
+    const editor = {
+      id: 87,
+      role: "user",
+      buildreqRole: "administrador_proyecto",
+      assignedProjectId: 22,
+    };
+    const correction = { id: 7104, amount: 330.77 };
+    await expect(
+      caller({
+        ...editor,
+        assignedProjectId: 5,
+      }).invoices.setReversalQualityAmount(correction)
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(
+      caller(editor).invoices.setReversalQualityAmount({
+        ...correction,
+        amount: 330.775,
+      })
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    read.mockResolvedValueOnce({
+      ...detail,
+      qualityOnlyReversal: false,
+    } as any);
+    await expect(
+      caller(editor).invoices.setReversalQualityAmount(correction)
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(write).not.toHaveBeenCalled();
+    await caller(editor).invoices.setReversalQualityAmount(correction);
+    expect(write).toHaveBeenCalledWith(7104, editor.id, correction.amount);
+  });
+  it("allows Treasury to send an uncorrected invoice to review but blocks immediate accounting", async () => {
+    vi.spyOn(db, "getInvoiceById").mockResolvedValue({
+      invoice: { id: 7104, projectId: 22, status: "pendiente_contabilizar" },
+      qualityOnlyReversal: true,
+      documentAdjustments: [],
+    } as any);
+    vi.spyOn(db, "rejectInvoiceFromAccounting").mockResolvedValue({
+      id: 7104,
+    } as any);
+    const account = vi.spyOn(db, "accountInvoice");
+    await expect(
+      caller(authorized).invoices.account({ id: 7104 })
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await caller(authorized).invoices.reject({
+      id: 7104,
+      rejectionComment: "Registrar la calidad",
+      stage: "treasury",
+    });
+    expect(account).not.toHaveBeenCalled();
   });
   it("does not reveal reversal history outside the caller's project", async () => {
     vi.spyOn(db, "getInvoiceById").mockResolvedValue({

@@ -118,6 +118,18 @@ export function InvoiceAccountingQueue({
     pageSize: PAGE_SIZE,
   });
   const projects = trpc.projects.list.useQuery();
+  const accountingDetail = trpc.invoices.getById.useQuery(
+    { id: decision?.row.id ?? 0 },
+    { enabled: decision?.action === "account" }
+  );
+  const needsQualityReview =
+    decision?.action === "account" &&
+    accountingDetail.data?.qualityOnlyReversal &&
+    !accountingDetail.data.documentAdjustments.some(
+      adjustment =>
+        adjustment.adjustmentType === "quality_retention" &&
+        Number(adjustment.amount) > 0
+    );
   const invalidate = async () => {
     await Promise.all([
       utils.invoices.invalidate(),
@@ -157,7 +169,7 @@ export function InvoiceAccountingQueue({
     setComment(action === "account" ? (row.accountingComment ?? "") : "");
   };
   const confirm = () => {
-    if (!decision || busy) return;
+    if (!decision || busy || needsQualityReview) return;
     if (decision.action === "reject") {
       if (comment.trim().length < 5) {
         toast.error("Escribe un motivo de al menos 5 caracteres");
@@ -716,9 +728,11 @@ export function InvoiceAccountingQueue({
                 : "Enviar factura a revisión"}
             </DialogTitle>
             <DialogDescription>
-              {decision?.action === "account"
-                ? "La contabilización registra la factura, crea su comprobante si tiene retenciones fiscales y aplica los anticipos disponibles. Los datos documentales quedan cerrados."
-                : "La factura volverá a Facturas para corregirla, enviarla a revisión y pasar nuevamente por ambas validaciones."}
+              {needsQualityReview
+                ? "Envíe la factura a revisión para registrar la retención de calidad antes de contabilizar."
+                : decision?.action === "account"
+                  ? "La contabilización registra la factura, crea su comprobante si tiene retenciones fiscales y aplica los anticipos disponibles. Los datos documentales quedan cerrados."
+                  : "La factura volverá a Facturas para corregirla, enviarla a revisión y pasar nuevamente por ambas validaciones."}
             </DialogDescription>
           </DialogHeader>
           {decision && (
@@ -738,21 +752,23 @@ export function InvoiceAccountingQueue({
                   </strong>
                 </p>
               </div>
-              <div className="space-y-2">
-                <Label htmlFor="accounting-comment">
-                  {decision.action === "account"
-                    ? "Comentario (opcional)"
-                    : "Motivo de devolución a revisión *"}
-                </Label>
-                <Textarea
-                  id="accounting-comment"
-                  value={comment}
-                  onChange={event => setComment(event.target.value)}
-                  maxLength={2000}
-                  rows={4}
-                  disabled={busy}
-                />
-              </div>
+              {!needsQualityReview && (
+                <div className="space-y-2">
+                  <Label htmlFor="accounting-comment">
+                    {decision.action === "account"
+                      ? "Comentario (opcional)"
+                      : "Motivo de devolución a revisión *"}
+                  </Label>
+                  <Textarea
+                    id="accounting-comment"
+                    value={comment}
+                    onChange={event => setComment(event.target.value)}
+                    maxLength={2000}
+                    rows={4}
+                    disabled={busy}
+                  />
+                </div>
+              )}
             </>
           )}
           <DialogFooter>
@@ -763,20 +779,32 @@ export function InvoiceAccountingQueue({
             >
               Cancelar
             </Button>
-            <Button
-              disabled={
-                busy ||
-                (decision?.action === "reject" && comment.trim().length < 5)
-              }
-              onClick={confirm}
-            >
-              {busy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-              {busy
-                ? "Procesando…"
-                : decision?.action === "account"
-                  ? "Confirmar contabilización"
-                  : "Enviar a revisión"}
-            </Button>
+            {needsQualityReview ? (
+              canReject && (
+                <Button
+                  onClick={() => decision && choose(decision.row, "reject")}
+                >
+                  Enviar a revisión
+                </Button>
+              )
+            ) : (
+              <Button
+                disabled={
+                  busy ||
+                  (decision?.action === "account" &&
+                    accountingDetail.isLoading) ||
+                  (decision?.action === "reject" && comment.trim().length < 5)
+                }
+                onClick={confirm}
+              >
+                {busy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                {busy
+                  ? "Procesando…"
+                  : decision?.action === "account"
+                    ? "Confirmar contabilización"
+                    : "Enviar a revisión"}
+              </Button>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>

@@ -22,6 +22,7 @@ import { getInvoiceSettlementMap } from "../invoiceSettlement";
 import { listInvoiceAccountingQueue } from "../invoiceAccounting";
 import {
   assertInvoicePendingAccounting,
+  assertReversalQualityRecorded,
   assertRequiredMissingCpcRetention,
 } from "../invoiceAccountingValidation";
 
@@ -588,6 +589,7 @@ export const treasuryRouter = router({
         });
       }
       assertInvoicePendingAccounting(detail);
+      assertReversalQualityRecorded(detail);
       assertRequiredMissingCpcRetention(detail);
       return db.accountInvoice({
         id: input.id,

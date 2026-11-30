@@ -18,6 +18,7 @@ import {
 import {
   revertInvoiceToTreasury,
   getInvoiceReversalHistory,
+  setReversalQualityAmount,
 } from "../invoiceReversals";
 import {
   ASSET_CONDITION_VALUES,
@@ -26,6 +27,8 @@ import {
 import {
   assertInvoicePendingAccounting,
   assertRequiredMissingCpcRetention,
+  assertReversalQualityRecorded,
+  assertUnrestrictedInvoiceEdit,
 } from "../invoiceAccountingValidation";
 import { applyProjectScope, canAccessProject } from "../projectAccess";
 
@@ -258,6 +261,19 @@ function assertInvoiceReadyForReview(
   assertRequiredMissingCpcRetention(detail);
   if ((detail.retentions?.length ?? 0) > 0) {
     assertRetentionFiscalData(invoice, true);
+  }
+}
+
+async function assertInvoiceReviewPrerequisites(
+  detail: NonNullable<Awaited<ReturnType<typeof db.getInvoiceById>>>
+) {
+  assertInvoiceReadyForReview(detail);
+  const attachments = await db.getAttachmentsByEntity("invoice", detail.invoice.id);
+  if (attachments.length === 0) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: "Adjunte al menos un archivo antes de enviar a revisión",
+    });
   }
 }
 
@@ -927,6 +943,7 @@ export const invoicesRouter = router({
       assertProjectScopedAccess(ctx.user, detail.invoice.projectId);
       assertInvoiceDraft(detail);
 
+      assertUnrestrictedInvoiceEdit(detail);
       const isFiscalDocument = input.isFiscalDocument !== false;
       const retentionReceiptNumber =
         input.retentionReceiptNumber?.trim() || null;
@@ -1111,15 +1128,8 @@ export const invoicesRouter = router({
       }
       assertProjectScopedAccess(ctx.user, detail.invoice.projectId);
       assertInvoiceDraft(detail);
-      assertInvoiceReadyForReview(detail);
-
-      const attachments = await db.getAttachmentsByEntity("invoice", input.id);
-      if (attachments.length === 0) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: "Adjunte al menos un archivo antes de enviar a revisión",
-        });
-      }
+      assertReversalQualityRecorded(detail);
+      await assertInvoiceReviewPrerequisites(detail);
 
       return db.reviewInvoice(input.id, ctx.user.id);
     }),
@@ -1181,6 +1191,7 @@ export const invoicesRouter = router({
         });
       }
       assertInvoicePendingAccounting(detail);
+      assertReversalQualityRecorded(detail);
       assertRequiredMissingCpcRetention(detail);
 
       return db.accountInvoice({
@@ -1205,6 +1216,7 @@ export const invoicesRouter = router({
       z.object({
         id: z.number().int().positive(),
         reason: z.string().trim().min(5).max(2000),
+        scope: z.enum(["standard", "quality_only"]).optional(),
       })
     )
     .mutation(async ({ ctx, input }) => {
@@ -1227,7 +1239,49 @@ export const invoicesRouter = router({
           message: "No tiene acceso al proyecto de esta factura",
         });
       }
-      return revertInvoiceToTreasury(input.id, ctx.user.id, input.reason);
+      if (input.scope === "quality_only") {
+        if (!detail.qualityReversalAvailable) {
+          throw new TRPCError({
+            code: "PRECONDITION_FAILED",
+            message: "La corrección de calidad aún no está instalada en este entorno",
+          });
+        }
+        await assertInvoiceReviewPrerequisites(detail);
+      }
+      return revertInvoiceToTreasury(
+        input.id,
+        ctx.user.id,
+        input.reason,
+        input.scope
+      );
+    }),
+
+  setReversalQualityAmount: protectedProcedure
+    .input(
+      z.object({
+        id: z.number().int().positive(),
+        amount: z.number().finite().positive().multipleOf(0.01),
+      })
+    )
+    .mutation(async ({ ctx, input }) => {
+      if (!canEditInvoices(ctx.user)) {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "No tiene permiso para corregir la retención de calidad",
+        });
+      }
+      const detail = await db.getInvoiceById(input.id);
+      if (!detail) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Factura no encontrada" });
+      }
+      assertProjectScopedAccess(ctx.user, detail.invoice.projectId);
+      if (!detail.qualityOnlyReversal || detail.invoice.status !== "rechazada") {
+        throw new TRPCError({
+          code: "CONFLICT",
+          message: "Envíe la factura a revisión para corregir la retención de calidad",
+        });
+      }
+      return setReversalQualityAmount(input.id, ctx.user.id, input.amount);
     }),
 
   reversalHistory: protectedProcedure
@@ -1320,6 +1374,7 @@ export const invoicesRouter = router({
           message: "No se puede corregir una factura contabilizada",
         });
       }
+      assertUnrestrictedInvoiceEdit(detail);
       if (detail.invoice.status === "anulada") {
         throw new TRPCError({
           code: "BAD_REQUEST",
@@ -1382,6 +1437,7 @@ export const invoicesRouter = router({
       }
       assertProjectScopedAccess(ctx.user, detail.invoice.projectId);
       assertInvoiceDraft(detail);
+      assertUnrestrictedInvoiceEdit(detail);
       const effectiveRetentionFiscalData: RetentionFiscalDataInput = {
         retentionReceiptNumber:
           input.retentionReceiptNumber?.trim() ||
@@ -1511,6 +1567,7 @@ export const invoicesRouter = router({
         });
       }
       assertProjectScopedAccess(ctx.user, detail.invoice.projectId);
+      assertUnrestrictedInvoiceEdit(detail);
       if (!canEditDocumentAdjustments(ctx.user, detail.invoice.status)) {
         throw new TRPCError({
           code: "FORBIDDEN",
@@ -1572,6 +1629,7 @@ export const invoicesRouter = router({
       assertProjectScopedAccess(ctx.user, detail.invoice.projectId);
       assertInvoiceDraft(detail);
 
+      assertUnrestrictedInvoiceEdit(detail);
       const invoiceItem = detail.items.find(
         (item: any) => item.id === input.invoiceItemId
       );

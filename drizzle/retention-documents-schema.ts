@@ -28,6 +28,10 @@ export const invoiceAccountingReversals = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: "restrict" }),
     reason: text("reason").notNull(),
+    scope: text("scope")
+      .$type<"standard" | "quality_only">()
+      .notNull()
+      .default("standard"),
     createdAt: timestamp("createdAt", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -43,6 +47,10 @@ export const invoiceAccountingReversals = pgTable(
     reasonCheck: check(
       "invoiceAccountingReversals_reason_check",
       sql`length(btrim(${t.reason})) between 5 and 2000`
+    ),
+    scopeCheck: check(
+      "invoiceAccountingReversals_scope_check",
+      sql`${t.scope} in ('standard','quality_only')`
     ),
     snapshotCheck: check(
       "invoiceAccountingReversals_invoiceSnapshot_check",

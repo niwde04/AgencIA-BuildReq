@@ -18,6 +18,18 @@ Se bloquea la reversión si existen pagos realizados, reservas activas, anticipo
 
 ## Migración y despliegue
 
+### Corrección de retención de calidad omitida
+
+**Revertir para corregir calidad** está disponible para el mismo administrador autorizado cuando la factura conserva una amortización contractual íntegramente aplicada y falta la retención de calidad. La base comprueba la orden, el proveedor, el proyecto, la moneda, los importes y las dependencias de pago. La operación conserva la deducción de anticipo y sus aplicaciones durante toda la revisión.
+
+1. En Facturas, abrir la factura contabilizada, elegir **Revertir para corregir calidad** y registrar el motivo.
+2. En Tesorería, elegir **Enviar a revisión**. En Facturas, abrir **Retenciones y descuentos por documento**, capturar el porcentaje o el importe de calidad y pulsar **Guardar retención de calidad**. El porcentaje se calcula sobre el subtotal y el resultado se registra en centavos.
+3. Completar la revisión y el envío a contabilizar. Al contabilizar en Tesorería se actualiza el saldo disponible para pago. El historial de reversión conserva el motivo y el importe de calidad. La liberación posterior usa el flujo habitual de retención de calidad.
+
+Instalar la migración de reversión ordinaria antes de ejecutar `pnpm db:migrate-invoice-quality-reversal`. El comando instala las funciones y la auditoría en una transacción. La opción de corrección requiere tanto la migración como el cliente y el servidor actualizados.
+
+### Reversión ordinaria
+
 Aplicar `20261001155841_invoice_accounting_reversal.sql` mediante `pnpm db:migrate-invoice-reversals`, después de la migración de comprobantes de retención. Es transaccional y repetible. No actualiza facturas ni saldos existentes. Crea la auditoría con RLS sin políticas/permisos de navegador, agrega metadatos de anulación y reemplaza los guardas para permitir únicamente esta transición auditada. La función privada usa privilegios del invocador; `anon` y `authenticated` no pueden ejecutarla.
 
 Cloud `ovaergjxbzrirmdwnwot`: migración confirmada el 01/10/2026 a las 10:30:46 de Honduras; aplicada dos veces dentro de la misma transacción. Se bloquearon escrituras y compararon las huellas de **72 tablas originales**, todas iguales. Permanecen **2.041 facturas, 322 comprobantes registrados y cero reversiones**. FT-018-00000450 (id 1884) conserva estado contabilizado, neto L15.640 y retención cero. El usuario Ed está activo y es administrador. Accesos directos de navegador a auditoría/función denegados.
