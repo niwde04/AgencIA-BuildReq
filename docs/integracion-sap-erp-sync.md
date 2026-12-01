@@ -191,6 +191,30 @@ Se construyó con Claude, que especificó, escribió las pruebas y verificó, y 
 | Armado y captura | `assemble.ts`, `loaders.ts`, `capture.ts` | Lee facturas, retenciones y pagos de BR y resuelve las dependencias (proveedor, grupos, factura). Encola al contabilizar, dentro de la misma transacción. |
 | Módulo | `server/routers/erpSync.ts`, `admin.ts`, página `/integracion-sap` | Resumen, listado, detalle, revalidación, pausa y carga de grupos financieros. |
 
+### Monitor y último chequeo (encargos 8 a 10)
+
+Nada sale hacia SAP sin aprobación. El recorrido de cada documento es:
+
+1. BR lo arma y lo deja en **«Por aprobar»** con una copia exacta de lo que se enviaría y su huella.
+2. En `/integracion-sap`, el diálogo **«Último chequeo»** muestra lo que va a llegar a SAP:
+   - las líneas sumarizadas por grupo e impuesto;
+   - los totales comparados con BR;
+   - las advertencias.
+3. Contable o administrador lo **aprueba** (uno o en lote). Si BR cambia el documento después de aprobado, vuelve solo a «Por aprobar».
+4. Lo que está mal se **anula** antes del envío, con un motivo. Una anulada se puede **restaurar** y vuelve a pedir aprobación.
+5. Lo que ya llegó a SAP no se puede anular desde BR, porque la API no lo permite. Se marca **«Corregir en SAP»** con una nota y, cuando Fabricio lo corrige, se marca como corregido.
+6. Cada acción queda en el historial, con quién la hizo, cuándo y su nota.
+
+Los permisos quedan así:
+
+| Perfil | Puede |
+| --- | --- |
+| Contable y administrador | Aprobar, anular y marcar |
+| Financiero y Administración Central | Solo ver |
+| Administrador | Además, pausar o reanudar los envíos |
+
+La variable `ERP_SYNC_REQUIRE_APPROVAL` está encendida por defecto. Solo con `ERP_SYNC_REQUIRE_APPROVAL=false` los documentos se enviarían sin aprobación.
+
 ### Interruptores
 
 | Variable | Por defecto | Efecto |
