@@ -42,7 +42,8 @@
     "db:migrate-invoice-settlement": "tsx scripts/migrate-invoice-settlement.ts",
     "db:activate-invoice-settlement": "tsx scripts/activate-invoice-settlement.ts",
     "test:invoice-settlement:db": "tsx scripts/test-invoice-settlement-db.ts",
-    "test:retention-documents:db": "tsx scripts/test-retention-documents-db.ts"
+    "test:retention-documents:db": "tsx scripts/test-retention-documents-db.ts",
+    "test:erp-sync:db": "tsx scripts/test-erp-sync-db.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.693.0",
