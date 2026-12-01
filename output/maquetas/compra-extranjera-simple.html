@@ -4,10 +4,118 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Compra extranjera · BuildReq</title>
+  <style>
+    :root { color-scheme: light; --primario: oklch(0.55 0.22 25); --borde: #e0e0e0; --suave: #f6f6f6; --gris: #6b6b6b; --verde: #1d7a4f; --ambar: #9a6400; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: white; color: #1f1f1f; font: 14px/1.5 system-ui, "Segoe UI", Roboto, sans-serif; }
+    .contenedor { max-width: 1232px; padding: 0 16px; margin: auto; }
+    .barra { border-bottom: 1px solid var(--borde); padding: 20px 0; }
+    .fila { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+    .entre { justify-content: space-between; }
+    .marca { font-size: 20px; font-weight: 750; }
+    .miga, .secundario, small { color: var(--gris); }
+    .chip { display: inline-block; background: var(--suave); border: 1px solid var(--borde); border-radius: 4px; padding: 3px 8px; font-size: 12px; }
+    .aviso, .error, .exito { padding: 10px 12px; border-radius: 4px; margin: 12px 0; overflow-wrap: anywhere; }
+    .aviso { color: var(--ambar); background: #fff8eb; }
+    .error { color: var(--primario); background: #fff3f1; }
+    .exito { color: var(--verde); background: #eff9f3; }
+    .correcto { color: var(--verde); }
+    .advertencia { color: var(--ambar); }
+    [hidden], .error:empty { display: none !important; }
+    #resumen { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin: 24px 0; }
+    .indicador { border: 1px solid var(--borde); border-radius: 4px; padding: 16px; min-width: 0; }
+    .indicador > span { display: block; color: var(--gris); margin-bottom: 5px; }
+    .indicador strong { font-size: 21px; font-variant-numeric: tabular-nums; }
+    #res-estado { font-size: 16px; }
+    #pasos { display: flex; gap: 4px; overflow-x: auto; border-bottom: 1px solid var(--borde); padding-bottom: 12px; margin-bottom: 24px; }
+    .paso { flex: 1 0 auto; border-color: transparent; display: flex; align-items: center; gap: 8px; }
+    .paso[aria-current="step"] { color: var(--primario); background: #fff3f1; border-color: var(--primario); }
+    .numero { border: 1px solid currentColor; border-radius: 4px; min-width: 22px; text-align: center; }
+    h1 { font-size: 24px; margin: 0 0 8px; line-height: 1.3; }
+    h2 { font-size: 17px; margin: 0 0 12px; }
+    h3 { font-size: 14px; margin: 16px 0 8px; }
+    p { margin: 8px 0 16px; }
+    .tarjeta { border: 1px solid var(--borde); border-radius: 4px; padding: 20px; margin: 16px 0; min-width: 0; }
+    .linea + .linea { border-top: 1px solid var(--borde); padding-top: 16px; margin-top: 16px; }
+    button, input, select { font: inherit; color: inherit; border: 1px solid var(--borde); border-radius: 4px; background: white; min-height: 36px; }
+    button { padding: 7px 12px; cursor: pointer; }
+    button:hover:not(:disabled) { background: var(--suave); }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    button.principal { background: var(--primario); border-color: var(--primario); color: white; }
+    button.principal:hover:not(:disabled) { filter: brightness(.94); background: var(--primario); }
+    input, select { padding: 6px 8px; max-width: 100%; }
+    input[type="number"] { width: 125px; text-align: right; font-variant-numeric: tabular-nums; }
+    input[type="checkbox"] { min-height: auto; width: 16px; height: 16px; accent-color: var(--primario); vertical-align: middle; }
+    input[type="text"] { width: 260px; }
+    label.campo { display: flex; flex-direction: column; gap: 4px; }
+    label.casilla { display: inline-flex; align-items: center; gap: 7px; }
+    :focus-visible { outline: 3px solid var(--primario); outline-offset: 3px; }
+    .tabla { overflow-x: auto; max-width: 100%; margin: 12px 0; }
+    table { border-collapse: collapse; width: 100%; text-align: left; }
+    th, td { padding: 10px 12px; border-bottom: 1px solid var(--borde); white-space: nowrap; }
+    th { color: var(--gris); background: var(--suave); font-size: 12px; font-weight: 600; }
+    .num { text-align: right; font-variant-numeric: tabular-nums; }
+    tfoot { font-weight: 650; background: var(--suave); }
+    .acciones { margin-top: 16px; display: flex; flex-wrap: wrap; gap: 8px; }
+    .br-hoy { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; background: var(--suave); border: 1px solid var(--borde); border-radius: 4px; padding: 16px; margin: 24px 0 32px; }
+    .br-hoy p { color: var(--gris); margin: 4px 0 0; }
+    details { border: 1px solid var(--borde); border-radius: 4px; padding: 16px; margin-top: 16px; }
+    summary { font-weight: 600; cursor: pointer; }
+    dialog { width: min(900px, calc(100% - 32px)); max-height: calc(100dvh - 32px); border: 1px solid var(--borde); border-radius: 4px; padding: 24px; color: inherit; }
+    dialog::backdrop { background: rgb(0 0 0 / .35); }
+    #aviso-cambio { margin-top: 0; }
+    @media (max-width: 700px) {
+      #resumen { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+      .indicador { padding: 12px; }
+      .indicador strong { font-size: 17px; }
+      .br-hoy { grid-template-columns: 1fr; gap: 16px; }
+      .tarjeta { padding: 12px; }
+      h1 { font-size: 21px; }
+      .barra .miga { width: 100%; }
+      dialog { padding: 16px; }
+    }
+  </style>
 </head>
 <body>
-  <main id="app"></main>
-  <p>Maqueta en construcción.</p>
+  <header class="barra">
+    <div class="contenedor">
+      <div class="fila entre">
+        <div class="fila"><span class="marca">BuildReq</span><span class="miga">· Compras › Compra extranjera</span></div>
+        <span class="chip">Maqueta con datos del Excel de nacionalización</span>
+      </div>
+      <div class="acciones">
+        <button id="btn-etiquetas">Etiquetas de importación</button>
+        <button id="btn-restablecer">Restablecer ejemplo</button>
+      </div>
+    </div>
+  </header>
+  <div class="contenedor">
+    <section id="resumen" aria-label="Resumen de nacionalización" aria-live="polite">
+      <div class="indicador"><span>Valor factura</span><strong id="res-factura">—</strong></div>
+      <div class="indicador"><span>Cargos de importación</span><strong id="res-cargos">—</strong></div>
+      <div class="indicador"><span>Costo nacionalizado</span><strong id="res-costo">—</strong></div>
+      <div class="indicador"><span>Estado</span><strong id="res-estado">Borrador</strong></div>
+    </section>
+    <nav id="pasos" aria-label="Pasos de compra extranjera"></nav>
+    <main id="app">
+      <p id="aviso-cambio" class="aviso" role="status" hidden>Cambiaste datos después de enviarla. Vuelve a enviarla a validación.</p>
+      <section id="paso-1" aria-labelledby="titulo-1"></section>
+      <section id="paso-2" aria-labelledby="titulo-2" hidden></section>
+      <section id="paso-3" aria-labelledby="titulo-3" hidden></section>
+      <section id="paso-4" aria-labelledby="titulo-4" hidden></section>
+      <section id="paso-5" aria-labelledby="titulo-5" hidden></section>
+    </main>
+  </div>
+  <dialog id="dlg-etiquetas" aria-labelledby="titulo-etiquetas">
+    <div class="fila entre"><h2 id="titulo-etiquetas">Etiquetas de importación</h2><button id="cerrar-etiquetas">Cerrar</button></div>
+    <div id="lista-etiquetas"></div>
+    <form id="form-etiqueta" class="fila">
+      <label class="campo" for="nueva-etiqueta">Nueva etiqueta<input id="nueva-etiqueta" type="text"></label>
+      <button class="principal" type="submit">Agregar</button>
+    </form>
+    <p id="error-etiqueta" class="error" role="alert"></p>
+    <p class="secundario">Las etiquetas no se borran: se desactivan para no perder el historial de cargos.</p>
+  </dialog>
   <script id="motor-compra-extranjera">
 "use strict";
 
@@ -184,6 +292,422 @@ globalThis.MotorCompraExtranjera = {
   errorRecepcion, motivoNoElegible, calcularNacionalizacion, repartirPorcentaje,
   calcularTraslado, formatoNumero
 };
+  </script>
+  <script id="ui-compra-extranjera">
+(() => {
+  "use strict";
+  const M = globalThis.MotorCompraExtranjera;
+  const proyectos = ["P1", "P2", "P3"];
+  const cuenta = "Transitoria · por definir con Contabilidad";
+  const nombresPasos = ["Orden de compra", "Factura del proveedor", "Recepción", "Nacionalización", "Validación de Costos"];
+  const textosBR = [
+    ["La OC ya marca compra «extranjera», moneda USD y tasa de cambio, pero pertenece a un solo proyecto.", "Opción «Bodega virtual» en la OC: cada línea reparte cantidades por proyecto (servicios, por porcentaje). Acordado en la reunión del 30 de noviembre."],
+    ["La factura se crea desde una recepción: una recepción, una factura.", "En compras internacionales la factura se registra desde la OC, antes de que llegue la mercancía, y queda como inventario en tránsito. La recepción se vincula a esa factura y no crea otra. Propuesta a confirmar con Contabilidad."],
+    ["La recepción registra cantidades por almacén y el inventario ya se guarda por proyecto y almacén, como en los almacenes compartidos.", "Si el almacén es virtual, el detalle abre la sección de proyectos con el reparto de la OC precargado. Bodega confirma lo que llegó para cada proyecto. El costo todavía es provisional."],
+    ["Los «otros cargos» de la recepción son texto libre y quedan atados a una sola recepción.", "Documento nuevo de nacionalización: agrupa una o varias OC del mismo embarque, cada cargo lleva una etiqueta y se reparte según el valor de la factura en lempiras. En SAP corresponde a «Precios de entrega»."],
+    ["Las facturas pasan a «Pendiente de contabilizar» y Contabilidad las procesa en su bandeja.", "Para bodega virtual se agrega un paso previo: Costos revisa y ajusta el reparto por proyecto y luego pasa a Contabilidad. Un traslado posterior sale con el último costo."]
+  ];
+  let estado, resultado, secuencia = 10;
+  const $ = id => document.getElementById(id);
+  const escapar = valor => String(valor ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const numero = (valor, decimales = 2) => Number.isFinite(valor)
+    ? new Intl.NumberFormat("es-HN", { minimumFractionDigits: decimales, maximumFractionDigits: decimales }).format(valor) : "—";
+  const dinero = (valor, moneda = "HNL", decimales = 2) => Number.isFinite(valor) ? `${moneda === "USD" ? "US$" : "L"} ${numero(valor, decimales)}` : "—";
+  const unidades = valor => Number.isFinite(valor) ? M.formatoNumero(valor) : "—";
+  const proyectoNombre = id => `${id} · Proyecto ${id.slice(1)}`;
+  const copiar = reparto => reparto.map(entrada => ({ ...entrada }));
+  const buscarOC = id => estado.ocs.find(oc => oc.id === id);
+  const buscarLinea = id => estado.ocs.flatMap(oc => oc.lineas).find(linea => linea.id === id);
+  const etiquetaNombre = id => estado.etiquetas.find(etiqueta => etiqueta.id === id)?.nombre || "";
+  const fuente = id => estado.ocs.find(oc => oc.lineas.some(linea => linea.id === id));
+  const error = mensaje => `<p class="error" role="alert">${escapar(mensaje || "")}</p>`;
+  const celda = valor => `<td class="num">${escapar(valor)}</td>`;
+  const opcion = (valor, nombre, seleccionado) => `<option value="${escapar(valor)}"${valor === seleccionado ? " selected" : ""}>${escapar(nombre)}</option>`;
+  const tabla = (cabeceras, filas, pie = "") => `<div class="tabla" tabindex="0" role="region" aria-label="Tabla: ${escapar(cabeceras.join(', '))}"><table><thead><tr>${cabeceras.map(c => `<th scope="col">${escapar(c)}</th>`).join("")}</tr></thead><tbody>${filas}</tbody>${pie ? `<tfoot>${pie}</tfoot>` : ""}</table></div>`;
+  const atributos = datos => Object.entries(datos).map(([k, v]) => `data-${k}="${escapar(v)}"`).join(" ");
+  function campo(id, nombre, valor, datos, tipo = "number", extra = "") {
+    return `<input id="${id}" type="${tipo}" aria-label="${escapar(nombre)}" value="${escapar(Number.isNaN(valor) ? "" : valor)}" ${atributos(datos)} ${tipo === "number" ? 'step="any"' : ""} ${extra}>`;
+  }
+  const selector = (id, nombre, opciones, datos) => `<select id="${id}" aria-label="${escapar(nombre)}" ${atributos(datos)}>${opciones}</select>`;
+  const boton = (texto, datos, deshabilitado = false) => `<button type="button" ${atributos(datos)}${deshabilitado ? " disabled" : ""}>${escapar(texto)}</button>`;
+  function inicializar() {
+    const bienes = (id, articulo, precio, factura) => ({
+      id, proveedor: "Proveedor internacional (ejemplo)", tipo: "bienes", internacional: true,
+      bodegaVirtual: true, moneda: "USD", tasaCambio: 27.0405, factura,
+      lineas: [{ id: `${id}-1`, articulo, cantidad: 100, precioUnitario: precio,
+        reparto: [{ proyecto: "P1", cantidad: 50 }, { proyecto: "P2", cantidad: 50 }],
+        recepcion: [{ proyecto: "P1", cantidad: 50 }, { proyecto: "P2", cantidad: 50 }], recepcionManual: false }]
+    });
+    estado = {
+      paso: 1, estado: "Borrador", aviso: false, referencia: "BL-2026-118", incluidas: ["OC-001", "OC-002"], enviadas: [],
+      ocs: [bienes("OC-001", "Llantas", 100, "INV-77801"), bienes("OC-002", "Baterías", 200, "INV-77802"), {
+        id: "OC-003", proveedor: "Servicios técnicos (ejemplo)", tipo: "servicio", internacional: false,
+        bodegaVirtual: true, moneda: "HNL", tasaCambio: 1,
+        lineas: [{ id: "OC-003-1", articulo: "Servicio especializado", cantidad: 1, precioUnitario: 40000,
+          reparto: [{ proyecto: "P1", porcentaje: 50 }, { proyecto: "P2", porcentaje: 50 }] }]
+      }],
+      etiquetas: ["Agente aduanero", "Flete internacional", "Fletes internos", "Seguro", "Almacenaje"].map((nombre, i) => ({ id: `E${i + 1}`, nombre, activa: true })),
+      cargos: [
+        { id: "C1", etiquetaId: "E1", documento: "Agencia aduanera (ejemplo) · F-0091", monto: 50000, aplicaA: "todas" },
+        { id: "C2", etiquetaId: "E3", documento: "Transportes (ejemplo) · F-2210", monto: 15000, aplicaA: "todas" }
+      ],
+      traslado: { lineaId: "OC-001-1", origen: "P1", destino: "P3", cantidad: 10 }
+    };
+    $("nueva-etiqueta").value = "";
+    $("error-etiqueta").textContent = "";
+    renderizar();
+  }
+
+  // Actualización incremental: conserva los nodos (y el valor transitorio) del
+  // control activo. No reconstruye el formulario en cada pulsación.
+  function actualizar(contenedor, html) {
+    const plantilla = document.createElement("template");
+    plantilla.innerHTML = html;
+    const clave = nodo => nodo.nodeType === 1 ? nodo.id || nodo.getAttribute("data-key") : null;
+    function conciliar(actual, nuevo) {
+      const originales = Array.from(actual.childNodes);
+      let cursor = actual.firstChild;
+      for (const deseado of Array.from(nuevo.childNodes)) {
+        const key = clave(deseado);
+        let nodo = key ? originales.find(n => clave(n) === key) : cursor;
+        if (!nodo || nodo.nodeType !== deseado.nodeType || nodo.nodeName !== deseado.nodeName || (!key && clave(nodo))) {
+          nodo = deseado.cloneNode(true);
+          actual.insertBefore(nodo, cursor);
+        } else {
+          if (nodo !== cursor) actual.insertBefore(nodo, cursor);
+          if (nodo.nodeType === 3) {
+            if (nodo.textContent !== deseado.textContent) nodo.textContent = deseado.textContent;
+          } else if (nodo.nodeType === 1) {
+            const activo = nodo === document.activeElement;
+            for (const attr of Array.from(nodo.attributes)) {
+              if (nodo.tagName === "DETAILS" && attr.name === "open") continue;
+              if (activo && attr.name === "value") continue;
+              if (!deseado.hasAttribute(attr.name)) nodo.removeAttribute(attr.name);
+            }
+            for (const attr of Array.from(deseado.attributes)) {
+              if (activo && attr.name === "value") continue;
+              if (nodo.getAttribute(attr.name) !== attr.value) nodo.setAttribute(attr.name, attr.value);
+            }
+            if (nodo.tagName === "INPUT") {
+              if (!activo) nodo.value = deseado.value;
+              nodo.checked = deseado.checked;
+            } else {
+              conciliar(nodo, deseado);
+              if (nodo.tagName === "SELECT") nodo.value = deseado.value;
+            }
+          }
+        }
+        cursor = nodo.nextSibling;
+      }
+      while (cursor) { const siguiente = cursor.nextSibling; cursor.remove(); cursor = siguiente; }
+    }
+    conciliar(contenedor, plantilla.content);
+  }
+  function franja(paso) {
+    return `<aside class="br-hoy"><div><strong>En BR hoy</strong><p>${textosBR[paso - 1][0]}</p></div><div><strong>Qué cambia</strong><p>${textosBR[paso - 1][1]}</p></div></aside>`;
+  }
+  function sincronizar(oc, linea) {
+    if (oc.tipo === "bienes" && !linea.recepcionManual) linea.recepcion = copiar(linea.reparto);
+  }
+  function marcarCambio(paso) {
+    if (paso === 5) {
+      if (estado.estado === "Pendiente de contabilizar") estado.estado = "En validación de Costos";
+    } else if (estado.estado !== "Borrador") {
+      estado.estado = "Borrador";
+      estado.aviso = true;
+    }
+  }
+  function calcular() {
+    estado.incluidas = estado.incluidas.filter(id => !M.motivoNoElegible(buscarOC(id)));
+    resultado = M.calcularNacionalizacion({
+      ocs: estado.incluidas.map(buscarOC),
+      cargos: estado.cargos.map(cargo => ({ ...cargo, etiqueta: etiquetaNombre(cargo.etiquetaId) }))
+    });
+  }
+  function erroresCostos() {
+    const errores = estado.enviadas.map(id => {
+      const linea = buscarLinea(id);
+      return M.errorRepartoOC({ ...linea, cantidad: linea.recibidoAlEnviar, reparto: linea.recepcion }, "bienes");
+    });
+    for (const oc of estado.ocs.filter(oc => oc.tipo === "servicio" && oc.bodegaVirtual)) {
+      for (const linea of oc.lineas) errores.push(M.errorRepartoOC(linea, "servicio"));
+    }
+    return errores.filter(Boolean);
+  }
+  function reparto(oc, linea, contexto, costos = []) {
+    const recepcion = contexto === "recepcion" || contexto === "costos";
+    const entradas = recepcion ? linea.recepcion : linea.reparto;
+    const medida = oc.tipo === "servicio" ? "porcentaje" : "cantidad";
+    const filas = entradas.map((entrada, i) => {
+      const datos = { act: "reparto", oc: oc.id, linea: linea.id, contexto, indice: i };
+      const prefijo = `${contexto}-${linea.id}-${i}`;
+      const proyecto = selector(`${prefijo}-proyecto`, `Proyecto de ${linea.articulo}, fila ${i + 1}`, proyectos.map(p => opcion(p, proyectoNombre(p), entrada.proyecto)).join(""), { ...datos, campo: "proyecto" });
+      const valor = campo(`${prefijo}-valor`, `${medida === "porcentaje" ? "Porcentaje" : recepcion ? "Recibido" : "Cantidad"} de ${linea.articulo} en ${entrada.proyecto}`, entrada[medida], { ...datos, campo: medida }, "number", 'min="0"');
+      const costo = costos.find(c => c.proyecto === entrada.proyecto);
+      return `<tr data-key="${prefijo}"><td>${proyecto}</td>${contexto === "recepcion" ? celda(unidades(linea.reparto.find(p => p.proyecto === entrada.proyecto)?.cantidad ?? 0)) : ""}<td class="num">${valor}${medida === "porcentaje" ? " %" : ""}</td>${contexto !== "oc" ? celda(dinero(costo?.costo ?? costo?.monto)) : ""}<td>${boton("Quitar", { ...datos, act: "quitar-proyecto" })}</td></tr>`;
+    }).join("");
+    const cabeceras = ["Proyecto", ...(contexto === "recepcion" ? ["Pedido según OC"] : []), medida === "porcentaje" ? "Porcentaje" : contexto === "recepcion" ? "Recibido" : "Cantidad", ...(contexto !== "oc" ? [contexto === "recepcion" ? "Costo provisional" : "Costo"] : []), "Acciones"];
+    return tabla(cabeceras, filas) + `<div class="acciones">${boton("+ Proyecto", { act: "agregar-proyecto", oc: oc.id, linea: linea.id, contexto }, proyectos.every(p => entradas.some(e => e.proyecto === p)))}${contexto === "recepcion" ? boton("Usar reparto de la OC", { act: "sincronizar", oc: oc.id, linea: linea.id }) : ""}</div>`;
+  }
+  function pasoUno() {
+    return `<h1 id="titulo-1" tabindex="-1">Orden de compra</h1><p class="secundario">Ingresa las cantidades y distribuye cada línea por proyecto.</p>` + estado.ocs.map(oc => `
+      <article class="tarjeta" data-key="oc-${oc.id}">
+        <div class="fila entre"><h2>${oc.id} · ${escapar(oc.proveedor)}</h2><span class="chip">${oc.tipo === "bienes" ? "Bienes" : "Servicio"}</span></div>
+        <div class="fila">
+          ${["internacional", "bodegaVirtual"].map((campoOC, i) => `<label class="casilla"><input type="checkbox" id="${oc.id}-${campoOC}" data-act="oc" data-oc="${oc.id}" data-campo="${campoOC}" ${oc[campoOC] ? "checked" : ""}>${i === 0 ? "Internacional" : "Bodega virtual"}</label>`).join("")}
+          <span class="chip">Moneda: ${oc.moneda}</span>
+          ${oc.moneda === "USD" ? `<label class="campo">Tasa de cambio${campo(`${oc.id}-tasa`, `Tasa de cambio ${oc.id}`, oc.tasaCambio, { act: "oc", oc: oc.id, campo: "tasaCambio" }, "number", 'required min="0.000001"')}</label>` : ""}
+        </div>
+        ${oc.lineas.map(linea => `<div class="linea" data-key="linea-${linea.id}"><h3>${escapar(linea.articulo)}</h3><div class="fila">
+          <label class="campo">Cantidad${campo(`${linea.id}-cantidad`, `Cantidad ${linea.articulo}`, linea.cantidad, { act: "linea", linea: linea.id, campo: "cantidad" }, "number", 'required min="0.000001"')}</label>
+          <label class="campo">Precio unitario ${oc.moneda === "USD" ? "US$" : "L"}${campo(`${linea.id}-precio`, `Precio unitario ${linea.articulo}`, linea.precioUnitario, { act: "linea", linea: linea.id, campo: "precioUnitario" }, "number", 'required min="0.000001"')}</label>
+          <div>Subtotal<br><strong>${dinero(M.redondear2(linea.cantidad * linea.precioUnitario), oc.moneda)}</strong></div>
+          ${oc.tipo === "servicio" ? '<small>Monto de ejemplo: el Excel no trae precio.</small>' : ""}</div>
+          <div id="entrada-error-${linea.id}" class="error" role="alert"></div>
+          ${oc.bodegaVirtual ? `<h3>Reparto por proyecto</h3>${reparto(oc, linea, "oc")}${error(M.errorRepartoOC(linea, oc.tipo))}` : '<p class="secundario">Sin bodega virtual: la OC va a un solo proyecto, como hoy.</p>'}
+        </div>`).join("")}
+      </article>`).join("");
+  }
+  function pasoDos() {
+    return `<h1 id="titulo-2" tabindex="-1">Factura del proveedor</h1><p class="secundario">Registra la factura para reconocer el inventario en tránsito.</p>` + estado.ocs.map(oc => oc.tipo === "servicio"
+      ? `<article class="tarjeta"><h2>${oc.id} · ${escapar(oc.proveedor)}</h2><p>Los servicios no pasan por tránsito: se reciben con acta de recepción.</p></article>`
+      : `<article class="tarjeta" data-key="factura-${oc.id}"><div class="fila entre"><h2>${oc.id} · ${escapar(oc.proveedor)}</h2><span class="chip advertencia">En tránsito</span></div>
+        <label class="campo">Factura N°${campo(`${oc.id}-factura`, `Factura N° ${oc.id}`, oc.factura, { act: "oc", oc: oc.id, campo: "factura" }, "text")}</label>
+        ${tabla(["Artículo", "Cantidad", "Precio US$", "Total US$", "Tasa", "Total L", "C.U. provisional L"], oc.lineas.map(linea => {
+          const total = M.redondear2(linea.cantidad * linea.precioUnitario * oc.tasaCambio);
+          return `<tr><td>${escapar(linea.articulo)}</td>${celda(unidades(linea.cantidad))}${celda(dinero(linea.precioUnitario, "USD"))}${celda(dinero(M.redondear2(linea.cantidad * linea.precioUnitario), "USD"))}${celda(numero(oc.tasaCambio, 4))}${celda(dinero(total))}${celda(dinero(total / linea.cantidad, "HNL", 4))}</tr>`;
+        }).join(""))}
+        <p>Queda como inventario en tránsito hasta que Bodega registre la recepción.</p><p class="aviso">Anticipo 100 %: se registra con el flujo de anticipos que ya tiene BR.</p>
+      </article>`).join("");
+  }
+  function pasoTres() {
+    return `<h1 id="titulo-3" tabindex="-1">Recepción</h1><p class="secundario">Confirma las cantidades recibidas en cada proyecto.</p>` + estado.ocs.map(oc => `<article class="tarjeta" data-key="recepcion-${oc.id}"><h2>${oc.id} · ${escapar(oc.proveedor)}</h2>${oc.tipo === "servicio"
+      ? '<p>Acta de recepción del servicio: se registra como hoy, sin existencias.</p>'
+      : !oc.bodegaVirtual ? '<p>Recepción normal de BR: un solo proyecto.</p>'
+      : oc.lineas.map(linea => {
+        const recibido = M.totalRecibido(linea), mensaje = M.errorRecepcion(linea);
+        const positivas = linea.recepcion.filter(e => e.cantidad > 0);
+        const costos = !mensaje && recibido > 0 ? M.repartirCentavos(M.valorRecibidoHNL(oc, linea), positivas.map(e => e.cantidad)) : [];
+        return `<div class="linea" data-key="rec-${linea.id}"><h3>${escapar(linea.articulo)}</h3><p>Existencia en bodega virtual: ${unidades(recibido)} de ${unidades(linea.cantidad)}${recibido < linea.cantidad ? ` · <span class="advertencia">Pendiente: ${unidades(linea.cantidad - recibido)}</span>` : ""}</p>
+          ${reparto(oc, linea, "recepcion", positivas.map((e, i) => ({ ...e, costo: costos[i] })))}${error(mensaje)}
+          ${!mensaje && recibido < linea.cantidad ? '<p class="aviso">Recepción parcial: se nacionaliza lo recibido y lo pendiente sigue abierto en la OC.</p>' : ""}</div>`;
+      }).join("")}</article>`).join("");
+  }
+  function opcionesEtiqueta(cargo) {
+    return opcion("", "Elige…", cargo.etiquetaId) + estado.etiquetas.filter(e => e.activa || e.id === cargo.etiquetaId).map(e => opcion(e.id, e.nombre + (e.activa ? "" : " (inactiva)"), cargo.etiquetaId)).join("");
+  }
+  function tablasNacionalizacion() {
+    if (!resultado.ok) return "";
+    const filas = resultado.lineas.map(linea => `<tr><td>${linea.ocId}</td><td>${escapar(linea.articulo)}</td>${celda(unidades(linea.recibido))}${celda(dinero(linea.baseHNL))}${celda(`${numero(linea.baseHNL / resultado.totales.baseHNL * 100)} %`)}${estado.cargos.map(cargo => celda(dinero(linea.cargos.find(c => c.cargoId === cargo.id)?.monto ?? 0))).join("")}${celda(dinero(linea.cargoTotal))}${celda(dinero(linea.costoTotal))}${celda(dinero(linea.costoUnitarioPrevio, "HNL", 4))}${celda(dinero(linea.costoUnitario, "HNL", 4))}</tr>`).join("");
+    const pie = `<tr><td colspan="3">Totales</td>${celda(dinero(resultado.totales.baseHNL))}${celda("100.00 %")}${estado.cargos.map(cargo => celda(dinero(cargo.monto))).join("")}${celda(dinero(resultado.totales.cargos))}${celda(dinero(resultado.totales.costoTotal))}<td colspan="2"></td></tr>`;
+    const proyectoFilas = resultado.lineas.map(linea => `<tr><td>${linea.ocId} · ${escapar(linea.articulo)}</td>${proyectos.map(p => celda(dinero(linea.porProyecto.find(e => e.proyecto === p)?.costo ?? 0))).join("")}</tr>`).join("");
+    const proyectoPie = `<tr><td>Total por proyecto</td>${proyectos.map(p => celda(dinero(resultado.porProyecto.find(e => e.proyecto === p)?.costo ?? 0))).join("")}</tr>`;
+    return `<article class="tarjeta" data-key="prorrateo"><h2>Prorrateo por valor de factura</h2>${tabla(["OC", "Artículo", "Recibido", "Valor factura L", "% del valor", ...estado.cargos.map(c => etiquetaNombre(c.etiquetaId)), "Total cargos", "Costo total", "C.U. provisional", "C.U. nacionalizado"], filas, pie)}
+      <h2>Costo por proyecto</h2>${tabla(["Línea", ...proyectos.map(proyectoNombre)], proyectoFilas, proyectoPie)}</article>
+      <details id="sap-precio-entrega"><summary>Qué se envía a SAP (Precios de entrega)</summary><p>Entradas vinculadas: ${estado.incluidas.join(", ")}</p>
+        ${tabla(["Etiqueta", "Monto", "Cuenta"], estado.cargos.map(c => `<tr><td>${escapar(etiquetaNombre(c.etiquetaId))}</td>${celda(dinero(c.monto))}<td>${cuenta}</td></tr>`).join(""))}</details>`;
+  }
+  function pasoCuatro() {
+    return `<h1 id="titulo-4" tabindex="-1">Nacionalización NAC-0001</h1>
+      <label class="campo">Referencia del embarque${campo("referencia", "Referencia del embarque", estado.referencia, { act: "referencia" }, "text")}</label>
+      <article class="tarjeta"><h2>Órdenes incluidas</h2>${estado.ocs.map(oc => {
+        const motivo = M.motivoNoElegible(oc);
+        return `<div class="fila"><label class="casilla"><input id="incluir-${oc.id}" type="checkbox" data-act="incluir" data-oc="${oc.id}" ${estado.incluidas.includes(oc.id) ? "checked" : ""} ${motivo ? "disabled" : ""}>${oc.id} · ${escapar(oc.proveedor)}</label>${motivo ? `<span class="secundario">${escapar(motivo)}</span>` : ""}</div>`;
+      }).join("")}</article>
+      <article class="tarjeta"><h2>Cargos de importación</h2>${tabla(["Etiqueta", "Documento", "Aplica a", "Monto L", "Acciones"], estado.cargos.map(cargo => {
+        const datos = { act: "cargo", cargo: cargo.id };
+        let destinos = opcion("todas", "Todas las OC", cargo.aplicaA) + estado.incluidas.map(id => opcion(id, id, cargo.aplicaA)).join("");
+        // Conservar un destino excluido permite ver y corregir el error del motor.
+        if (cargo.aplicaA !== "todas" && !estado.incluidas.includes(cargo.aplicaA)) destinos += opcion(cargo.aplicaA, `${cargo.aplicaA} (no incluida)`, cargo.aplicaA);
+        return `<tr data-key="cargo-${cargo.id}"><td>${selector(`${cargo.id}-etiqueta`, "Etiqueta del cargo", opcionesEtiqueta(cargo), { ...datos, campo: "etiquetaId" })}</td><td>${campo(`${cargo.id}-documento`, "Documento del cargo", cargo.documento, { ...datos, campo: "documento" }, "text")}</td><td>${selector(`${cargo.id}-aplica`, "Aplica a", destinos, { ...datos, campo: "aplicaA" })}</td><td>${campo(`${cargo.id}-monto`, "Monto L del cargo", cargo.monto, { ...datos, campo: "monto" }, "number", 'min="0"')}</td><td>${boton("Quitar", { act: "quitar-cargo", cargo: cargo.id })}</td></tr>`;
+      }).join(""))}${boton("+ Agregar cargo", { act: "agregar-cargo" })}</article>
+      <div id="errores-nacionalizacion" class="error" role="alert">${resultado.errores.length ? `<ul>${resultado.errores.map(e => `<li>${escapar(e)}</li>`).join("")}</ul>` : ""}</div>
+      ${tablasNacionalizacion()}<div class="acciones"><button id="btn-enviar-validacion" class="principal" ${!resultado.ok ? "disabled" : ""}>Enviar a validación de Costos</button></div>`;
+  }
+  function tarjetaTraslado() {
+    const traslado = estado.traslado;
+    if (!resultado.lineas.some(l => l.lineaId === traslado.lineaId)) traslado.lineaId = resultado.lineas[0]?.lineaId || "";
+    const linea = resultado.lineas.find(l => l.lineaId === traslado.lineaId);
+    const origenes = linea?.porProyecto || [];
+    if (!origenes.some(p => p.proyecto === traslado.origen)) traslado.origen = origenes[0]?.proyecto || "";
+    const disponible = origenes.find(p => p.proyecto === traslado.origen)?.cantidad;
+    const calculo = linea ? M.calcularTraslado({ costoUnitario: linea.costoUnitario, disponible, cantidad: traslado.cantidad, origen: traslado.origen, destino: traslado.destino }) : null;
+    return `<article id="traslado" class="tarjeta"><h2>Traslado posterior desde bodega virtual</h2><div class="fila">
+      <label class="campo">Artículo${selector("traslado-articulo", "Artículo del traslado", resultado.lineas.map(l => opcion(l.lineaId, `${l.articulo} · ${l.ocId}`, traslado.lineaId)).join(""), { act: "traslado", campo: "lineaId" })}</label>
+      <label class="campo">Origen${selector("traslado-origen", "Origen del traslado", origenes.map(p => opcion(p.proyecto, proyectoNombre(p.proyecto), traslado.origen)).join(""), { act: "traslado", campo: "origen" })}</label>
+      <label class="campo">Destino${selector("traslado-destino", "Destino del traslado", proyectos.map(p => opcion(p, proyectoNombre(p), traslado.destino)).join(""), { act: "traslado", campo: "destino" })}</label>
+      <label class="campo">Cantidad${campo("traslado-cantidad", "Cantidad del traslado", traslado.cantidad, { act: "traslado", campo: "cantidad" }, "number", 'min="0"')}</label></div>
+      ${calculo ? calculo.ok ? `<p class="exito" role="status">Costo del traslado: ${dinero(calculo.costo)} (${unidades(traslado.cantidad)} × ${dinero(linea.costoUnitario, "HNL", 4)}, último costo)</p>` : error(calculo.error) : '<p class="aviso">Corrige la nacionalización para calcular el traslado.</p>'}</article>`;
+  }
+  function pasoCinco() {
+    const titulo = '<h1 id="titulo-5" tabindex="-1">Validación de Costos</h1>';
+    if (estado.estado === "Borrador") return titulo + '<p>Primero envía la nacionalización a validación.</p><button type="button" data-paso="4">Ir a Nacionalización</button>';
+    return titulo + '<p>Costos (Rolando) revisa y ajusta el reparto por proyecto antes de que Contabilidad contabilice. Solo aplica a bodega virtual.</p>' + estado.enviadas.map(id => {
+      const linea = buscarLinea(id), oc = fuente(id), calculada = resultado.lineas.find(l => l.lineaId === id);
+      return `<article class="tarjeta" data-key="validacion-${id}"><h2>${oc.id} · ${escapar(linea.articulo)}</h2><p class="secundario">Recibido al enviar: ${unidades(linea.recibidoAlEnviar)}</p>${reparto(oc, linea, "costos", calculada?.porProyecto || [])}${error(M.errorRepartoOC({ ...linea, cantidad: linea.recibidoAlEnviar, reparto: linea.recepcion }, "bienes"))}</article>`;
+    }).join("") + estado.ocs.filter(oc => oc.tipo === "servicio" && oc.bodegaVirtual).map(oc => oc.lineas.map(linea => {
+      const mensaje = M.errorRepartoOC(linea, "servicio");
+      const montos = !mensaje ? M.repartirPorcentaje(linea.cantidad * linea.precioUnitario * oc.tasaCambio, linea.reparto) : [];
+      return `<article class="tarjeta" data-key="servicio-${linea.id}"><h2>${oc.id} · ${escapar(linea.articulo)}</h2>${reparto(oc, linea, "servicio", montos)}${error(mensaje)}</article>`;
+    }).join("")).join("") + `<p class="secundario">Cada ajuste queda registrado como «Modificación de distribución», con usuario y fecha.</p>
+      <div class="acciones"><button id="btn-aprobar" class="principal" ${erroresCostos().length || !resultado.ok ? "disabled" : ""}>Aprobar y enviar a Contabilidad</button></div>
+      ${estado.estado === "Pendiente de contabilizar" ? '<p class="exito" role="status">Listo: la nacionalización quedó pendiente de contabilizar.</p>' : ""}${tarjetaTraslado()}`;
+  }
+  function renderEtiquetas() {
+    actualizar($("lista-etiquetas"), tabla(["Nombre", "Cuenta contable", "Estado", "Acciones"], estado.etiquetas.map(etiqueta => `<tr data-key="etiqueta-${etiqueta.id}"><td>${campo(`nombre-${etiqueta.id}`, `Nombre de etiqueta ${etiqueta.nombre}`, etiqueta.nombre, { act: "renombrar", etiqueta: etiqueta.id }, "text")}</td><td>${cuenta}</td><td>${etiqueta.activa ? "Activa" : "Inactiva"}</td><td>${boton(etiqueta.activa ? "Desactivar" : "Activar", { act: "activar-etiqueta", etiqueta: etiqueta.id })}</td></tr>`).join("")));
+  }
+  function renderizar() {
+    calcular();
+    actualizar($("paso-1"), pasoUno() + franja(1));
+    // Cantidad, precio y tasa usan las restricciones nativas del formulario.
+    // El motor conserva toda la validación de repartos, cargos y recepción.
+    const invalidos = Array.from($("paso-1").querySelectorAll("input[required]")).filter(input => !input.validity.valid);
+    const mensajeEntrada = input => `Ingresa un valor válido para «${input.getAttribute("aria-label") }».`;
+    for (const oc of estado.ocs) for (const linea of oc.lineas) {
+      const invalidosLinea = invalidos.filter(input => input.dataset.linea === linea.id || input.dataset.oc === oc.id);
+      $(`entrada-error-${linea.id}`).textContent = invalidosLinea.map(mensajeEntrada).join(" ");
+    }
+    const invalidosIncluidos = invalidos.filter(input => estado.incluidas.includes(input.dataset.oc || fuente(input.dataset.linea)?.id));
+    if (invalidosIncluidos.length) {
+      resultado = { ...resultado, ok: false, lineas: [], errores: [...resultado.errores, ...invalidosIncluidos.map(mensajeEntrada)] };
+    }
+    [pasoDos, pasoTres, pasoCuatro, pasoCinco].forEach((vista, i) => actualizar($(`paso-${i + 2}`), vista() + franja(i + 2)));
+    for (let paso = 1; paso <= 5; paso++) $(`paso-${paso}`).hidden = estado.paso !== paso;
+    if (invalidos.length && $("btn-aprobar")) $("btn-aprobar").disabled = true;
+    const indicadores = [
+      invalidos.length || estado.ocs.some(oc => oc.bodegaVirtual && oc.lineas.some(l => M.errorRepartoOC(l, oc.tipo))),
+      invalidos.some(input => fuente(input.dataset.linea)?.tipo === "bienes" || input.dataset.campo === "tasaCambio"),
+      estado.ocs.some(oc => oc.tipo === "bienes" && oc.bodegaVirtual && oc.lineas.some(l => M.errorRecepcion(l))),
+      !resultado.ok,
+      estado.estado !== "Borrador" && (erroresCostos().length || !resultado.ok || invalidos.length)
+    ];
+    actualizar($("pasos"), nombresPasos.map((nombre, i) => `<button class="paso" data-paso="${i + 1}" id="nav-${i + 1}" ${estado.paso === i + 1 ? 'aria-current="step"' : ""}><span class="numero">${i + 1}</span>${nombre}<span class="${indicadores[i] ? "advertencia" : "correcto"}" aria-label="${indicadores[i] ? "Con errores" : "Sin errores"}">${indicadores[i] ? "!" : "✓"}</span></button>`).join(""));
+    $("res-factura").textContent = resultado.ok ? dinero(resultado.totales.baseHNL) : "—";
+    $("res-cargos").textContent = resultado.ok ? dinero(resultado.totales.cargos) : "—";
+    $("res-costo").textContent = resultado.ok ? dinero(resultado.totales.costoTotal) : "—";
+    $("res-estado").textContent = estado.estado;
+    $("aviso-cambio").hidden = !estado.aviso;
+    renderEtiquetas();
+  }
+  function abrirPaso(paso) {
+    estado.paso = paso;
+    renderizar();
+    $(`titulo-${paso}`).focus({ preventScroll: true });
+    $(`nav-${paso}`).scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+  function editar(evento) {
+    const control = evento.target, d = control.dataset;
+    if (!d.act || d.act === "renombrar") return;
+    const valor = control.type === "checkbox" ? control.checked : control.type === "number" ? (control.value.trim() === "" ? NaN : control.valueAsNumber) : control.value;
+    const linea = d.linea ? buscarLinea(d.linea) : null;
+    switch (d.act) {
+      case "oc": buscarOC(d.oc)[d.campo] = valor; break;
+      case "linea": linea[d.campo] = valor; sincronizar(fuente(d.linea), linea); break;
+      case "referencia": estado.referencia = valor; break;
+      case "incluir": estado.incluidas = valor ? [...new Set([...estado.incluidas, d.oc])] : estado.incluidas.filter(id => id !== d.oc); break;
+      case "cargo": estado.cargos.find(c => c.id === d.cargo)[d.campo] = valor; break;
+      case "reparto": {
+        const esRecepcion = d.contexto === "recepcion" || d.contexto === "costos";
+        (esRecepcion ? linea.recepcion : linea.reparto)[Number(d.indice)][d.campo] = valor;
+        if (esRecepcion) linea.recepcionManual = true;
+        else sincronizar(buscarOC(d.oc), linea);
+        break;
+      }
+      case "traslado": estado.traslado[d.campo] = valor; break;
+      default: return;
+    }
+    marcarCambio(estado.paso);
+    renderizar();
+  }
+  document.addEventListener("input", evento => {
+    if (evento.target.matches('input:not([type="checkbox"])')) editar(evento);
+  });
+  document.addEventListener("change", evento => {
+    if (evento.target.matches('select, input[type="checkbox"]')) editar(evento);
+    if (evento.target.dataset.act === "renombrar") {
+      const control = evento.target, etiqueta = estado.etiquetas.find(e => e.id === control.dataset.etiqueta);
+      const nombre = control.value.trim(), mensaje = validarNombre(nombre, etiqueta.id);
+      $("error-etiqueta").textContent = mensaje;
+      if (mensaje) control.value = etiqueta.nombre;
+      else {
+        if (etiqueta.nombre !== nombre && estado.cargos.some(c => c.etiquetaId === etiqueta.id)) marcarCambio(4);
+        etiqueta.nombre = nombre;
+        control.value = nombre;
+        renderizar();
+      }
+    }
+  });
+  function validarNombre(nombre, id) {
+    if (!nombre) return "Escribe el nombre de la etiqueta.";
+    if (estado.etiquetas.some(e => e.id !== id && e.nombre.trim().toLocaleLowerCase("es") === nombre.toLocaleLowerCase("es"))) return "Ya existe una etiqueta con ese nombre.";
+    return "";
+  }
+  $("form-etiqueta").addEventListener("submit", evento => {
+    evento.preventDefault();
+    const nombre = $("nueva-etiqueta").value.trim(), mensaje = validarNombre(nombre);
+    $("error-etiqueta").textContent = mensaje;
+    if (mensaje) return;
+    estado.etiquetas.push({ id: `E${++secuencia}`, nombre, activa: true });
+    $("nueva-etiqueta").value = "";
+    renderizar();
+    $("nueva-etiqueta").focus();
+  });
+  document.addEventListener("click", evento => {
+    const control = evento.target.closest("button");
+    if (!control || control.disabled) return;
+    const d = control.dataset;
+    if (d.paso) { abrirPaso(Number(d.paso)); return; }
+    if (control.id === "btn-etiquetas") { $("dlg-etiquetas").showModal(); return; }
+    if (control.id === "cerrar-etiquetas") { $("dlg-etiquetas").close(); return; }
+    if (control.id === "btn-restablecer") { inicializar(); return; }
+    if (control.id === "btn-enviar-validacion") {
+      if (!resultado.ok) return;
+      estado.enviadas = resultado.lineas.map(l => l.lineaId);
+      estado.enviadas.forEach(id => { const linea = buscarLinea(id); linea.recibidoAlEnviar = M.totalRecibido(linea); });
+      estado.estado = "En validación de Costos";
+      estado.aviso = false;
+      abrirPaso(5);
+      return;
+    }
+    if (control.id === "btn-aprobar") {
+      if (!resultado.ok || erroresCostos().length) return;
+      estado.estado = "Pendiente de contabilizar";
+      renderizar();
+      return;
+    }
+    const linea = d.linea ? buscarLinea(d.linea) : null;
+    switch (d.act) {
+      case "agregar-proyecto":
+      case "quitar-proyecto": {
+        const esRecepcion = d.contexto === "recepcion" || d.contexto === "costos";
+        const entradas = esRecepcion ? linea.recepcion : linea.reparto;
+        if (d.act === "quitar-proyecto") entradas.splice(Number(d.indice), 1);
+        else {
+          const proyecto = proyectos.find(p => !entradas.some(e => e.proyecto === p));
+          if (!proyecto) return;
+          entradas.push({ proyecto, [buscarOC(d.oc).tipo === "servicio" ? "porcentaje" : "cantidad"]: NaN });
+        }
+        if (esRecepcion) linea.recepcionManual = true;
+        else sincronizar(buscarOC(d.oc), linea);
+        break;
+      }
+      case "sincronizar": linea.recepcionManual = false; sincronizar(buscarOC(d.oc), linea); break;
+      case "agregar-cargo": estado.cargos.push({ id: `C${++secuencia}`, etiquetaId: "", documento: "", aplicaA: "todas", monto: NaN }); break;
+      case "quitar-cargo": estado.cargos = estado.cargos.filter(c => c.id !== d.cargo); break;
+      case "activar-etiqueta": {
+        const etiqueta = estado.etiquetas.find(e => e.id === d.etiqueta);
+        etiqueta.activa = !etiqueta.activa;
+        renderizar();
+        return;
+      }
+      default: return;
+    }
+    marcarCambio(estado.paso);
+    renderizar();
+    if (!document.contains(control)) $(`titulo-${estado.paso}`).focus({ preventScroll: true });
+  });
+  inicializar();
+})();
   </script>
 </body>
 </html>
