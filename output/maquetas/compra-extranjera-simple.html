@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Compra extranjera · BuildReq</title>
+</head>
+<body>
+  <main id="app"></main>
+  <p>Maqueta en construcción.</p>
+  <script id="motor-compra-extranjera">
+"use strict";
+
+function redondear2(x) {
+  // Desplazar el exponente también admite números escritos en notación científica.
+  const [coeficiente, exponente = "0"] = String(x).split("e");
+  return Number(`${Math.round(Number(`${coeficiente}e${Number(exponente) + 2}`))}e-2`);
+}
+
+function repartirCentavos(total, pesos) {
+  const base = pesos.reduce((suma, peso) => suma + peso, 0);
+  if (base === 0) throw new Error("No hay base para repartir.");
+  const centavos = Math.round(redondear2(total) * 100);
+  const cuotas = pesos.map(peso => centavos * (peso / base));
+  const partes = cuotas.map(cuota => Math.floor(cuota + 1e-9));
+  const orden = cuotas.map((cuota, indice) => ({ indice, resto: cuota - partes[indice] }))
+    .sort((a, b) => b.resto - a.resto || a.indice - b.indice);
+  const faltantes = centavos - partes.reduce((suma, parte) => suma + parte, 0);
+  for (let i = 0; i < faltantes; i++) partes[orden[i].indice]++;
+  return partes.map(parte => parte / 100);
+}
+
+function totalRecibido(linea) {
+  return (linea.recepcion || []).reduce((suma, entrada) => suma + entrada.cantidad, 0);
+}
+
+function valorRecibidoHNL(oc, linea) {
+  return redondear2(totalRecibido(linea) * linea.precioUnitario * oc.tasaCambio);
+}
+
+function formatoNumero(n) {
+  return new Intl.NumberFormat("es-HN", { maximumFractionDigits: 2 }).format(n);
+}
+
+function hayProyectoRepetido(reparto) {
+  return new Set(reparto.map(entrada => entrada.proyecto)).size !== reparto.length;
+}
+
+function errorRepartoOC(linea, tipo) {
+  const reparto = linea.reparto || [];
+  if (reparto.length === 0) return "Asigna al menos un proyecto.";
+  if (hayProyectoRepetido(reparto)) return "Un proyecto aparece dos veces en el reparto.";
+  const servicio = tipo === "servicio";
+  const campo = servicio ? "porcentaje" : "cantidad";
+  if (reparto.some(entrada => !Number.isFinite(entrada[campo]) || entrada[campo] <= 0)) {
+    return servicio ? "Cada proyecto debe tener un porcentaje mayor que cero."
+      : "Cada proyecto debe tener una cantidad mayor que cero.";
+  }
+  const suma = reparto.reduce((total, entrada) => total + entrada[campo], 0);
+  if (Math.abs(suma - (servicio ? 100 : linea.cantidad)) >= 0.005) {
+    return servicio ? `Los porcentajes suman ${formatoNumero(suma)} % y deben sumar 100 %.`
+      : `El reparto suma ${formatoNumero(suma)} y la línea pide ${formatoNumero(linea.cantidad)}. Deben coincidir.`;
+  }
+  return null;
+}
+
+function errorRecepcion(linea) {
+  const recepcion = linea.recepcion || [];
+  if (hayProyectoRepetido(recepcion)) return "Un proyecto aparece dos veces en el reparto.";
+  if (recepcion.some(entrada => !Number.isFinite(entrada.cantidad) || entrada.cantidad < 0)) {
+    return "La cantidad recibida no puede ser negativa.";
+  }
+  const total = totalRecibido(linea);
+  if (total > linea.cantidad + 0.005) {
+    return `Se recibieron ${formatoNumero(total)} y la OC solo pide ${formatoNumero(linea.cantidad)}.`;
+  }
+  return null;
+}
+
+function motivoNoElegible(oc) {
+  if (oc.tipo === "servicio") return "Los servicios no se nacionalizan: se reparten por porcentaje.";
+  if (!oc.internacional) return "Solo se nacionalizan compras internacionales.";
+  if (!oc.bodegaVirtual) return "La OC debe usar bodega virtual.";
+  if (!oc.lineas.some(linea => totalRecibido(linea) > 0)) {
+    return "Registra la recepción antes de nacionalizar.";
+  }
+  return null;
+}
+
+function calcularNacionalizacion({ ocs, cargos }) {
+  const errores = [];
+  const elegibles = [];
+  if (ocs.length === 0) errores.push("Agrega al menos una OC a la nacionalización.");
+  for (const oc of ocs) {
+    const motivo = motivoNoElegible(oc);
+    if (motivo) errores.push(`${oc.id}: ${motivo}`);
+    else elegibles.push(oc);
+  }
+  const participantes = [];
+  for (const oc of elegibles) {
+    for (const linea of oc.lineas) {
+      const error = errorRecepcion(linea);
+      if (error) errores.push(`${linea.id}: ${error}`);
+      const recibido = totalRecibido(linea);
+      if (recibido > 0) {
+        participantes.push({ oc, linea, recibido, baseHNL: valorRecibidoHNL(oc, linea) });
+      }
+    }
+  }
+  const esDestino = (participante, cargo) => cargo.aplicaA === "todas" || participante.oc.id === cargo.aplicaA;
+  for (const cargo of cargos) {
+    if (!cargo.etiqueta || !cargo.etiqueta.trim()) {
+      errores.push("Elige una etiqueta para cada cargo.");
+    } else if (!Number.isFinite(cargo.monto) || cargo.monto <= 0) {
+      errores.push(`El cargo «${cargo.etiqueta}» debe tener un monto mayor que cero.`);
+    } else if (cargo.aplicaA !== "todas" && !ocs.some(oc => oc.id === cargo.aplicaA)) {
+      errores.push(`El cargo «${cargo.etiqueta}» apunta a ${cargo.aplicaA}, que no está en esta nacionalización.`);
+    } else if (participantes.filter(p => esDestino(p, cargo)).reduce((suma, p) => suma + p.baseHNL, 0) === 0) {
+      errores.push(`El cargo «${cargo.etiqueta}» no tiene mercancía recibida sobre la cual repartirse.`);
+    }
+  }
+  if (errores.length > 0) {
+    return { ok: false, errores, lineas: [], totales: { baseHNL: 0, cargos: 0, costoTotal: 0 }, porProyecto: [] };
+  }
+
+  const lineas = participantes.map(({ oc, linea, recibido, baseHNL }) => ({
+    ocId: oc.id, lineaId: linea.id, articulo: linea.articulo, recibido, baseHNL,
+    costoUnitarioPrevio: baseHNL / recibido, cargos: []
+  }));
+  for (const cargo of cargos) {
+    const indices = participantes.map((p, indice) => esDestino(p, cargo) ? indice : -1)
+      .filter(indice => indice >= 0);
+    const montos = repartirCentavos(cargo.monto, indices.map(indice => lineas[indice].baseHNL));
+    indices.forEach((indice, i) => {
+      lineas[indice].cargos.push({ cargoId: cargo.id, etiqueta: cargo.etiqueta, monto: montos[i] });
+    });
+  }
+
+  // Acumular importes ya repartidos en centavos evita arrastrar fracciones binarias.
+  const sumarImportes = importes => importes.reduce((suma, monto) => suma + Math.round(monto * 100), 0) / 100;
+  const proyectos = new Map();
+  lineas.forEach((resultado, indice) => {
+    resultado.cargoTotal = sumarImportes(resultado.cargos.map(cargo => cargo.monto));
+    resultado.costoTotal = redondear2(resultado.baseHNL + resultado.cargoTotal);
+    resultado.costoUnitario = resultado.costoTotal / resultado.recibido;
+    const recepcion = participantes[indice].linea.recepcion.filter(entrada => entrada.cantidad > 0);
+    const costos = repartirCentavos(resultado.costoTotal, recepcion.map(entrada => entrada.cantidad));
+    resultado.porProyecto = recepcion.map((entrada, i) => {
+      proyectos.set(entrada.proyecto, (proyectos.get(entrada.proyecto) || 0) + Math.round(costos[i] * 100));
+      return { proyecto: entrada.proyecto, cantidad: entrada.cantidad, costo: costos[i] };
+    });
+  });
+  return {
+    ok: true, errores: [], lineas,
+    totales: {
+      baseHNL: sumarImportes(lineas.map(linea => linea.baseHNL)),
+      cargos: redondear2(cargos.reduce((suma, cargo) => suma + cargo.monto, 0)),
+      costoTotal: sumarImportes(lineas.map(linea => linea.costoTotal))
+    },
+    porProyecto: Array.from(proyectos, ([proyecto, centavos]) => ({ proyecto, costo: centavos / 100 }))
+  };
+}
+
+function repartirPorcentaje(monto, reparto) {
+  const montos = repartirCentavos(monto, reparto.map(entrada => entrada.porcentaje));
+  return reparto.map((entrada, i) => ({ proyecto: entrada.proyecto, porcentaje: entrada.porcentaje, monto: montos[i] }));
+}
+
+function calcularTraslado({ costoUnitario, disponible, cantidad, origen, destino }) {
+  if (!Number.isFinite(cantidad) || cantidad <= 0) {
+    return { ok: false, error: "La cantidad a trasladar debe ser mayor que cero." };
+  }
+  if (origen === destino) {
+    return { ok: false, error: "El proyecto destino debe ser distinto del origen." };
+  }
+  if (cantidad > disponible) {
+    return { ok: false, error: `No puedes trasladar más de ${formatoNumero(disponible)} unidades disponibles en ${origen}.` };
+  }
+  return { ok: true, costo: redondear2(costoUnitario * cantidad) };
+}
+
+globalThis.MotorCompraExtranjera = {
+  redondear2, repartirCentavos, totalRecibido, valorRecibidoHNL, errorRepartoOC,
+  errorRecepcion, motivoNoElegible, calcularNacionalizacion, repartirPorcentaje,
+  calcularTraslado, formatoNumero
+};
+  </script>
+</body>
+</html>
