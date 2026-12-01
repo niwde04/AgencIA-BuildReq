@@ -67,3 +67,18 @@ test("ronda 3: los servicios muestran su factura repartida por porcentaje", () =
   assert.ok(html.includes("Los servicios mantienen su factura y la reparten por porcentaje entre proyectos."));
   assert.ok(!html.includes("Los servicios no pasan por tránsito"), "El texto anterior debe desaparecer");
 });
+
+// Ronda 3: la interfaz llamaba a porcentaje() sin definirla y la página quedaba en blanco.
+test("toda función llamada sin punto en la interfaz está definida", () => {
+  const ui = html.match(/<script id="ui-compra-extranjera">([\s\S]*?)<\/script>/)[1];
+  const definidas = new Set();
+  for (const m of ui.matchAll(/\bfunction\s+([A-Za-z_$][\w$]*)/g)) definidas.add(m[1]);
+  for (const m of ui.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/g)) definidas.add(m[1]);
+  for (const m of ui.matchAll(/(?:\(|,)\s*([A-Za-z_$][\w$]*)\s*(?==>|,|\))/g)) definidas.add(m[1]);
+  for (const m of ui.matchAll(/\b([A-Za-z_$][\w$]*)\s*=>/g)) definidas.add(m[1]);
+  const globales = new Set(["Number", "String", "Array", "Object", "Boolean", "Math", "Intl", "Set", "Map", "Event", "if", "for", "while", "switch", "catch", "return", "typeof", "function"]);
+  // Llamada real: el paréntesis va pegado al nombre; se ignoran métodos (.x(), selectores CSS (:not() y textos con espacio antes del paréntesis.
+  const llamadas = new Set([...ui.matchAll(/(?<![.\w$:-])([A-Za-z_$][\w$]*)\(/g)].map(m => m[1]));
+  const faltan = [...llamadas].filter(n => !definidas.has(n) && !globales.has(n));
+  assert.deepEqual(faltan, [], `Funciones llamadas sin definir: ${faltan.join(", ")}`);
+});

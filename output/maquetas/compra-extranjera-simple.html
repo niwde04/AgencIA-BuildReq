@@ -302,7 +302,7 @@ globalThis.MotorCompraExtranjera = {
   const nombresPasos = ["Orden de compra", "Factura del proveedor", "Recepción", "Nacionalización", "Validación de Costos"];
   const textosBR = [
     ["La OC ya marca compra «extranjera», moneda USD y tasa de cambio, pero pertenece a un solo proyecto.", "Opción «Bodega virtual» en la OC: cada línea reparte cantidades por proyecto (servicios, por porcentaje). Acordado en la reunión del 30 de noviembre."],
-    ["La factura se crea desde una recepción: una recepción, una factura.", "En compras internacionales la factura se registra desde la OC, antes de que llegue la mercancía, y queda como inventario en tránsito. La recepción se vincula a esa factura y no crea otra. Propuesta a confirmar con Contabilidad."],
+    ["La factura se crea desde una recepción: una recepción, una factura.", "En compras internacionales la factura se registra desde la OC, antes de que llegue la mercancía, y queda como inventario en tránsito. La recepción se vincula a esa factura y no crea otra. Propuesta a confirmar con Contabilidad. Los servicios mantienen su factura y la reparten por porcentaje entre proyectos."],
     ["La recepción registra cantidades por almacén y el inventario ya se guarda por proyecto y almacén, como en los almacenes compartidos.", "Si el almacén es virtual, el detalle abre la sección de proyectos con el reparto de la OC precargado. Bodega confirma lo que llegó para cada proyecto. El costo todavía es provisional."],
     ["Los «otros cargos» de la recepción son texto libre y quedan atados a una sola recepción.", "Documento nuevo de nacionalización: agrupa una o varias OC del mismo embarque, cada cargo lleva una etiqueta y se reparte según el valor de la factura en lempiras. En SAP corresponde a «Precios de entrega»."],
     ["Las facturas pasan a «Pendiente de contabilizar» y Contabilidad las procesa en su bandeja.", "Para bodega virtual se agrega un paso previo: Costos revisa y ajusta el reparto por proyecto y luego pasa a Contabilidad. Un traslado posterior sale con el último costo."]
@@ -314,6 +314,7 @@ globalThis.MotorCompraExtranjera = {
     ? new Intl.NumberFormat("es-HN", { minimumFractionDigits: decimales, maximumFractionDigits: decimales }).format(valor) : "—";
   const dinero = (valor, moneda = "HNL", decimales = 2) => Number.isFinite(valor) ? `${moneda === "USD" ? "US$" : "L"} ${numero(valor, decimales)}` : "—";
   const unidades = valor => Number.isFinite(valor) ? M.formatoNumero(valor) : "—";
+  const porcentaje = valor => Number.isFinite(valor) ? `${numero(valor)} %` : "—";
   const proyectoNombre = id => `${id} · Proyecto ${id.slice(1)}`;
   const copiar = reparto => reparto.map(entrada => ({ ...entrada }));
   const buscarOC = id => estado.ocs.find(oc => oc.id === id);
@@ -342,7 +343,7 @@ globalThis.MotorCompraExtranjera = {
       paso: 1, estado: "Borrador", aviso: false, referencia: "BL-2026-118", incluidas: ["OC-001", "OC-002"], enviadas: [],
       ocs: [bienes("OC-001", "Llantas", 100, "INV-77801"), bienes("OC-002", "Baterías", 200, "INV-77802"), {
         id: "OC-003", proveedor: "Servicios técnicos (ejemplo)", tipo: "servicio", internacional: false,
-        bodegaVirtual: true, moneda: "HNL", tasaCambio: 1,
+        bodegaVirtual: true, moneda: "HNL", tasaCambio: 1, factura: "FS-1045",
         lineas: [{ id: "OC-003-1", articulo: "Servicio especializado", cantidad: 1, precioUnitario: 40000,
           reparto: [{ proyecto: "P1", porcentaje: 50 }, { proyecto: "P2", porcentaje: 50 }] }]
       }],
@@ -473,7 +474,18 @@ globalThis.MotorCompraExtranjera = {
   }
   function pasoDos() {
     return `<h1 id="titulo-2" tabindex="-1">Factura del proveedor</h1><p class="secundario">Registra la factura para reconocer el inventario en tránsito.</p>` + estado.ocs.map(oc => oc.tipo === "servicio"
-      ? `<article class="tarjeta"><h2>${oc.id} · ${escapar(oc.proveedor)}</h2><p>Los servicios no pasan por tránsito: se reciben con acta de recepción.</p></article>`
+      ? `<article class="tarjeta" data-key="factura-${oc.id}"><div class="fila entre"><h2>${oc.id} · ${escapar(oc.proveedor)}</h2><span class="chip">Servicio</span></div>
+        <label class="campo">Factura N°${campo(`${oc.id}-factura`, `Factura N° ${oc.id}`, oc.factura, { act: "oc", oc: oc.id, campo: "factura" }, "text")}</label>
+        ${tabla(["Servicio", `Total ${oc.moneda === "USD" ? "US$" : "L"}`, "Tasa", "Total L"], oc.lineas.map(linea => {
+          const total = M.redondear2(linea.cantidad * linea.precioUnitario * oc.tasaCambio);
+          return `<tr><td>${escapar(linea.articulo)}</td>${celda(dinero(M.redondear2(linea.cantidad * linea.precioUnitario), oc.moneda))}${celda(numero(oc.tasaCambio, 4))}${celda(dinero(total))}</tr>`;
+        }).join(""), "", [1, 2, 3])}
+        ${oc.bodegaVirtual ? oc.lineas.map(linea => {
+          const mensaje = M.errorRepartoOC(linea, "servicio");
+          const montos = !mensaje ? M.repartirPorcentaje(M.redondear2(linea.cantidad * linea.precioUnitario * oc.tasaCambio), linea.reparto) : [];
+          return `<h3>Reparto de la factura</h3>${mensaje ? error(mensaje) : tabla(["Proyecto", "Porcentaje", "Monto L"], linea.reparto.map((entrada, i) => `<tr><td>${escapar(proyectoNombre(entrada.proyecto))}</td>${celda(porcentaje(entrada.porcentaje))}${celda(dinero(montos[i]?.monto))}</tr>`).join(""), "", [1, 2])}`;
+        }).join("") : '<p class="secundario">Sin bodega virtual: la factura va a un solo proyecto, como hoy.</p>'}
+        <p>El servicio se recibe con acta de recepción y su factura se reparte por porcentaje entre los proyectos. No pasa por inventario en tránsito ni por nacionalización.</p><p class="aviso">Anticipo 100 %: se registra con el flujo de anticipos que ya tiene BR.</p></article>`
       : `<article class="tarjeta" data-key="factura-${oc.id}"><div class="fila entre"><h2>${oc.id} · ${escapar(oc.proveedor)}</h2><span class="chip advertencia">En tránsito</span></div>
         <label class="campo">Factura N°${campo(`${oc.id}-factura`, `Factura N° ${oc.id}`, oc.factura, { act: "oc", oc: oc.id, campo: "factura" }, "text")}</label>
         ${tabla(["Artículo", "Cantidad", "Precio US$", "Total US$", "Tasa", "Total L", "C.U. provisional L"], oc.lineas.map(linea => {
@@ -579,7 +591,8 @@ globalThis.MotorCompraExtranjera = {
     if (invalidos.length && $("btn-aprobar")) $("btn-aprobar").disabled = true;
     const indicadores = [
       invalidos.length || estado.ocs.some(oc => oc.bodegaVirtual && oc.lineas.some(l => M.errorRepartoOC(l, oc.tipo))),
-      invalidos.some(input => fuente(input.dataset.linea)?.tipo === "bienes" || input.dataset.campo === "tasaCambio"),
+      invalidos.some(input => fuente(input.dataset.linea)?.tipo === "bienes" || input.dataset.campo === "tasaCambio")
+        || estado.ocs.some(oc => oc.tipo === "servicio" && oc.bodegaVirtual && oc.lineas.some(l => M.errorRepartoOC(l, "servicio"))),
       estado.ocs.some(oc => oc.tipo === "bienes" && oc.bodegaVirtual && oc.lineas.some(l => M.errorRecepcion(l))),
       !resultado.ok,
       estado.estado !== "Borrador" && (erroresCostos().length || !resultado.ok || invalidos.length)
