@@ -171,3 +171,16 @@ Si el estado no es "Borrador" y se cambia cualquier dato de los pasos 1 a 4, el 
 - Cambiar el motor, persistir datos, backend, cambios en `client/`, `server/`, `drizzle/` o `shared/`.
 - Asientos contables detallados: las cuentas las definirá Contabilidad.
 - Anticipos, pagos, DMC y FYDUCA: aquí solo se mencionan.
+
+## Rondas de corrección
+
+### Ronda 2: cuatro ajustes encontrados al usar la maqueta
+
+La ronda 1 quedó bien en general: no rehagas nada fuera de estos puntos y no toques el motor.
+
+1. **El simulador de traslado no cambia el estado.** Hoy, con el estado "Pendiente de contabilizar", cambiar cantidad, artículo, origen o destino en `#traslado` lo devuelve a "En validación de Costos". El traslado es una simulación posterior: editarlo **nunca** llama a `marcarCambio` ni cambia `#res-estado`. Criterio: enviar, aprobar, escribir 60 en la cantidad del traslado → aparece "No puedes trasladar más de 50 unidades disponibles en P1." y `#res-estado` sigue en "Pendiente de contabilizar".
+2. **La recepción solo copia un reparto válido de la OC.** Hoy, con llantas repartidas 50 y 40 en el paso 1 (error), la recepción copia 50/40 y el resumen baja a L 784,174.50, como si fuera una recepción parcial. Regla nueva: `sincronizar` copia el reparto a la recepción solo si `errorRepartoOC(linea, oc.tipo)` es `null`; si hay error, la recepción conserva lo que tenía. Criterio: con 50 y 40 en el paso 1, `#res-costo` sigue en "L 876,215.00" y el paso 3 no muestra aviso de recepción parcial; al volver a 50 y 50, todo sigue igual que en el ejemplo. "Usar reparto de la OC" (paso 3) tampoco copia un reparto con error: si lo hay, muestra junto al botón "Corrige primero el reparto de la OC en el paso 1." y no cambia la recepción.
+3. **El cambio se marca según el paso del control, no según el paso visible.** `marcarCambio` debe recibir el número del paso al que pertenece el control editado (la `section#paso-N` que lo contiene) y no `estado.paso`. Criterio: con el estado "En validación de Costos" y el paso 5 abierto, cambiar por código el valor de `#OC-001-1-precio` y disparar su evento `input` deja el estado en "Borrador" con el aviso visible.
+4. **"Restablecer ejemplo" deja visible el paso 1.** Después de restablecer, la barra `#pasos` se desplaza para que el botón del paso 1 quede visible (a 375 px hoy queda mostrando el paso 5). Además, en las tablas, los encabezados de columnas numéricas (cantidades, porcentajes, importes y costos) se alinean a la derecha como sus celdas.
+
+Criterio general de la ronda: `node --test "output/maquetas/pruebas/*.test.mjs"` sigue pasando y todo lo verificado en la ronda 1 se mantiene (valores del ejemplo, casos de la tabla de errores, foco al escribir, 375 px sin scroll horizontal, consola sin errores).
