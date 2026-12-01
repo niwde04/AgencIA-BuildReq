@@ -449,6 +449,37 @@ describe("mapPayment", () => {
   });
 });
 
+describe("redondeo a centavos antes de comparar", () => {
+  it("la conciliación se balancea con los montos que realmente se envían", () => {
+    expect(
+      errorsOf(
+        mapReconciliation({
+          externalReference: "R-1", supplierErpId: SUP, projectCode: "P", currency: "HNL", reconDate: null,
+          documents: [
+            { type: "invoice", erpId: INV, amount: "100.0050" },
+            { type: "payment", erpId: PAY, amount: "50.0025" },
+            { type: "credit_note", erpId: NC, amount: "50.0025" },
+          ],
+        })
+      )
+    ).toEqual(["La conciliación no está balanceada: diferencia 0.01."]);
+  });
+  it("las asignaciones del pago se comparan ya redondeadas", () => {
+    expect(
+      errorsOf(
+        mapPayment({
+          ...paymentInput(),
+          total: "100.0100",
+          allocations: [
+            { invoiceErpId: INV, amount: "50.0050" },
+            { invoiceErpId: NC, amount: "50.0050" },
+          ],
+        })
+      )
+    ).toEqual(["Las asignaciones (100.02) superan el total del pago (100.01)."]);
+  });
+});
+
 describe("mapReconciliation", () => {
   const base = () => ({
     externalReference: "ANT-7-FT-30",
