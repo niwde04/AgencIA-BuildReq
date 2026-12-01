@@ -38,19 +38,45 @@ function assertCanControl(user: User) {
   }
 }
 
+async function adminAction<T>(action: () => Promise<T | null>): Promise<T> {
+  try {
+    const result = await action();
+    if (result === null) {
+      throw new TRPCError({
+        code: "NOT_FOUND",
+        message: "La operación no existe.",
+      });
+    }
+    return result;
+  } catch (error) {
+    if (error instanceof admin.ErpSyncAdminError) {
+      throw new TRPCError({
+        code: "BAD_REQUEST",
+        message: error.message,
+        cause: error,
+      });
+    }
+    throw error;
+  }
+}
+
+const operationStatus = z.enum([
+  "pending",
+  "waiting_dependency",
+  "blocked",
+  "uncertain",
+  "accepted",
+  "synced",
+  "review",
+  "dead",
+  "awaiting_approval",
+  "cancelled",
+  "fix_in_sap",
+]);
+
 const listInput = z.object({
-  status: z
-    .enum([
-      "pending",
-      "waiting_dependency",
-      "blocked",
-      "uncertain",
-      "accepted",
-      "synced",
-      "review",
-      "dead",
-    ])
-    .optional(),
+  status: operationStatus.optional(),
+  statuses: z.array(operationStatus).min(1).max(11).optional(),
   kind: z
     .enum([
       "supplier.upsert",
@@ -115,6 +141,68 @@ export const erpSyncRouter = router({
         }
         throw error;
       }
+    }),
+
+  approve: protectedProcedure
+    .input(
+      z.object({ ids: z.array(z.number().int().positive()).min(1).max(100) })
+    )
+    .mutation(({ ctx, input }) => {
+      assertCanManage(ctx.user);
+      return adminAction(() =>
+        admin.approveErpSyncOperations(input.ids, ctx.user.id)
+      );
+    }),
+
+  cancel: protectedProcedure
+    .input(
+      z.object({
+        id: z.number().int().positive(),
+        reason: z.string().trim().min(5).max(500),
+      })
+    )
+    .mutation(({ ctx, input }) => {
+      assertCanManage(ctx.user);
+      return adminAction(() =>
+        admin.cancelErpSyncOperation(input.id, input.reason, ctx.user.id)
+      );
+    }),
+
+  restore: protectedProcedure
+    .input(z.object({ id: z.number().int().positive() }))
+    .mutation(({ ctx, input }) => {
+      assertCanManage(ctx.user);
+      return adminAction(() =>
+        admin.restoreErpSyncOperation(input.id, ctx.user.id)
+      );
+    }),
+
+  markFixInSap: protectedProcedure
+    .input(
+      z.object({
+        id: z.number().int().positive(),
+        note: z.string().trim().min(5).max(1000),
+      })
+    )
+    .mutation(({ ctx, input }) => {
+      assertCanManage(ctx.user);
+      return adminAction(() =>
+        admin.markErpSyncFixInSap(input.id, input.note, ctx.user.id)
+      );
+    }),
+
+  resolveFixInSap: protectedProcedure
+    .input(
+      z.object({
+        id: z.number().int().positive(),
+        note: z.string().trim().min(3).max(1000),
+      })
+    )
+    .mutation(({ ctx, input }) => {
+      assertCanManage(ctx.user);
+      return adminAction(() =>
+        admin.resolveErpSyncFixInSap(input.id, input.note, ctx.user.id)
+      );
     }),
 
   enqueueFinancialGroups: protectedProcedure.mutation(({ ctx }) => {

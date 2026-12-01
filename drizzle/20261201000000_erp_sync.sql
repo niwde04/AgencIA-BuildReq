@@ -12,7 +12,8 @@ CREATE TABLE IF NOT EXISTS private.erp_sync_operations (
   entity_id text NOT NULL,
   status text NOT NULL DEFAULT 'pending' CHECK (status IN (
     'pending', 'waiting_dependency', 'blocked', 'uncertain',
-    'accepted', 'synced', 'review', 'dead'
+    'accepted', 'synced', 'review', 'dead',
+    'awaiting_approval', 'cancelled', 'fix_in_sap'
   )),
   attempts integer NOT NULL DEFAULT 0,
   next_run_at timestamptz NOT NULL DEFAULT now(),
@@ -20,6 +21,19 @@ CREATE TABLE IF NOT EXISTS private.erp_sync_operations (
   last_error text,
   send_started_at timestamptz,
   accepted_at timestamptz,
+  prepared_payload jsonb,
+  prepared_hash text,
+  prepared_review jsonb,
+  prepared_at timestamptz,
+  approved_hash text,
+  approved_by integer,
+  approved_at timestamptz,
+  cancelled_by integer,
+  cancelled_at timestamptz,
+  cancel_reason text,
+  fix_note text,
+  fix_marked_by integer,
+  fix_marked_at timestamptz,
   lease_token uuid,
   lease_expires_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -37,6 +51,8 @@ CREATE TABLE IF NOT EXISTS private.erp_sync_attempts (
   attempts integer NOT NULL,
   remote_id uuid,
   last_error text,
+  actor_id integer,
+  note text,
   created_at timestamptz NOT NULL DEFAULT now()
 );
 

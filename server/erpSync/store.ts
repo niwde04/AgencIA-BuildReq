@@ -38,6 +38,7 @@ type OperationRow = {
   status: ErpSyncOperation["status"];
   attempts: string | number;
   remote_id: string | null;
+  approved_hash: string | null;
   send_started_at: Date | string | null;
   accepted_at: Date | string | null;
   created_at: Date | string;
@@ -112,6 +113,7 @@ export function createErpSyncStore(): ErpSyncStore {
           status: row.status,
           attempts: Number(row.attempts),
           remoteId: row.remote_id,
+          approvedHash: row.approved_hash,
           sendStartedAt: row.send_started_at === null ? null : new Date(row.send_started_at),
           acceptedAt: row.accepted_at === null ? null : new Date(row.accepted_at),
           createdAt: new Date(row.created_at),
@@ -134,6 +136,21 @@ export function createErpSyncStore(): ErpSyncStore {
 
     async saveDecision(opId, leaseToken, decision) {
       const db = await requireDb();
+      const approvalUpdates: ReturnType<typeof sql>[] = [];
+      if (decision.prepared) {
+        const { body, hash, review } = decision.prepared;
+        approvalUpdates.push(sql`
+          prepared_payload = ${JSON.stringify(body)}::jsonb,
+          prepared_hash = ${hash},
+          prepared_review = ${JSON.stringify(review)}::jsonb,
+          prepared_at = now()
+        `);
+      }
+      if (decision.clearApproval === true) {
+        approvalUpdates.push(sql`
+          approved_hash = null, approved_by = null, approved_at = null
+        `);
+      }
       return db.transaction(async tx => {
         const result = await tx.execute(sql`
           UPDATE private.erp_sync_operations
@@ -142,6 +159,7 @@ export function createErpSyncStore(): ErpSyncStore {
               remote_id = ${decision.remoteId}, last_error = ${decision.lastError},
               accepted_at = ${decision.acceptedAt}, updated_at = now(),
               lease_token = null, lease_expires_at = null
+              ${approvalUpdates.length ? sql`, ${sql.join(approvalUpdates, sql`, `)}` : sql``}
           WHERE id = ${opId} AND lease_token = ${leaseToken}
           RETURNING id
         `);
