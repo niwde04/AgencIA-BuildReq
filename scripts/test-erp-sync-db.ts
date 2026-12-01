@@ -121,6 +121,7 @@ async function main() {
   await admin.query(`CREATE DATABASE "${name}"`);
   url.pathname = `/${name}`;
   const testUrl = url.toString();
+  if (process.env.KEEP_DB) console.log(`Base de prueba (se conserva): ${name}`);
   const fake = startFakeErpSync("clave-de-prueba");
   await new Promise<void>(resolve => fake.server.listen(0, "127.0.0.1", resolve));
   const fakeUrl = `http://127.0.0.1:${(fake.server.address() as AddressInfo).port}`;
@@ -175,7 +176,7 @@ async function main() {
         } else if (/int|serial/.test(col.data_type)) row[col.column_name] = 1;
         else if (col.data_type === "numeric") row[col.column_name] = "0";
         else if (col.data_type === "boolean") row[col.column_name] = false;
-        else if (/timestamp|date/.test(col.data_type)) row[col.column_name] = new Date("2026-12-01T00:00:00Z");
+        else if (/timestamp|date/.test(col.data_type)) row[col.column_name] = "2026-12-01 12:00:00";
         else if (/json/.test(col.data_type)) row[col.column_name] = "{}";
         else if (col.data_type === "uuid") row[col.column_name] = randomUUID();
         else if (col.data_type === "ARRAY") row[col.column_name] = "{}";
@@ -208,8 +209,8 @@ async function main() {
       id: 30, invoiceDocumentNumber: "FT-023-00000030", receiptId: 1, purchaseOrderId: 1, projectId: 1, supplierId: 15,
       currency: "HNL", status: "registrada", isFiscalDocument: true, cai: "CAI-TEST-0001", invoiceNumber: "000-001-01-00001234",
       documentRangeStart: "000-001-01-00001000", documentRangeEnd: "000-001-01-00002000",
-      postingDate: new Date("2026-12-01T00:00:00Z"), documentDueDate: new Date("2026-12-31T00:00:00Z"),
-      emissionDeadline: new Date("2027-01-31T00:00:00Z"), receiptDate: new Date("2026-12-01T00:00:00Z"),
+      postingDate: "2026-12-01 12:00:00", documentDueDate: "2026-12-31 12:00:00",
+      emissionDeadline: "2027-01-31 12:00:00", receiptDate: "2026-12-01 12:00:00",
       subtotal: "16150.0000", total: "18400.0000",
     });
     for (const [id, item, tax, subtotal, total] of [
@@ -220,8 +221,8 @@ async function main() {
       await insertRow("invoiceItems", { id, invoiceId: 30, receiptItemId: id, itemName: `Artículo ${item}`, currentSapItemCode: item, quantity: "1", taxCode: tax, subtotal, total });
       await insertRow("invoiceRetentions", { invoiceId: 30, invoiceItemId: id, retentionCatalogId: 2, retentionCode: "RT01", description: "RETENCION DEL 1%", baseAmount: subtotal, percentage: "1.0000", amount: (Number(subtotal) / 100).toFixed(4) });
     }
-    await insertRow("retentionDocuments", { invoiceId: 30, projectId: 1, supplierId: 15, status: "registrada", documentNumber: "RT-000123", currency: "HNL", total: "161.5000", documentDate: new Date("2026-12-02T00:00:00Z") });
-    await insertRow("treasuryPaymentItems", { id: 42, invoiceId: 30, status: "contabilizada", requestedAmount: "18238.5000", invoiceNetPayable: "18238.5000", currency: "HNL", sourceType: "invoice", bankPaidAmount: "18238.5000", bankPaidDate: new Date("2026-12-03T00:00:00Z"), bankReference: "TRX-1", accountedAt: new Date("2026-12-03T00:00:00Z") });
+    await insertRow("retentionDocuments", { invoiceId: 30, projectId: 1, supplierId: 15, status: "registrada", documentNumber: "RT-000123", currency: "HNL", total: "161.5000", documentDate: "2026-12-02 12:00:00" });
+    await insertRow("treasuryPaymentItems", { id: 42, invoiceId: 30, status: "contabilizada", requestedAmount: "18238.5000", invoiceNetPayable: "18238.5000", currency: "HNL", sourceType: "invoice", bankPaidAmount: "18238.5000", bankPaidDate: "2026-12-03 12:00:00", bankReference: "TRX-1", accountedAt: "2026-12-03 12:00:00" });
     await db.query("SET session_replication_role = origin");
     console.log("Datos de prueba sembrados.");
 
@@ -302,6 +303,7 @@ async function main() {
     const prepared = detail?.operation.preparedPayload as { lines: Array<{ item_code: string; tax_code: string; gross_total: string }> } | null;
     const lines = prepared?.lines.map(l => `${l.item_code}/${l.tax_code}/${l.gross_total}`);
     check("el último chequeo muestra las líneas sumarizadas por grupo e impuesto", JSON.stringify(lines) === JSON.stringify(["02030105/ISV15/17250.00", "02020601/EXE/1150.00"]), lines);
+    check("la fecha de contabilización es la que BR guarda (mediodía de Honduras)", (detail?.operation.preparedPayload as { posting_date?: string } | null)?.posting_date === "2026-12-01", detail?.operation.preparedPayload);
     check("el último chequeo compara totales con BR", detail?.operation.preparedReview?.brTotal === "18400.00" && detail?.operation.preparedReview?.sendTotal === "18400.00", detail?.operation.preparedReview);
 
     // Cambio después de aprobar.

@@ -663,7 +663,7 @@ function DashboardLayoutContent({
         return PROCUREMENT_APPROVER_MENU_PATHS.has(item.path);
       }
       if (userRole === "financiero") {
-        return item.path === "/tesoreria";
+        return item.path === "/tesoreria" || item.path === "/integracion-sap";
       }
       if (userRole === "contable") {
         return (
@@ -682,7 +682,8 @@ function DashboardLayoutContent({
           item.path === "/reportes" ||
           item.path === "/impuestos" ||
           item.path === "/retenciones" ||
-          item.path === "/tipos-retencion"
+          item.path === "/tipos-retencion" ||
+          item.path === "/integracion-sap"
         );
       }
       if (!item.roles) return true;
@@ -727,7 +728,8 @@ function DashboardLayoutContent({
     location !== "/reportes" &&
     location !== "/impuestos" &&
     location !== "/retenciones" &&
-    location !== "/tipos-retencion";
+    location !== "/tipos-retencion" &&
+    location !== "/integracion-sap";
   const isSuperintendentAllowedPath =
     location === "/" ||
     location === "/articulos" ||
@@ -752,6 +754,7 @@ function DashboardLayoutContent({
     !isAllowedCostMatrixPath &&
     userRole === "financiero" &&
     location !== "/tesoreria" &&
+    location !== "/integracion-sap" &&
     location !== "/notificaciones";
   const shouldRedirectUserManagement =
     location.startsWith("/usuarios") &&

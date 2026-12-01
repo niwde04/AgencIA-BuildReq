@@ -43,6 +43,12 @@ import { toast } from "sonner";
 
 type ListInput = inferRouterInputs<AppRouter>["erpSync"]["list"];
 type Action = { kind: "cancel" | "fix" | "resolve"; ids: number[] };
+/** «Se aprobó 1 documento» / «Se aprobaron 3 documentos». */
+function documentCount(count: number, singular: string, plural: string) {
+  return count === 1
+    ? `${singular} 1 documento`
+    : `${plural} ${count} documentos`;
+}
 function localDate(value: Date | string | null | undefined) {
   if (!value) return "—";
   const date = new Date(value);
@@ -158,6 +164,8 @@ export default function IntegracionSap() {
   const busy = working || revalidate.isPending;
   const openAction = (kind: Action["kind"], ids: number[]) => {
     setNote("");
+    // Un solo diálogo a la vez: el de la acción quedaba detrás del detalle.
+    setSelectedId(null);
     setAction({ kind, ids });
   };
   const approveIds = async (ids: number[]) => {
@@ -165,9 +173,10 @@ export default function IntegracionSap() {
     setWorking(true);
     try {
       const result = await approve.mutateAsync({ ids });
+      const approved = documentCount(result.approved.length, "Se aprobó", "Se aprobaron");
       if (result.skipped.length)
         toast.warning(
-          `Se aprobaron ${result.approved}; ${result.skipped.length} no se pudieron aprobar.`,
+          `${approved}; ${result.skipped.length} no se pudieron aprobar.`,
           {
             description: result.skipped
               .map(
@@ -178,7 +187,7 @@ export default function IntegracionSap() {
             duration: 10000,
           }
         );
-      else toast.success(`Se aprobaron ${result.approved} documentos.`);
+      else toast.success(`${approved}.`);
       setSelectedIds([]);
       await refresh();
     } catch (error) {
@@ -207,7 +216,10 @@ export default function IntegracionSap() {
               ]
             : []
         );
-        const message = `Se anularon ${results.length - failures.length} documentos; ${failures.length} fallaron.`;
+        const cancelled = documentCount(results.length - failures.length, "Se anuló", "Se anularon");
+        const message = failures.length
+          ? `${cancelled}; ${failures.length} no se pudieron anular.`
+          : `${cancelled}.`;
         if (failures.length)
           toast.warning(message, {
             description: failures.join("\n"),
