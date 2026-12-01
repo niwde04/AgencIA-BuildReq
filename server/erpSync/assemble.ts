@@ -1,9 +1,10 @@
 import type { BuildResult } from "./worker";
+import type { ErpSyncReview } from "./policy";
 import {
   mapSupplier, mapFinancialGroupItem, mapInvoice, mapRetention, mapPayment,
   type BrDocumentLine, type BrFiscalData,
 } from "./mappers";
-import { normalizePercentage, toTenThousandths } from "./money";
+import { formatCents, normalizePercentage, toTenThousandths } from "./money";
 
 export const PENDING_REMOTE_ID = "00000000-0000-0000-0000-000000000000";
 export type LinkLookup = (entityType: string, entityId: string) => string | null;
@@ -26,6 +27,7 @@ export type FiscalSource = {
 };
 export type InvoiceSource = {
   id: number; code: string | null; currency: string; cancelled: boolean;
+  total?: string;
   supplier: SupplierSource | null; projectCode: string | null;
   postingDate: Date | null; dueDate: Date | null;
   isFiscalDocument: boolean; fiscal: FiscalSource;
@@ -51,6 +53,12 @@ const fiscalData = (src: FiscalSource): BrFiscalData => ({
   ...src, issuanceDeadline: toBrDate(src.issuanceDeadline),
 });
 
+function withReview(
+  build: Extract<BuildResult, { kind: "ready" }>, review: ErpSyncReview,
+): BuildResult {
+  return { ...build, review };
+}
+
 function missingGroups(lines: Array<{ item_code: string }>, links: LinkLookup): string[] {
   return Array.from(new Set(lines.map(line => line.item_code)))
     .filter(code => !links("financial_group", code));
@@ -73,7 +81,7 @@ export function assembleSupplierBuild(src: SupplierSource | null): BuildResult {
   if (!src) return invalid("El proveedor ya no existe en BuildReq.");
   const result = mapSupplier(src);
   return result.ok
-    ? { kind: "ready", body: result.payload, lookupCode: result.payload.code }
+    ? withReview({ kind: "ready", body: result.payload, lookupCode: result.payload.code }, { warnings: [] })
     : { kind: "invalid", errors: result.errors };
 }
 
@@ -81,7 +89,7 @@ export function assembleFinancialGroupBuild(src: FinancialGroupSource | null): B
   if (!src) return invalid("El grupo financiero ya no existe en BuildReq.");
   const result = mapFinancialGroupItem(src);
   return result.ok
-    ? { kind: "ready", body: result.payload, lookupCode: result.payload.code }
+    ? withReview({ kind: "ready", body: result.payload, lookupCode: result.payload.code }, { warnings: [] })
     : { kind: "invalid", errors: result.errors };
 }
 
@@ -105,9 +113,29 @@ export function assembleInvoiceBuild(src: InvoiceSource | null, links: LinkLooku
   const messages: string[] = [];
   if (!supplierErpId) addSupplier(src.supplier, dependencies, messages);
   addGroups(missingGroups(result.payload.lines, links), dependencies, messages);
-  return dependencies.length
-    ? { kind: "waiting", dependencies, message: messages.join(" ") }
-    : { kind: "ready", body: result.payload, lookupCode: result.payload.code };
+  if (dependencies.length) return { kind: "waiting", dependencies, message: messages.join(" ") };
+
+  // mapInvoice siempre completa gross_total, aunque el contrato de ERP Sync lo declare opcional.
+  const sendTotal = formatCents(result.payload.lines.reduce(
+    (total, line) => total + toTenThousandths(line.gross_total!), BigInt(0),
+  ));
+  let brTotal: string | undefined;
+  const warnings: string[] = [];
+  if (src.total !== undefined) {
+    try {
+      brTotal = formatCents(toTenThousandths(src.total));
+    } catch {
+      return invalid("El total de la factura en BuildReq no es válido.");
+    }
+    const difference = toTenThousandths(brTotal) - toTenThousandths(sendTotal);
+    if (difference > BigInt(100) || difference < -BigInt(100)) {
+      warnings.push(`El total que se envía (L ${sendTotal}) no coincide con el total de la factura en BuildReq (L ${brTotal}).`);
+    }
+  }
+  return withReview(
+    { kind: "ready", body: result.payload, lookupCode: result.payload.code },
+    { ...(brTotal === undefined ? {} : { brTotal }), sendTotal, warnings },
+  );
 }
 
 function percentageKey(value: string | null): string {
@@ -164,7 +192,13 @@ export function assembleRetentionBuild(src: RetentionSource | null, links: LinkL
   addGroups(missingGroups(body.lines, links), dependencies, messages);
   return dependencies.length
     ? { kind: "waiting", dependencies, message: messages.join(" ") }
-    : { kind: "ready", body, lookupCode: body.code, expectedTotal };
+    : withReview(
+        { kind: "ready", body, lookupCode: body.code, expectedTotal },
+        {
+          brTotal: expectedTotal, sendTotal: expectedTotal,
+          warnings: [`ERP Sync calcula el monto con el porcentaje; se comparará con L ${expectedTotal} cuando SAP lo confirme.`],
+        },
+      );
 }
 
 export function assemblePaymentBuild(src: PaymentSource | null, links: LinkLookup): BuildResult {
@@ -194,7 +228,10 @@ export function assemblePaymentBuild(src: PaymentSource | null, links: LinkLooku
   }
   return dependencies.length
     ? { kind: "waiting", dependencies, message: messages.join(" ") }
-    : { kind: "ready", body: result.payload, lookupCode: result.payload.code };
+    : withReview(
+        { kind: "ready", body: result.payload, lookupCode: result.payload.code },
+        { brTotal: result.payload.total, sendTotal: result.payload.total, warnings: [] },
+      );
 }
 
 export function unsupportedBuild(kind: "credit_note.create" | "reconciliation.create"): BuildResult {

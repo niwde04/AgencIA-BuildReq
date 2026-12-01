@@ -23,6 +23,7 @@ export type ErpSyncConfig = {
   apiKey: string;
   enabled: boolean;
   writesEnabled: boolean;
+  requireApproval?: boolean;
   timeoutMs: number;
   fetchImpl?: typeof fetch;
 };
@@ -39,6 +40,7 @@ export function readErpSyncConfig(
       .replace(/^[\s'"]+|[\s'"]+$/g, ""),
     enabled,
     writesEnabled: enabled && env.ERP_SYNC_WRITES_ENABLED === "true",
+    requireApproval: env.ERP_SYNC_REQUIRE_APPROVAL !== "false",
     timeoutMs: Number.isInteger(timeout) && timeout > 0 ? timeout : 30000,
   };
 }

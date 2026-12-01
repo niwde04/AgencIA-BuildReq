@@ -96,6 +96,9 @@ export async function getErpSyncStatus(): Promise<{
     synced: 0,
     review: 0,
     dead: 0,
+    awaiting_approval: 0,
+    cancelled: 0,
+    fix_in_sap: 0,
   };
   for (const row of totals.rows) counts[row.status] = Number(row.count);
   return {

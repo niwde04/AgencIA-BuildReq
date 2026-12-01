@@ -74,6 +74,7 @@ describe("assembleSupplierBuild y assembleFinancialGroupBuild", () => {
       kind: "ready",
       body: { code: "PROV-15", name: "Ferretería", is_active: true, is_local: true, federal_tax_id: "0801" },
       lookupCode: "PROV-15",
+      review: { warnings: [] },
     });
     expect(assembleSupplierBuild(null)).toEqual({ kind: "invalid", errors: ["El proveedor ya no existe en BuildReq."] });
     expect(assembleSupplierBuild({ ...supplier, isLocal: null })).toEqual({
@@ -165,6 +166,11 @@ describe("assembleRetentionBuild", () => {
       },
       lookupCode: "RT-000123",
       expectedTotal: "160.01",
+      review: {
+        brTotal: "160.01",
+        sendTotal: "160.01",
+        warnings: ["ERP Sync calcula el monto con el porcentaje; se comparará con L 160.01 cuando SAP lo confirme."],
+      },
     });
   });
 

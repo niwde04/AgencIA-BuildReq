@@ -13,6 +13,7 @@ export type ErpSyncCycleInput = {
   now: () => Date;
   random: () => number;
   batchSize?: number;
+  requireApproval?: boolean;
 };
 
 export async function runErpSyncCycle(
@@ -26,6 +27,7 @@ export async function runErpSyncCycle(
   for (const { op, leaseToken } of claimed) {
     const deps: ErpSyncWorkerDeps = {
       client: input.client,
+      requireApproval: input.requireApproval,
       buildPayload: input.buildPayload,
       breaker: input.breaker,
       now,
@@ -89,6 +91,7 @@ export function startErpSyncWorker(options: {
       await runErpSyncCycle({
         store,
         client,
+        requireApproval: config.requireApproval ?? true,
         buildPayload: options.buildPayload,
         breaker,
         now: () => new Date(),

@@ -6,7 +6,8 @@ export type ErpSyncOperationKind =
 
 export type ErpSyncOperationStatus =
   | "pending" | "waiting_dependency" | "blocked" | "uncertain"
-  | "accepted" | "synced" | "review" | "dead";
+  | "accepted" | "synced" | "review" | "dead"
+  | "awaiting_approval" | "cancelled" | "fix_in_sap";
 
 export type ErpSyncOperation = {
   id: number;
@@ -19,7 +20,11 @@ export type ErpSyncOperation = {
   sendStartedAt: Date | null;
   acceptedAt: Date | null;
   createdAt: Date;
+  approvedHash?: string | null;
 };
+
+export type ErpSyncReview = { brTotal?: string; sendTotal?: string; warnings: string[] };
+export type ErpSyncPrepared = { body: unknown; hash: string; review: ErpSyncReview };
 
 export type ErpSyncDecision = {
   status: ErpSyncOperationStatus;
@@ -29,6 +34,8 @@ export type ErpSyncDecision = {
   lastError: string | null;
   acceptedAt: Date | null;
   pauseConnection: boolean;
+  prepared?: ErpSyncPrepared;
+  clearApproval?: boolean;
 };
 
 export const MAX_ATTEMPTS = 8;

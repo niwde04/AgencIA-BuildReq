@@ -60,6 +60,7 @@ async function loadInvoice(db: Database, id: number): Promise<BuildResult> {
   const invoice = row.invoice;
   const source: InvoiceSource = {
     id, code: invoice.invoiceDocumentNumber, currency: invoice.currency,
+    total: invoice.total,
     cancelled: invoice.status === "anulada", supplier: row.supplier,
     projectCode: row.projectCode, postingDate: invoice.postingDate,
     dueDate: invoice.documentDueDate, isFiscalDocument: invoice.isFiscalDocument,

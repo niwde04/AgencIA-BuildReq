@@ -1,4 +1,5 @@
 import type { CreatedRef, ErpSyncClient, ErpSyncResult } from "./client";
+import { payloadHash } from "./hash";
 import { compareRetentionTotal, diffSupplier } from "./mappers";
 import {
   CircuitBreaker,
@@ -8,6 +9,7 @@ import {
   type ErpSyncDecision,
   type ErpSyncOperation,
   type ErpSyncOperationKind,
+  type ErpSyncReview,
 } from "./policy";
 import type {
   CreditInput, NewInvoice, NewItem, NewSupplier, PaymentInput,
@@ -15,7 +17,7 @@ import type {
 } from "./types";
 
 export type BuildResult =
-  | { kind: "ready"; body: unknown; lookupCode: string; expectedTotal?: string }
+  | { kind: "ready"; body: unknown; lookupCode: string; expectedTotal?: string; review?: ErpSyncReview }
   | { kind: "waiting"; message: string; dependencies: Array<{
       kind: ErpSyncOperationKind; entityType: string; entityId: string;
     }> }
@@ -31,6 +33,7 @@ export type ErpSyncWorkerDeps = {
   now(): Date;
   random(): number;
   breaker: CircuitBreaker;
+  requireApproval?: boolean;
 };
 
 function lookup(
@@ -153,6 +156,23 @@ export async function processOperation(
         if (isMaster) return { ...decision, status: "synced", nextRunAt: null };
       }
       return decision;
+    }
+
+    if (deps.requireApproval === true) {
+      const hash = payloadHash(build.body);
+      if (op.approvedHash !== hash) {
+        return {
+          ...base,
+          status: "awaiting_approval",
+          nextRunAt: null,
+          lastError: op.approvedHash
+            ? "El documento cambió en BuildReq después de aprobarlo; revíselo de nuevo."
+            : null,
+          prepared: { body: build.body, hash, review: build.review ?? { warnings: [] } },
+          clearApproval: Boolean(op.approvedHash),
+          pauseConnection: false,
+        };
+      }
     }
 
     if (op.kind === "supplier.upsert") {
