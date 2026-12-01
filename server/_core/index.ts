@@ -84,6 +84,10 @@ async function startServer() {
     console.log(`Server running on http://localhost:${port}/`);
   });
 
+  const { startErpSyncWorker } = await import("../erpSync/runner");
+  const { createBuildPayload } = await import("../erpSync/loaders");
+  startErpSyncWorker({ buildPayload: createBuildPayload() });
+
   void runContractExpiryNotificationJob();
   setInterval(
     () => {

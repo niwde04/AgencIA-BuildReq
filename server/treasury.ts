@@ -4119,6 +4119,8 @@ export async function accountTreasuryItems(input: {
           updatedAt: now,
         })
         .where(eq(treasuryPaymentItems.id, item.id));
+      const { captureAccountedPayment } = await import("./erpSync/capture");
+      await captureAccountedPayment(tx, item.id);
       await insertEvent(tx, {
         batchId: input.batchId,
         itemId: item.id,

@@ -16470,6 +16470,8 @@ export async function accountInvoice(params: {
       );
     const { createInvoiceRetentionDocument } = await import("./retentionDocuments");
     await createInvoiceRetentionDocument(tx, updated.id);
+    const { captureAccountedInvoice } = await import("./erpSync/capture");
+    await captureAccountedInvoice(tx, updated.id);
     // The fully applied advance was retained throughout this correction.
     if (currentInvoice?.qualityOnlyReversal) return updated;
     const { applyAvailableAdvancesForPurchaseOrder } = await import(
