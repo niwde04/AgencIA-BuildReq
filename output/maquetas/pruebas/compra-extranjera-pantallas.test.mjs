@@ -59,3 +59,11 @@ test("usa los textos clave de la especificación", () => {
     assert.ok(html.includes(texto), `Falta el texto: ${texto}`);
   }
 });
+
+test("ronda 3: los servicios muestran su factura repartida por porcentaje", () => {
+  assert.ok(html.includes("FS-1045"), "OC-003 debe iniciar con la factura FS-1045");
+  assert.ok(html.includes("El servicio se recibe con acta de recepción y su factura se reparte por porcentaje entre los proyectos."));
+  assert.ok(html.includes("Reparto de la factura"));
+  assert.ok(html.includes("Los servicios mantienen su factura y la reparten por porcentaje entre proyectos."));
+  assert.ok(!html.includes("Los servicios no pasan por tránsito"), "El texto anterior debe desaparecer");
+});

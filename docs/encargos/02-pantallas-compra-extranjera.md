@@ -184,3 +184,18 @@ La ronda 1 quedó bien en general: no rehagas nada fuera de estos puntos y no to
 4. **"Restablecer ejemplo" deja visible el paso 1.** Después de restablecer, la barra `#pasos` se desplaza para que el botón del paso 1 quede visible (a 375 px hoy queda mostrando el paso 5). Además, en las tablas, los encabezados de columnas numéricas (cantidades, porcentajes, importes y costos) se alinean a la derecha como sus celdas.
 
 Criterio general de la ronda: `node --test "output/maquetas/pruebas/*.test.mjs"` sigue pasando y todo lo verificado en la ronda 1 se mantiene (valores del ejemplo, casos de la tabla de errores, foco al escribir, 375 px sin scroll horizontal, consola sin errores).
+
+### Ronda 3: la factura de los servicios
+
+Corrección del cliente: un servicio **sí** tiene factura del proveedor (local o internacional). Hoy el paso 2 solo dice para OC-003 "Los servicios no pasan por tránsito: se reciben con acta de recepción." y no muestra factura. Cambia solo lo siguiente; no toques el motor ni lo demás.
+
+1. Estado inicial: OC-003 tiene `factura: "FS-1045"`.
+2. En el paso 2, cada OC de tipo servicio muestra una tarjeta con el mismo encabezado que las de bienes (id · proveedor), un chip "Servicio" (no "En tránsito") y el campo editable "Factura N°" (misma mecánica que en bienes).
+3. Tabla con columnas: Servicio, Total (en la moneda de la OC: "US$" o "L"), Tasa (4 decimales; 1.0000 en lempiras) y Total L = `redondear2(cantidad × precio × tasa)`. Con el ejemplo: Servicio especializado, L 40,000.00, 1.0000, L 40,000.00.
+4. Si la OC usa bodega virtual, debajo va "Reparto de la factura": tabla Proyecto, Porcentaje, Monto L, con `repartirPorcentaje(Total L, linea.reparto)`. Con el ejemplo: "P1 · Proyecto 1", 50.00 %, L 20,000.00 y "P2 · Proyecto 2", 50.00 %, L 20,000.00. Si `errorRepartoOC(linea, "servicio")` no es `null`, en lugar de la tabla se muestra ese error en `role="alert"`. Sin bodega virtual: "Sin bodega virtual: la factura va a un solo proyecto, como hoy."
+5. Textos de la tarjeta: "El servicio se recibe con acta de recepción y su factura se reparte por porcentaje entre los proyectos. No pasa por inventario en tránsito ni por nacionalización." y el mismo aviso de anticipo de bienes: "Anticipo 100 %: se registra con el flujo de anticipos que ya tiene BR."
+6. El texto "Los servicios no pasan por tránsito: se reciben con acta de recepción." desaparece.
+7. El indicador del paso 2 también muestra `!` si una OC de servicio con bodega virtual tiene error de reparto.
+8. Franja del paso 2, columna "Qué cambia": agrega al final la frase "Los servicios mantienen su factura y la reparten por porcentaje entre proyectos."
+
+Criterios: las pruebas pasan; con el ejemplo el paso 2 muestra lo del punto 4; con 60 y 40 en los porcentajes de OC-003 (paso 1) el paso 2 muestra L 24,000.00 y L 16,000.00; con 50 y 40 muestra "Los porcentajes suman 90 % y deben sumar 100 %." y el paso 2 pasa a `!`; consola sin errores; a 375px sin scroll horizontal de la página.
