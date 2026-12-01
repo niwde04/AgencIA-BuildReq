@@ -24094,6 +24094,7 @@ export async function createFinancialGroup(
     | "codN2"
     | "nivel2"
     | "isActive"
+    | "sapAccountCode"
   >
 ) {
   const db = await getDb();
@@ -24126,7 +24127,7 @@ export async function updateFinancialGroup(
   financialGroupCode: string,
   data: Pick<
     InsertFinancialGroup,
-    "financialGroupDescription" | "codN2" | "nivel2" | "isActive"
+    "financialGroupDescription" | "codN2" | "nivel2" | "isActive" | "sapAccountCode"
   >
 ) {
   const db = await getDb();
@@ -25530,6 +25531,7 @@ export async function createSupplier(data: InsertSupplier) {
 export async function updateSupplier(
   id: number,
   data: {
+    isLocal?: boolean | null;
     name?: string;
     email?: string | null;
     rtn?: string | null;
