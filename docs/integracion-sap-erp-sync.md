@@ -215,6 +215,26 @@ Los permisos quedan así:
 
 La variable `ERP_SYNC_REQUIRE_APPROVAL` está encendida por defecto. Solo con `ERP_SYNC_REQUIRE_APPROVAL=false` los documentos se enviarían sin aprobación.
 
+### Pruebas realizadas (1 dic 2026)
+
+1. **Pruebas automáticas:** 278 pruebas de la integración, de contabilización y de Tesorería, además de `tsc` y `vite build`.
+2. **Prueba integral** `npm run test:erp-sync:db`: 37 verificaciones contra PostgreSQL 17 local desechable y un ERP Sync simulado. Cubren:
+   - la migración, aplicada dos veces;
+   - la captura atómica dentro de la contabilización;
+   - dos workers trabajando a la vez;
+   - la parada «Por aprobar» y una vista previa vieja;
+   - una respuesta perdida que no duplica el documento;
+   - una retención con base distinta, que queda en revisión;
+   - anular, restaurar, «Corregir en SAP» y pausar.
+
+   Para correrla hace falta un PostgreSQL local en `ERP_SYNC_TEST_ADMIN_URL`; nunca usa la base real.
+3. **Uso de la pantalla en el navegador** (app local con la base de prueba): aprobar en lote, «Volver a armar», anular con motivo y ancho de 375 px. Así se encontraron y corrigieron:
+   - la redirección de contable y financiero fuera de la página;
+   - el diálogo de anular que quedaba detrás del detalle;
+   - los avisos de lote que mostraban ids en lugar de la cantidad.
+
+**Fechas:** BR guarda las fechas al mediodía de Honduras. La integración envía la fecha calendario con la misma convención que la pantalla de Facturas, y esto se verificó con datos de producción, en modo solo lectura.
+
 ### Interruptores
 
 | Variable | Por defecto | Efecto |
