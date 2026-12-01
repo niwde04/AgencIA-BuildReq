@@ -323,7 +323,7 @@ globalThis.MotorCompraExtranjera = {
   const error = mensaje => `<p class="error" role="alert">${escapar(mensaje || "")}</p>`;
   const celda = valor => `<td class="num">${escapar(valor)}</td>`;
   const opcion = (valor, nombre, seleccionado) => `<option value="${escapar(valor)}"${valor === seleccionado ? " selected" : ""}>${escapar(nombre)}</option>`;
-  const tabla = (cabeceras, filas, pie = "") => `<div class="tabla" tabindex="0" role="region" aria-label="Tabla: ${escapar(cabeceras.join(', '))}"><table><thead><tr>${cabeceras.map(c => `<th scope="col">${escapar(c)}</th>`).join("")}</tr></thead><tbody>${filas}</tbody>${pie ? `<tfoot>${pie}</tfoot>` : ""}</table></div>`;
+  const tabla = (cabeceras, filas, pie = "", numericas = []) => `<div class="tabla" tabindex="0" role="region" aria-label="Tabla: ${escapar(cabeceras.join(', '))}"><table><thead><tr>${cabeceras.map((c, i) => `<th scope="col"${numericas.includes(i) ? ' class="num"' : ""}>${escapar(c)}</th>`).join("")}</tr></thead><tbody>${filas}</tbody>${pie ? `<tfoot>${pie}</tfoot>` : ""}</table></div>`;
   const atributos = datos => Object.entries(datos).map(([k, v]) => `data-${k}="${escapar(v)}"`).join(" ");
   function campo(id, nombre, valor, datos, tipo = "number", extra = "") {
     return `<input id="${id}" type="${tipo}" aria-label="${escapar(nombre)}" value="${escapar(Number.isNaN(valor) ? "" : valor)}" ${atributos(datos)} ${tipo === "number" ? 'step="any"' : ""} ${extra}>`;
@@ -407,7 +407,10 @@ globalThis.MotorCompraExtranjera = {
     return `<aside class="br-hoy"><div><strong>En BR hoy</strong><p>${textosBR[paso - 1][0]}</p></div><div><strong>Qué cambia</strong><p>${textosBR[paso - 1][1]}</p></div></aside>`;
   }
   function sincronizar(oc, linea) {
-    if (oc.tipo === "bienes" && !linea.recepcionManual) linea.recepcion = copiar(linea.reparto);
+    if (oc.tipo === "bienes" && !linea.recepcionManual && M.errorRepartoOC(linea, oc.tipo) === null) {
+      linea.recepcion = copiar(linea.reparto);
+      linea.errorSincronizacion = false;
+    }
   }
   function marcarCambio(paso) {
     if (paso === 5) {
@@ -447,7 +450,7 @@ globalThis.MotorCompraExtranjera = {
       return `<tr data-key="${prefijo}"><td>${proyecto}</td>${contexto === "recepcion" ? celda(unidades(linea.reparto.find(p => p.proyecto === entrada.proyecto)?.cantidad ?? 0)) : ""}<td class="num">${valor}${medida === "porcentaje" ? " %" : ""}</td>${contexto !== "oc" ? celda(dinero(costo?.costo ?? costo?.monto)) : ""}<td>${boton("Quitar", { ...datos, act: "quitar-proyecto" })}</td></tr>`;
     }).join("");
     const cabeceras = ["Proyecto", ...(contexto === "recepcion" ? ["Pedido según OC"] : []), medida === "porcentaje" ? "Porcentaje" : contexto === "recepcion" ? "Recibido" : "Cantidad", ...(contexto !== "oc" ? [contexto === "recepcion" ? "Costo provisional" : "Costo"] : []), "Acciones"];
-    return tabla(cabeceras, filas) + `<div class="acciones">${boton("+ Proyecto", { act: "agregar-proyecto", oc: oc.id, linea: linea.id, contexto }, proyectos.every(p => entradas.some(e => e.proyecto === p)))}${contexto === "recepcion" ? boton("Usar reparto de la OC", { act: "sincronizar", oc: oc.id, linea: linea.id }) : ""}</div>`;
+    return tabla(cabeceras, filas, "", cabeceras.map((_, i) => i).slice(1, -1)) + `<div class="acciones">${boton("+ Proyecto", { act: "agregar-proyecto", oc: oc.id, linea: linea.id, contexto }, proyectos.every(p => entradas.some(e => e.proyecto === p)))}${contexto === "recepcion" ? boton("Usar reparto de la OC", { act: "sincronizar", oc: oc.id, linea: linea.id }) + error(linea.errorSincronizacion && M.errorRepartoOC(linea, oc.tipo) ? "Corrige primero el reparto de la OC en el paso 1." : "") : ""}</div>`;
   }
   function pasoUno() {
     return `<h1 id="titulo-1" tabindex="-1">Orden de compra</h1><p class="secundario">Ingresa las cantidades y distribuye cada línea por proyecto.</p>` + estado.ocs.map(oc => `
@@ -476,7 +479,7 @@ globalThis.MotorCompraExtranjera = {
         ${tabla(["Artículo", "Cantidad", "Precio US$", "Total US$", "Tasa", "Total L", "C.U. provisional L"], oc.lineas.map(linea => {
           const total = M.redondear2(linea.cantidad * linea.precioUnitario * oc.tasaCambio);
           return `<tr><td>${escapar(linea.articulo)}</td>${celda(unidades(linea.cantidad))}${celda(dinero(linea.precioUnitario, "USD"))}${celda(dinero(M.redondear2(linea.cantidad * linea.precioUnitario), "USD"))}${celda(numero(oc.tasaCambio, 4))}${celda(dinero(total))}${celda(dinero(total / linea.cantidad, "HNL", 4))}</tr>`;
-        }).join(""))}
+        }).join(""), "", [1, 2, 3, 4, 5, 6])}
         <p>Queda como inventario en tránsito hasta que Bodega registre la recepción.</p><p class="aviso">Anticipo 100 %: se registra con el flujo de anticipos que ya tiene BR.</p>
       </article>`).join("");
   }
@@ -502,10 +505,10 @@ globalThis.MotorCompraExtranjera = {
     const pie = `<tr><td colspan="3">Totales</td>${celda(dinero(resultado.totales.baseHNL))}${celda("100.00 %")}${estado.cargos.map(cargo => celda(dinero(cargo.monto))).join("")}${celda(dinero(resultado.totales.cargos))}${celda(dinero(resultado.totales.costoTotal))}<td colspan="2"></td></tr>`;
     const proyectoFilas = resultado.lineas.map(linea => `<tr><td>${linea.ocId} · ${escapar(linea.articulo)}</td>${proyectos.map(p => celda(dinero(linea.porProyecto.find(e => e.proyecto === p)?.costo ?? 0))).join("")}</tr>`).join("");
     const proyectoPie = `<tr><td>Total por proyecto</td>${proyectos.map(p => celda(dinero(resultado.porProyecto.find(e => e.proyecto === p)?.costo ?? 0))).join("")}</tr>`;
-    return `<article class="tarjeta" data-key="prorrateo"><h2>Prorrateo por valor de factura</h2>${tabla(["OC", "Artículo", "Recibido", "Valor factura L", "% del valor", ...estado.cargos.map(c => etiquetaNombre(c.etiquetaId)), "Total cargos", "Costo total", "C.U. provisional", "C.U. nacionalizado"], filas, pie)}
-      <h2>Costo por proyecto</h2>${tabla(["Línea", ...proyectos.map(proyectoNombre)], proyectoFilas, proyectoPie)}</article>
+    return `<article class="tarjeta" data-key="prorrateo"><h2>Prorrateo por valor de factura</h2>${tabla(["OC", "Artículo", "Recibido", "Valor factura L", "% del valor", ...estado.cargos.map(c => etiquetaNombre(c.etiquetaId)), "Total cargos", "Costo total", "C.U. provisional", "C.U. nacionalizado"], filas, pie, Array.from({ length: estado.cargos.length + 7 }, (_, i) => i + 2))}
+      <h2>Costo por proyecto</h2>${tabla(["Línea", ...proyectos.map(proyectoNombre)], proyectoFilas, proyectoPie, [1, 2, 3])}</article>
       <details id="sap-precio-entrega"><summary>Qué se envía a SAP (Precios de entrega)</summary><p>Entradas vinculadas: ${estado.incluidas.join(", ")}</p>
-        ${tabla(["Etiqueta", "Monto", "Cuenta"], estado.cargos.map(c => `<tr><td>${escapar(etiquetaNombre(c.etiquetaId))}</td>${celda(dinero(c.monto))}<td>${cuenta}</td></tr>`).join(""))}</details>`;
+        ${tabla(["Etiqueta", "Monto", "Cuenta"], estado.cargos.map(c => `<tr><td>${escapar(etiquetaNombre(c.etiquetaId))}</td>${celda(dinero(c.monto))}<td>${cuenta}</td></tr>`).join(""), "", [1])}</details>`;
   }
   function pasoCuatro() {
     return `<h1 id="titulo-4" tabindex="-1">Nacionalización NAC-0001</h1>
@@ -520,7 +523,7 @@ globalThis.MotorCompraExtranjera = {
         // Conservar un destino excluido permite ver y corregir el error del motor.
         if (cargo.aplicaA !== "todas" && !estado.incluidas.includes(cargo.aplicaA)) destinos += opcion(cargo.aplicaA, `${cargo.aplicaA} (no incluida)`, cargo.aplicaA);
         return `<tr data-key="cargo-${cargo.id}"><td>${selector(`${cargo.id}-etiqueta`, "Etiqueta del cargo", opcionesEtiqueta(cargo), { ...datos, campo: "etiquetaId" })}</td><td>${campo(`${cargo.id}-documento`, "Documento del cargo", cargo.documento, { ...datos, campo: "documento" }, "text")}</td><td>${selector(`${cargo.id}-aplica`, "Aplica a", destinos, { ...datos, campo: "aplicaA" })}</td><td>${campo(`${cargo.id}-monto`, "Monto L del cargo", cargo.monto, { ...datos, campo: "monto" }, "number", 'min="0"')}</td><td>${boton("Quitar", { act: "quitar-cargo", cargo: cargo.id })}</td></tr>`;
-      }).join(""))}${boton("+ Agregar cargo", { act: "agregar-cargo" })}</article>
+      }).join(""), "", [3])}${boton("+ Agregar cargo", { act: "agregar-cargo" })}</article>
       <div id="errores-nacionalizacion" class="error" role="alert">${resultado.errores.length ? `<ul>${resultado.errores.map(e => `<li>${escapar(e)}</li>`).join("")}</ul>` : ""}</div>
       ${tablasNacionalizacion()}<div class="acciones"><button id="btn-enviar-validacion" class="principal" ${!resultado.ok ? "disabled" : ""}>Enviar a validación de Costos</button></div>`;
   }
@@ -616,7 +619,7 @@ globalThis.MotorCompraExtranjera = {
       case "traslado": estado.traslado[d.campo] = valor; break;
       default: return;
     }
-    marcarCambio(estado.paso);
+    if (d.act !== "traslado") marcarCambio(Number(control.closest('section[id^="paso-"]').id.slice(5)));
     renderizar();
   }
   document.addEventListener("input", evento => {
@@ -659,7 +662,7 @@ globalThis.MotorCompraExtranjera = {
     if (d.paso) { abrirPaso(Number(d.paso)); return; }
     if (control.id === "btn-etiquetas") { $("dlg-etiquetas").showModal(); return; }
     if (control.id === "cerrar-etiquetas") { $("dlg-etiquetas").close(); return; }
-    if (control.id === "btn-restablecer") { inicializar(); return; }
+    if (control.id === "btn-restablecer") { inicializar(); $("nav-1").scrollIntoView({ block: "nearest", inline: "nearest" }); return; }
     if (control.id === "btn-enviar-validacion") {
       if (!resultado.ok) return;
       estado.enviadas = resultado.lineas.map(l => l.lineaId);
@@ -691,7 +694,15 @@ globalThis.MotorCompraExtranjera = {
         else sincronizar(buscarOC(d.oc), linea);
         break;
       }
-      case "sincronizar": linea.recepcionManual = false; sincronizar(buscarOC(d.oc), linea); break;
+      case "sincronizar":
+        if (M.errorRepartoOC(linea, buscarOC(d.oc).tipo) !== null) {
+          linea.errorSincronizacion = true;
+          renderizar();
+          return;
+        }
+        linea.recepcionManual = false;
+        sincronizar(buscarOC(d.oc), linea);
+        break;
       case "agregar-cargo": estado.cargos.push({ id: `C${++secuencia}`, etiquetaId: "", documento: "", aplicaA: "todas", monto: NaN }); break;
       case "quitar-cargo": estado.cargos = estado.cargos.filter(c => c.id !== d.cargo); break;
       case "activar-etiqueta": {
@@ -702,7 +713,7 @@ globalThis.MotorCompraExtranjera = {
       }
       default: return;
     }
-    marcarCambio(estado.paso);
+    marcarCambio(Number(control.closest('section[id^="paso-"]').id.slice(5)));
     renderizar();
     if (!document.contains(control)) $(`titulo-${estado.paso}`).focus({ preventScroll: true });
   });
