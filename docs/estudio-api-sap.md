@@ -1,5 +1,7 @@
 # Estudio de ERP Sync para la integración de BuildReq con SAP
 
+> **Actualización 1 dic 2026:** la API cambió (de 23 a 36 operaciones). Este documento queda como antecedente; el análisis vigente está en [integracion-sap-erp-sync.md](integracion-sap-erp-sync.md).
+
 Fecha de revisión: 17 de septiembre de 2026.
 
 **Estado: documentación consultada y analizada. Integración no implementada ni probada contra operaciones de negocio.**

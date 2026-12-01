@@ -1,5 +1,7 @@
 # Plan de integración BuildReq–SAP con colas persistentes y recuperación de errores
 
+> **Actualización 1 dic 2026:** la API cambió (de 23 a 36 operaciones). Este documento queda como antecedente; el análisis vigente está en [integracion-sap-erp-sync.md](integracion-sap-erp-sync.md).
+
 Fecha: 17 de septiembre de 2026.
 
 **Estado: plan guardado para implementación posterior. No implementado.** Guardar este documento no autoriza ejecutar migraciones, desplegar servicios ni enviar documentos a SAP.
