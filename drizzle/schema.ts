@@ -3032,6 +3032,7 @@ export const financialGroups = pgTable(
     }).notNull(),
     codN2: varchar("codN2", { length: 20 }).notNull(),
     nivel2: varchar("nivel2", { length: 255 }).notNull(),
+    sapAccountCode: varchar("sapAccountCode", { length: 50 }),
     isActive: boolean("isActive").default(true).notNull(),
     createdAt: timestamp("createdAt").defaultNow().notNull(),
     updatedAt: timestamp("updatedAt").defaultNow().notNull(),
@@ -3142,6 +3143,7 @@ export const suppliers = pgTable(
     name: varchar("name", { length: 500 }).notNull(),
     email: varchar("email", { length: 320 }),
     rtn: varchar("rtn", { length: 50 }),
+    isLocal: boolean("isLocal"),
     address: text("address"),
     allowsTaxWithholding: boolean("allowsTaxWithholding")
       .default(true)

@@ -46,11 +46,8 @@ describe("migración ERP Sync", () => {
   it("agrega las columnas nuevas sin romper datos existentes", () => {
     expect(migration).toMatch(/ALTER TABLE (public\.)?"?suppliers"? ADD COLUMN IF NOT EXISTS "isLocal" boolean/i);
     expect(migration).toMatch(/ALTER TABLE (public\.)?"financialGroups" ADD COLUMN IF NOT EXISTS "sapAccountCode" varchar\(50\)/i);
-    expect(migration).toMatch(/ALTER TABLE (public\.)?"taxRetentions" ADD COLUMN IF NOT EXISTS "financialGroupCode" varchar\(20\)/i);
-    expect(migration).toContain("taxRetentions_financialGroupCode_fk");
-    expect(lower).toContain("pg_constraint");
-    expect(lower).toContain("on update cascade");
-    expect(lower).toContain("on delete set null");
+    // El grupo de cada retención ya existe en "financialNoteConcepts": no se duplica en "taxRetentions".
+    expect(migration).not.toMatch(/ALTER TABLE[^;]*"taxRetentions"/i);
     expect(lower).not.toMatch(/"isLocal" boolean[^,;\n]*not null/i);
   });
 
