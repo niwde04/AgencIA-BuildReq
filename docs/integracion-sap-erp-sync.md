@@ -2,7 +2,7 @@
 
 Fecha: 1 de diciembre de 2026. Rama: `feat/sap-erp-sync`, creada desde `main` (`aaade6c`).
 
-**Estado:** se hizo un análisis y se preparó una herramienta de prueba de solo lectura. La clave nueva funciona y la lectura real se completó (sección 4). No se envió ningún documento a ERP Sync ni a SAP. La rama no está desplegada.
+**Estado:** la integración está implementada en esta rama y apagada por defecto (sección 8). La clave nueva funciona y la lectura real se completó (sección 4). No se envió ningún documento a ERP Sync ni a SAP. La migración no está aplicada y la rama no está desplegada.
 
 Fuentes:
 
@@ -102,7 +102,7 @@ De esos datos salen cuatro consecuencias:
 3. **La cuenta SAP de cada grupo.** Para crear el ítem en ERP Sync, `sap_account_code` es obligatorio, y `financialGroups` no lo tiene. Antes de cargar los 220 grupos hace falta saber qué cuenta lleva cada uno: si Fabricio entrega la tabla o si ERP Sync ya la conoce.
 4. **Diferencias de centavos.** SAP calcula el ISV sobre la línea sumarizada, mientras BR lo calcula línea por línea. Pueden aparecer diferencias de redondeo; `GET /financials/invoice/{id}` permite detectarlas y decidir si se aceptan.
 
-**Retenciones por `POST /retentions`.** Cada línea lleva el grupo financiero de la retención y el porcentaje, y ERP Sync calcula el monto. Hoy el catálogo de BR usa códigos `R..`, que no son grupos financieros. Propuesta de equivalencias, a confirmar con Fabricio:
+**Retenciones por `POST /retentions`.** Cada línea lleva el grupo financiero de la retención y el porcentaje, y ERP Sync calcula el monto. El campo «Código ERP» de BR usa códigos `R..`, que no son grupos financieros. Pero BR **ya permite asignar un grupo financiero a cada tipo de retención**, en la pantalla «Tipos de retención»; se guarda en `financialNoteConcepts`. Al 1 dic 2026, los 5 tipos están sin grupo asignado. La integración usa esa asignación. Propuesta para cargarla, a confirmar con Fabricio:
 
 | Retención en BR | Grupo financiero propuesto |
 | --- | --- |
@@ -177,3 +177,44 @@ Pendientes:
 10. **Traslados y activos fijos:** ¿se agregarán endpoints de asientos y de activos?
 11. **Proveedor:** ¿`is_local` booleano reemplaza el código 1/2 del documento?
 12. **Archivo Ficohsa:** ¿la secuencia es por cuenta o por banco? ¿El `01` es constante? ¿La segmentación de cuenta aplica solo a Ficohsa?
+
+## 8. Implementación en la rama (1 dic 2026)
+
+Se construyó con Claude, que especificó, escribió las pruebas y verificó, y con Codex, que programó. Cada encargo está en `docs/encargos/`. **Nada está aplicado a la base, desplegado ni enviado a ERP Sync.**
+
+| Pieza | Archivo | Qué hace |
+| --- | --- | --- |
+| Cliente | `server/erpSync/client.ts` | Llama a ERP Sync y clasifica cada respuesta. Un POST sin respuesta clara queda «incierto». No sigue redirecciones de otro origen y nunca muestra la clave. |
+| Mapeadores | `server/erpSync/mappers.ts`, `money.ts` | Convierten datos de BR en cuerpos de ERP Sync, con aritmética exacta en centavos. Las facturas y notas van sumarizadas por grupo financiero **e** impuesto. |
+| Política y worker | `policy.ts`, `worker.ts` | Reintentos con espera (8 intentos), circuito de protección y confirmación de SAP hasta 24 h. Un envío incierto se busca por código y nunca se reenvía a ciegas. |
+| Cola | `drizzle/20261201000000_erp_sync.sql`, `store.ts`, `runner.ts` | Tablas `private.erp_sync_*`, reserva con `FOR UPDATE SKIP LOCKED` y ciclo cada 5 s. |
+| Armado y captura | `assemble.ts`, `loaders.ts`, `capture.ts` | Lee facturas, retenciones y pagos de BR y resuelve las dependencias (proveedor, grupos, factura). Encola al contabilizar, dentro de la misma transacción. |
+| Módulo | `server/routers/erpSync.ts`, `admin.ts`, página `/integracion-sap` | Resumen, listado, detalle, revalidación, pausa y carga de grupos financieros. |
+
+### Interruptores
+
+| Variable | Por defecto | Efecto |
+| --- | --- | --- |
+| `ERP_SYNC_ENABLED` | `false` | Si es `false`, no se encola nada y el worker no arranca: BR funciona igual que hoy. |
+| `ERP_SYNC_WRITES_ENABLED` | `false` | Si es `false`, el worker arma y valida los documentos, pero no hace POST: es el modo de validación. |
+| `ERP_SYNC_API_KEY` o `sap_api_key` | — | Clave de ERP Sync. |
+
+### Orden obligatorio para activarlo
+
+1. **Aplicar la migración `20261201000000_erp_sync.sql` antes de desplegar el código.** El esquema ya declara `suppliers.isLocal` y `financialGroups.sapAccountCode`; sin la migración, fallan las consultas de proveedores y grupos.
+2. Desplegar con `ERP_SYNC_ENABLED=false` y verificar que BR funciona igual.
+3. Cargar los datos maestros:
+   - origen (local o extranjero) de los proveedores;
+   - cuenta SAP de los grupos financieros;
+   - grupo financiero de las 5 retenciones, en «Tipos de retención»: hoy las 5 están sin asignar.
+4. Encender `ERP_SYNC_ENABLED=true` con `ERP_SYNC_WRITES_ENABLED=false`, y revisar en `/integracion-sap` qué documentos quedan listos o bloqueados.
+5. Solo con una sociedad SAP de pruebas confirmada por Fabricio: `ERP_SYNC_WRITES_ENABLED=true`.
+
+### Lo que queda bloqueado a propósito
+
+| Caso | Motivo |
+| --- | --- |
+| Facturas en USD | ERP Sync no tiene campo de moneda (pregunta 2). |
+| Pagos | BR no registra la cuenta bancaria de origen (`transfer_account`; pregunta 8). |
+| Notas de crédito y conciliaciones | El envío todavía no está conectado a sus fuentes en BR. |
+| Retención de calidad | Pendiente de definir con Fabricio. |
