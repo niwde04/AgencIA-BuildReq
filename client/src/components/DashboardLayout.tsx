@@ -115,6 +115,12 @@ const PROCUREMENT_APPROVER_MENU_PATHS = new Set([
 ]);
 
 const allMenuItems: MenuItem[] = [
+  {
+    icon: RotateCcw,
+    label: "Integración SAP",
+    path: "/integracion-sap",
+    roles: ["contable", "financiero", "administracion_central", "admin"],
+  },
   { icon: LayoutDashboard, label: "Dashboard", path: "/" },
   { icon: ClipboardList, label: "Requisiciones", path: "/solicitudes" },
   { icon: Package, label: "Flujos de Abastecimiento", path: "/flujos" },
@@ -481,6 +487,7 @@ const MAIN_MENU_SECTIONS = [
     label: "FINANZAS",
     tone: "blue",
     paths: [
+      "/integracion-sap",
       "/tesoreria",
       "/facturas",
       "/notas-credito",

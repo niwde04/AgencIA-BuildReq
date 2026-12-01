@@ -48,6 +48,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
 type SupplierRecord = {
+  isLocal?: boolean | null;
   id: number;
   supplierCode: string;
   name: string;
@@ -154,6 +155,7 @@ const EMPTY_DOCUMENT_TYPE_DRAFT = {
   isActive: true,
 };
 const EMPTY_SUPPLIER_DRAFT = {
+  isLocal: null as boolean | null,
   supplierCode: "",
   name: "",
   email: "",
@@ -525,6 +527,7 @@ export default function Proveedores() {
     setSupplierDialogMode("edit");
     setSelectedSupplier(supplier);
     setSupplierDraft({
+      isLocal: supplier.isLocal ?? null,
       supplierCode: supplier.supplierCode,
       name: supplier.name,
       email: supplier.email ?? "",
@@ -566,6 +569,7 @@ export default function Proveedores() {
         return;
       }
       createMutation.mutate({
+        isLocal: supplierDraft.isLocal,
         supplierCode,
         name,
         email,
@@ -580,6 +584,7 @@ export default function Proveedores() {
 
     if (!selectedSupplier) return;
     updateMutation.mutate({
+      isLocal: supplierDraft.isLocal,
       id: selectedSupplier.id,
       ...(canEditSupplierName ? { name } : {}),
       ...(canEditSupplierEmail ? { email } : {}),
@@ -1136,6 +1141,23 @@ export default function Proveedores() {
                 </div>
               </div>
 
+              {canManageSupplierFiscalProfile ? (
+                <div className="space-y-1">
+                  <Label htmlFor="supplier-origin" className="text-xs">Origen</Label>
+                  <Select
+                    value={supplierDraft.isLocal === null ? "undefined" : supplierDraft.isLocal ? "local" : "foreign"}
+                    onValueChange={value => setSupplierDraft(current => ({ ...current, isLocal: value === "undefined" ? null : value === "local" }))}
+                  >
+                    <SelectTrigger id="supplier-origin" aria-describedby="supplier-origin-help"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="undefined">Sin definir</SelectItem>
+                      <SelectItem value="local">Local</SelectItem>
+                      <SelectItem value="foreign">Extranjero</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <p id="supplier-origin-help" className="text-xs text-muted-foreground">Necesario para enviar el proveedor a SAP.</p>
+                </div>
+              ) : null}
               {canManageSupplierFiscalProfile ? (
                 <>
                   <div className="flex items-center justify-between rounded-md border p-3">

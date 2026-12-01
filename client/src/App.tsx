@@ -20,6 +20,7 @@ import NuevaDevolucion from "./pages/NuevaDevolucion";
 import Inventario from "./pages/Inventario";
 import Articulos from "./pages/Articulos";
 import GruposFinancieros from "./pages/GruposFinancieros";
+import IntegracionSap from "./pages/IntegracionSap";
 import Proveedores from "./pages/Proveedores";
 import OrdenesCompra from "./pages/OrdenesCompra";
 import Proyectos from "./pages/Proyectos";
@@ -177,6 +178,7 @@ function DashboardRoutes() {
   return (
     <Switch>
       <Route path="/" component={Dashboard} />
+      <Route path="/integracion-sap" component={IntegracionSap} />
       <Route path="/solicitudes" component={Solicitudes} />
       <Route path="/solicitudes/nueva" component={NuevaSolicitud} />
       <Route path="/solicitudes/:id/editar" component={NuevaSolicitud} />

@@ -39,6 +39,7 @@ type FinancialGroupRecord = {
   codN2: string;
   nivel2: string;
   isActive: boolean;
+  sapAccountCode: string | null;
 };
 
 type FinancialGroupForm = FinancialGroupRecord;
@@ -50,6 +51,7 @@ const EMPTY_FORM: FinancialGroupForm = {
   codN2: "",
   nivel2: "",
   isActive: true,
+  sapAccountCode: null,
 };
 
 export default function GruposFinancieros() {
@@ -171,6 +173,7 @@ export default function GruposFinancieros() {
       codN2: form.codN2.trim(),
       nivel2: form.nivel2.trim(),
       isActive: form.isActive,
+      sapAccountCode: form.sapAccountCode?.trim() || null,
     };
     if (selectedGroup) {
       updateMutation.mutate(payload);
@@ -259,6 +262,7 @@ export default function GruposFinancieros() {
                         "Descripción",
                         "CodN2",
                         "Nivel2",
+                        "Cuenta SAP",
                         "Estado",
                         "Acciones",
                       ].map(header => (
@@ -285,6 +289,7 @@ export default function GruposFinancieros() {
                         </td>
                         <td className="p-3 font-mono text-xs">{group.codN2}</td>
                         <td className="p-3">{group.nivel2}</td>
+                        <td className="p-3">{group.sapAccountCode || "—"}</td>
                         <td className="p-3">
                           <Badge
                             variant="outline"
@@ -422,6 +427,18 @@ export default function GruposFinancieros() {
                     setForm(current => ({ ...current, isActive }))
                   }
                 />
+              </div>
+              <div className="space-y-1 sm:col-span-2">
+                <Label htmlFor="sap-account-code" className="text-xs">Cuenta SAP</Label>
+                <Input
+                  id="sap-account-code"
+                  value={form.sapAccountCode ?? ""}
+                  maxLength={50}
+                  data-preserve-case="true"
+                  onChange={event => setForm(current => ({ ...current, sapAccountCode: event.target.value }))}
+                  aria-describedby="sap-account-help"
+                />
+                <p id="sap-account-help" className="text-xs text-muted-foreground">Cuenta contable de SAP que usará ERP Sync para este grupo.</p>
               </div>
             </div>
             <div className="flex justify-end gap-2 border-t pt-4">
