@@ -111,7 +111,7 @@ function distinct(values: unknown[]) {
     const key = value === undefined || value === null ? "(vacío)" : String(value);
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
-  return [...counts.entries()].map(([k, n]) => `${k}×${n}`).join(", ") || "-";
+  return Array.from(counts.entries()).map(([k, n]) => `${k}×${n}`).join(", ") || "-";
 }
 
 function field(entry: unknown, path: string): unknown {
