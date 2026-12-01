@@ -160,7 +160,7 @@ async function main() {
 
     // 2. Datos de prueba (sin llaves foráneas: solo lo que lee la integración).
     await db.query("SET session_replication_role = replica");
-    async function insertRow(table: string, values: Record<string, unknown>) {
+    const insertRow = async (table: string, values: Record<string, unknown>) => {
       const meta = await db.query(
         `select column_name, data_type, udt_name, column_default, is_nullable
            from information_schema.columns where table_schema='public' and table_name=$1`,
