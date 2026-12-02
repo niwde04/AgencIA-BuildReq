@@ -1,8 +1,10 @@
 import { trpc } from "@/lib/trpc";
+import { InventoryCutoffReportDialog } from "@/components/InventoryCutoffReportDialog";
 import { buildDatedExcelFileName, downloadExcel } from "@/lib/excel-export";
 import {
   buildInventoryExportRows,
   normalizeInventoryUnit,
+  sumInventoryPendingQuantities,
 } from "@/lib/inventory-export";
 import { useAuth } from "@/_core/hooks/useAuth";
 import {
@@ -251,6 +253,8 @@ function formatMovementType(type: string) {
     recepcion_traslado: "Recepción traslado",
     despacho_bodega: "Despacho",
     salida_traslado: "Salida traslado",
+    reubicacion_salida: "Reubicación · salida",
+    reubicacion_entrada: "Reubicación · entrada",
   };
   return labels[type] ?? type.replace(/_/g, " ");
 }
@@ -500,6 +504,7 @@ export default function Inventario() {
   const {
     data,
     isLoading,
+    isPlaceholderData,
     isFetching,
     error,
     refetch,
@@ -533,10 +538,10 @@ export default function Inventario() {
   );
 
   useEffect(() => {
-    if (data?.page && data.page !== page) {
+    if (!isPlaceholderData && data?.page && data.page !== page) {
       setPage(data.page);
     }
-  }, [data?.page, page]);
+  }, [data?.page, isPlaceholderData, page]);
 
   const createMutation = trpc.inventory.create.useMutation({
     onSuccess: () => {
@@ -654,6 +659,9 @@ export default function Inventario() {
   }, [pendingQuantitiesQuery.data]);
   const groupedItems = useMemo(() => {
     const groups = new Map<string, any>();
+    const sourceRowsById = new Map(
+      (items as any[]).map(item => [Number(item.id), item])
+    );
 
     for (const item of items as any[]) {
       const itemKey = item.sapItemCode?.trim() || item.name?.trim().toLowerCase();
@@ -742,26 +750,15 @@ export default function Inventario() {
       const pendingQuantitiesReady = item.sourceIds.every((id: number) =>
         pendingQuantitiesById.has(id)
       );
-      const totalRequiredQuantity = pendingQuantitiesReady
-        ? item.sourceIds.reduce(
-            (sum: number, id: number) =>
-              sum +
-              parseQuantity(
-                pendingQuantitiesById.get(id)?.totalRequiredQuantity
-              ),
-            0
-          )
-        : 0;
-      const pendingReceiptQuantity = pendingQuantitiesReady
-        ? item.sourceIds.reduce(
-            (sum: number, id: number) =>
-              sum +
-              parseQuantity(
-                pendingQuantitiesById.get(id)?.pendingReceiptQuantity
-              ),
-            0
-          )
-        : 0;
+      const { totalRequiredQuantity, pendingReceiptQuantity } =
+        pendingQuantitiesReady
+          ? sumInventoryPendingQuantities(
+              item.sourceIds.map((id: number) => ({
+                ...sourceRowsById.get(id),
+                ...pendingQuantitiesById.get(id),
+              }))
+            )
+          : { totalRequiredQuantity: 0, pendingReceiptQuantity: 0 };
       const hasSingleProject = projectBreakdown.length === 1;
       const singleProject = hasSingleProject
         ? projectBreakdown[0]?.project ?? null
@@ -797,6 +794,8 @@ export default function Inventario() {
           visibleInventoryIds.length > 0 &&
           !pendingQuantitiesReady &&
           !pendingQuantitiesQuery.isError,
+        pendingQuantitiesError:
+          !pendingQuantitiesReady && pendingQuantitiesQuery.isError,
         totalRequiredQuantity: totalRequiredQuantity.toFixed(2),
         pendingReceiptQuantity: pendingReceiptQuantity.toFixed(2),
         warehouseSummaryLabel: item.warehouseLocation || "Sin almacén",
@@ -978,13 +977,24 @@ export default function Inventario() {
           },
           {
             header: "Total requeridas",
-            value: row => parseQuantity(row.totalRequiredQuantity),
+            value: row =>
+              row.pendingQuantitiesReferenceOnly
+                ? null
+                : parseQuantity(row.totalRequiredQuantity),
             numFmt: "#,##0.00",
           },
           {
             header: "Por recibirse",
-            value: row => parseQuantity(row.pendingReceiptQuantity),
+            value: row =>
+              row.pendingQuantitiesReferenceOnly
+                ? null
+                : parseQuantity(row.pendingReceiptQuantity),
             numFmt: "#,##0.00",
+          },
+          {
+            header: "Alcance de pendientes",
+            value: row => row.pendingQuantitiesNote,
+            width: 52,
           },
           {
             header: "Mínimo",
@@ -1062,6 +1072,10 @@ export default function Inventario() {
             <Download className="h-4 w-4" />
             {isExportingExcel ? "Exportando..." : "Exportar Excel"}
           </Button>
+          <InventoryCutoffReportDialog
+            defaultProjectId={selectedProjectId}
+            defaultWarehouseId={selectedWarehouseId}
+          />
         </div>
         {canManage ? (
           <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
@@ -1586,7 +1600,7 @@ export default function Inventario() {
                                 <td className="p-3 text-right">
                                   {formatQuantity(row.quantity)}{" "}
                                   <span className="text-xs text-muted-foreground">
-                                    {row.unit || ""}
+                                    {normalizeInventoryUnit(row.unit)}
                                   </span>
                                 </td>
                                 <td className="p-3 text-right font-medium">
@@ -1615,14 +1629,14 @@ export default function Inventario() {
           if (!open) setKardexItem(null);
         }}
       >
-        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-6xl">
-          <DialogHeader>
-            <DialogTitle>Kardex · {kardexItem?.sapItemCode}</DialogTitle>
+        <DialogContent className="max-h-[85vh] w-[calc(100vw-1rem)] max-w-[calc(100vw-1rem)] overflow-x-hidden overflow-y-auto p-4 sm:max-w-6xl sm:p-6">
+          <DialogHeader className="min-w-0 pr-6">
+            <DialogTitle className="break-words">Kardex · {kardexItem?.sapItemCode}</DialogTitle>
           </DialogHeader>
 
-          <div className="space-y-5 pt-2">
+          <div className="min-w-0 space-y-5 pt-2">
             <div className="rounded-lg border bg-muted/30 p-3">
-              <p className="font-medium text-foreground">{kardexItem?.name}</p>
+              <p className="break-words font-medium text-foreground">{kardexItem?.name}</p>
               <p className="mt-1 text-xs text-muted-foreground">
                 {kardexItem?.projectSummaryLabel ??
                   formatProject(kardexItem?.project)}{" "}
@@ -1648,8 +1662,13 @@ export default function Inventario() {
                       Sin existencias actuales.
                     </div>
                   ) : (
-                    <div className="overflow-x-auto rounded-lg border">
-                      <table className="w-full text-sm">
+                    <div
+                      className="overflow-x-auto rounded-lg border"
+                      role="region"
+                      aria-label="Existencias por ubicación"
+                      tabIndex={0}
+                    >
+                      <table className="w-full min-w-[640px] text-sm">
                         <thead>
                           <tr className="border-b bg-muted/40">
                             <th className="p-3 text-left text-xs font-semibold uppercase tracking-wider text-muted-foreground">
@@ -1657,6 +1676,9 @@ export default function Inventario() {
                             </th>
                             <th className="p-3 text-left text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                               Almacén
+                            </th>
+                            <th className="p-3 text-left text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                              Ubicación
                             </th>
                             <th className="p-3 text-right text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                               Stock
@@ -1675,10 +1697,13 @@ export default function Inventario() {
                               <td className="p-3 text-xs">
                                 {balance.warehouseLocation || "—"}
                               </td>
+                              <td className="p-3 text-xs">
+                                {formatStorageLocationLabel(balance.storageLocation)}
+                              </td>
                               <td className="p-3 text-right font-medium">
                                 {formatQuantity(balance.currentStock)}{" "}
                                 <span className="text-xs text-muted-foreground">
-                                  {balance.unit || ""}
+                                  {normalizeInventoryUnit(balance.unit)}
                                 </span>
                               </td>
                               <td className="p-3 text-xs">
@@ -1694,13 +1719,21 @@ export default function Inventario() {
 
                 <div className="space-y-2">
                   <h3 className="text-sm font-semibold">Movimientos</h3>
+                  <p className="text-xs text-muted-foreground sm:hidden">
+                    Deslice la tabla para ver las ubicaciones y cantidades.
+                  </p>
                   {(kardexData?.movements.length ?? 0) === 0 ? (
                     <div className="rounded-lg border px-3 py-4 text-sm text-muted-foreground">
                       Sin movimientos registrados.
                     </div>
                   ) : (
-                    <div className="overflow-x-auto rounded-lg border">
-                      <table className="w-full text-sm">
+                    <div
+                      className="overflow-x-auto rounded-lg border"
+                      role="region"
+                      aria-label="Movimientos del kardex"
+                      tabIndex={0}
+                    >
+                      <table className="w-full min-w-[960px] text-sm">
                         <thead>
                           <tr className="border-b bg-muted/40">
                             <th className="p-3 text-left text-xs font-semibold uppercase tracking-wider text-muted-foreground">
@@ -1717,6 +1750,9 @@ export default function Inventario() {
                             </th>
                             <th className="p-3 text-left text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                               Bodega
+                            </th>
+                            <th className="p-3 text-left text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                              Ubicación
                             </th>
                             <th className="p-3 text-right text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                               Entrada
@@ -1744,7 +1780,18 @@ export default function Inventario() {
                                 </div>
                                 {movement.sourceNumber ? (
                                   <div className="text-xs text-muted-foreground">
-                                    Origen: {movement.sourceNumber}
+                                    {movement.type === "reubicacion_salida" ||
+                                    movement.type === "reubicacion_entrada"
+                                      ? "Traslado: "
+                                      : "Origen: "}
+                                    {movement.sourceNumber}
+                                  </div>
+                                ) : null}
+                                {(movement.type === "reubicacion_salida" ||
+                                  movement.type === "reubicacion_entrada") &&
+                                movement.notes ? (
+                                  <div className="mt-1 max-w-xs whitespace-pre-line break-words text-xs text-muted-foreground">
+                                    Motivo: {movement.notes}
                                   </div>
                                 ) : null}
                               </td>
@@ -1753,6 +1800,25 @@ export default function Inventario() {
                               </td>
                               <td className="p-3 text-xs">
                                 {formatWarehouseOptionLabel(movement.warehouse)}
+                              </td>
+                              <td className="p-3 text-xs">
+                                {movement.type === "reubicacion_salida" ||
+                                movement.type === "reubicacion_entrada" ? (
+                                  <div className="min-w-28 space-y-1">
+                                    <p className="font-medium">
+                                      {formatStorageLocationLabel(movement.storageLocation)}
+                                    </p>
+                                    <p className="text-muted-foreground">
+                                      {formatStorageLocationLabel(movement.sourceStorageLocation)}
+                                      {" → "}
+                                      {formatStorageLocationLabel(movement.destinationStorageLocation)}
+                                    </p>
+                                  </div>
+                                ) : "storageLocation" in movement ? (
+                                  formatStorageLocationLabel(movement.storageLocation)
+                                ) : (
+                                  "—"
+                                )}
                               </td>
                               <td className="p-3 text-right font-medium text-emerald-700">
                                 {movement.direction === "entrada"
@@ -2059,6 +2125,27 @@ export default function Inventario() {
             </div>
           ) : (
             <>
+              <p className="border-b px-4 py-3 text-xs leading-relaxed text-muted-foreground">
+                Los pendientes son totales por artículo y proyecto, compartidos
+                entre sus almacenes. El Excel contabiliza cada total una sola vez.
+              </p>
+              {pendingQuantitiesQuery.isError ? (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center gap-2 border-b px-4 py-2 text-xs text-destructive"
+                >
+                  <span>No se pudieron actualizar los pendientes.</span>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => void pendingQuantitiesQuery.refetch()}
+                    disabled={pendingQuantitiesQuery.isFetching}
+                  >
+                    Reintentar consulta
+                  </Button>
+                </div>
+              ) : null}
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[1560px] text-sm">
                   <thead>
@@ -2098,9 +2185,15 @@ export default function Inventario() {
                             <>
                               <th className="p-3 font-semibold text-xs uppercase tracking-wider text-right text-muted-foreground">
                                 Total requeridas
+                                <span className="block font-normal normal-case">
+                                  del proyecto
+                                </span>
                               </th>
                               <th className="p-3 font-semibold text-xs uppercase tracking-wider text-right text-muted-foreground">
                                 Por recibirse
+                                <span className="block font-normal normal-case">
+                                  del proyecto
+                                </span>
                               </th>
                             </>
                           ) : null}
@@ -2182,6 +2275,8 @@ export default function Inventario() {
                                 <span className="inline-flex justify-end">
                                   <Spinner className="size-4 text-muted-foreground" />
                                 </span>
+                              ) : item.pendingQuantitiesError ? (
+                                <span title="No se pudo consultar el pendiente">—</span>
                               ) : (
                                 formatQuantity(item.totalRequiredQuantity)
                               )}
@@ -2191,6 +2286,8 @@ export default function Inventario() {
                                 <span className="inline-flex justify-end">
                                   <Spinner className="size-4 text-muted-foreground" />
                                 </span>
+                              ) : item.pendingQuantitiesError ? (
+                                <span title="No se pudo consultar el pendiente">—</span>
                               ) : (
                                 formatQuantity(item.pendingReceiptQuantity)
                               )}
@@ -2403,8 +2500,8 @@ export default function Inventario() {
                 </table>
               </div>
 
-              <div className="flex flex-col gap-4 border-t border-border px-4 py-4 md:flex-row md:items-center md:justify-between">
-                <p className="text-sm text-muted-foreground">
+              <div className="flex min-w-0 flex-col gap-4 border-t border-border px-4 py-4 lg:flex-row lg:flex-wrap lg:items-center lg:justify-between">
+                <p className="min-w-0 text-sm text-muted-foreground">
                   {groupedItems.length !== items.length ? (
                     <>
                       Mostrando{" "}
@@ -2422,8 +2519,8 @@ export default function Inventario() {
                   )}
                 </p>
 
-                <Pagination className="mx-0 w-auto justify-end">
-                  <PaginationContent>
+                <Pagination className="mx-0 w-auto max-w-full justify-start lg:justify-end">
+                  <PaginationContent className="flex-wrap">
                     <PaginationItem>
                       <PaginationPrevious
                         href="#"

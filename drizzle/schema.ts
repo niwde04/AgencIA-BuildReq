@@ -10,10 +10,13 @@ import {
   decimal,
   boolean,
   integer,
+  bigint,
+  uuid,
   jsonb,
   index,
   uniqueIndex,
   foreignKey,
+  type AnyPgColumn,
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import type {
@@ -262,6 +265,7 @@ export const treasuryItemStatusEnum = pgEnum("treasury_item_status", [
   "rechazada_banco",
   "con_diferencia",
   "contabilizada",
+  "revertida",
 ]);
 export const treasuryPaymentKindEnum = pgEnum("treasury_payment_kind", [
   "invoice",
@@ -314,6 +318,7 @@ export const attachmentCategoryEnum = pgEnum("attachment_category", [
   "documento_proveedor",
   "archivo_bancario",
   "comprobante_pago",
+  "comprobante_reversion_pago",
   "otro",
 ]);
 export const notificationTypeEnum = pgEnum("notification_type", [
@@ -356,6 +361,9 @@ export const users = pgTable("users", {
   openId: varchar("openId", { length: 64 }).notNull().unique(),
   name: text("name"),
   email: varchar("email", { length: 320 }),
+  phone: varchar("phone", { length: 50 }),
+  jobTitle: varchar("jobTitle", { length: 150 }),
+  identityNumber: varchar("identityNumber", { length: 50 }),
   loginMethod: varchar("loginMethod", { length: 64 }),
   role: roleEnum("role").default("user").notNull(),
   isActive: boolean("isActive").default(true).notNull(),
@@ -1093,6 +1101,9 @@ export const purchaseOrderItems = pgTable(
   },
   table => ({
     purchaseOrderIdx: index("poi_purchase_order_idx").on(table.purchaseOrderId),
+    fixedAssetStatusIdx: index("poi_fixed_asset_status_idx").on(
+      table.fixedAssetStatus
+    ),
   })
 );
 
@@ -1123,7 +1134,7 @@ export const purchaseOrderAdvances = pgTable(
       precision: 14,
       scale: 4,
     }).notNull(),
-    applicationMode: varchar("applicationMode", { length: 20 }).$type<"direct" | "contractual">().default("direct").notNull(),
+    applicationMode: varchar("applicationMode", { length: 20 }).$type<"direct" | "contractual" | "legacy_manual">().default("direct").notNull(),
     requestedPercentage: decimal("requestedPercentage", { precision: 5, scale: 2 }),
     amortizationMode: varchar("amortizationMode", { length: 20 }).$type<"percentage" | "amount">(),
     amortizationValue: decimal("amortizationValue", { precision: 14, scale: 4 }),
@@ -1140,6 +1151,10 @@ export const purchaseOrderAdvances = pgTable(
     }),
     cancelledAt: timestamp("cancelledAt"),
     cancellationReason: text("cancellationReason"),
+    reversalHoldId: integer("reversalHoldId").references(
+      (): AnyPgColumn => treasuryPaymentReversals.id,
+      { onDelete: "restrict" }
+    ),
     createdAt: timestamp("createdAt").defaultNow().notNull(),
     updatedAt: timestamp("updatedAt").defaultNow().notNull(),
   },
@@ -1153,6 +1168,9 @@ export const purchaseOrderAdvances = pgTable(
     ),
     projectIdx: index("po_advance_project_idx").on(table.projectId),
     supplierIdx: index("po_advance_supplier_idx").on(table.supplierId),
+    reversalHoldIdx: index("po_advance_reversal_hold_idx")
+      .on(table.reversalHoldId)
+      .where(sql`${table.reversalHoldId} is not null`),
     createdIdx: index("po_advance_created_idx").on(
       table.createdAt.desc(),
       table.id.desc()
@@ -1161,7 +1179,7 @@ export const purchaseOrderAdvances = pgTable(
       "po_advance_currency_check",
       sql`${table.currency} in ('HNL', 'USD')`
     ),
-    treatmentCheck: check("po_advance_treatment_check", sql`(${table.applicationMode} = 'direct' and ${table.amortizationMode} is null and ${table.amortizationValue} is null and ${table.amortizationBase} is null) or (${table.applicationMode} = 'contractual' and ${table.amortizationMode} is not null and ${table.amortizationMode} in ('percentage','amount') and ${table.amortizationValue} is not null and ${table.amortizationValue} > 0 and ${table.amortizationBase} is not null and ${table.amortizationBase} in ('subtotal','total') and (${table.amortizationMode} <> 'percentage' or ${table.amortizationValue} <= 100))`),
+    treatmentCheck: check("po_advance_treatment_check", sql`(${table.applicationMode} in ('direct','legacy_manual') and ${table.amortizationMode} is null and ${table.amortizationValue} is null and ${table.amortizationBase} is null) or (${table.applicationMode} = 'contractual' and ${table.amortizationMode} is not null and ${table.amortizationMode} in ('percentage','amount') and ${table.amortizationValue} is not null and ${table.amortizationValue} > 0 and ${table.amortizationBase} is not null and ${table.amortizationBase} in ('subtotal','total') and (${table.amortizationMode} <> 'percentage' or ${table.amortizationValue} <= 100))`),
     amountCheck: check(
       "po_advance_amount_check",
       sql`${table.requestedAmount} > 0`
@@ -1371,6 +1389,12 @@ export const receipts = pgTable(
   },
   table => ({
     sourceIdx: index("rec_source_idx").on(table.sourceType, table.sourceId),
+    draftSourceIdx: index("rec_draft_source_idx").on(
+      table.sourceType,
+      table.sourceId,
+      table.projectId,
+      table.status
+    ),
     projectIdx: index("rec_project_idx").on(table.projectId),
     statusIdx: index("rec_status_idx").on(table.status),
     createdPageIdx: index("rec_created_page_idx").on(
@@ -1667,7 +1691,7 @@ export const purchaseOrderAdvanceApplications = pgTable(
       .notNull()
       .references(() => invoices.id, { onDelete: "restrict" }),
     amount: decimal("amount", { precision: 14, scale: 4 }).notNull(),
-    applicationMode: varchar("applicationMode", { length: 20 }).$type<"direct" | "contractual">().default("direct").notNull(),
+    applicationMode: varchar("applicationMode", { length: 20 }).$type<"direct" | "contractual" | "legacy_manual">().default("direct").notNull(),
     invoiceDocumentAdjustmentId: integer("invoiceDocumentAdjustmentId").references(() => invoiceDocumentAdjustments.id, { onDelete: "restrict" }),
     appliedById: integer("appliedById")
       .notNull()
@@ -1683,7 +1707,7 @@ export const purchaseOrderAdvanceApplications = pgTable(
     advanceInvoiceUnique: uniqueIndex(
       "po_advance_application_advance_invoice_unique"
     ).on(table.purchaseOrderAdvanceId, table.invoiceId),
-    treatmentCheck: check("po_advance_application_treatment_check", sql`(${table.applicationMode} = 'direct' and ${table.invoiceDocumentAdjustmentId} is null) or (${table.applicationMode} = 'contractual' and ${table.invoiceDocumentAdjustmentId} is not null)`),
+    treatmentCheck: check("po_advance_application_treatment_check", sql`(${table.applicationMode} = 'direct' and ${table.invoiceDocumentAdjustmentId} is null) or (${table.applicationMode} in ('contractual','legacy_manual') and ${table.invoiceDocumentAdjustmentId} is not null)`),
     amountCheck: check(
       "po_advance_application_amount_check",
       sql`${table.amount} > 0`
@@ -1941,6 +1965,17 @@ export const treasuryPaymentItems = pgTable(
       "treasury_item_amount_check",
       sql`${table.requestedAmount} > 0 and ${table.invoiceNetPayable} > 0 and ${table.previousPaidAmount} >= 0 and ${table.appliedAdvanceAmount} >= 0`
     ),
+    reversalCheck: check(
+      "treasury_item_reversal_check",
+      sql`${table.status} <> 'revertida' or (
+        ${table.sourceType} = 'purchase_order_advance'
+        and not ${table.activeReservation}
+        and ${table.bankPaidAmount} is not null
+        and ${table.bankPaidAmount} > 0
+        and ${table.accountedAt} is null
+        and ${table.accountedById} is null
+      )`
+    ),
     sourceCheck: check(
       "treasury_item_source_check",
       sql`(
@@ -1993,6 +2028,111 @@ export const treasuryPaymentEvents = pgTable(
 export type TreasuryPaymentEvent = typeof treasuryPaymentEvents.$inferSelect;
 export type InsertTreasuryPaymentEvent =
   typeof treasuryPaymentEvents.$inferInsert;
+
+export type TreasuryPaymentReversalStatus = "pending" | "approved" | "rejected";
+export type TreasuryPaymentReversalCause = "no_disbursement" | "bank_return";
+
+export const treasuryPaymentReversals = pgTable(
+  "treasuryPaymentReversals",
+  {
+    id: serial("id").primaryKey(),
+    clientRequestId: uuid("clientRequestId").notNull(),
+    batchId: integer("batchId")
+      .notNull()
+      .references(() => treasuryPaymentBatches.id, { onDelete: "restrict" }),
+    status: text("status")
+      .$type<TreasuryPaymentReversalStatus>()
+      .notNull()
+      .default("pending"),
+    requestFingerprint: text("requestFingerprint").notNull(),
+    requestedById: integer("requestedById")
+      .notNull()
+      .references(() => users.id, { onDelete: "restrict" }),
+    decidedById: integer("decidedById").references(() => users.id, {
+      onDelete: "restrict",
+    }),
+    decisionComment: text("decisionComment"),
+    createdAt: timestamp("createdAt", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    decidedAt: timestamp("decidedAt", { withTimezone: true }),
+    evidenceAttachmentId: integer("evidenceAttachmentId")
+      .notNull()
+      .references(() => attachments.id, { onDelete: "restrict" }),
+    cause: text("cause").$type<TreasuryPaymentReversalCause>().notNull(),
+    amountCents: bigint("amountCents", { mode: "number" }).notNull(),
+  },
+  table => ({
+    clientRequestUnique: uniqueIndex("tpr_client_request_unique").on(
+      table.clientRequestId
+    ),
+    pendingBatchUnique: uniqueIndex("tpr_pending_batch_unique")
+      .on(table.batchId)
+      .where(sql`${table.status} = 'pending'`),
+    batchHistoryIdx: index("tpr_batch_history_idx").on(
+      table.batchId,
+      table.id.desc()
+    ),
+    causeCheck: check(
+      "tpr_cause_check",
+      sql`${table.cause} in ('no_disbursement', 'bank_return')`
+    ),
+    amountCheck: check(
+      "tpr_amount_check",
+      sql`${table.amountCents} between 1 and 9007199254740991`
+    ),
+    decisionCheck: check(
+      "tpr_decision_check",
+      sql`(
+        (${table.status} = 'pending' and ${table.decidedAt} is null and ${table.decidedById} is null and ${table.decisionComment} is null)
+        or
+        (${table.status} in ('approved', 'rejected') and ${table.decidedAt} is not null and ${table.decidedById} is not null and ${table.decidedById} <> ${table.requestedById})
+      )`
+    ),
+  })
+);
+
+export type TreasuryPaymentReversal = typeof treasuryPaymentReversals.$inferSelect;
+export type InsertTreasuryPaymentReversal =
+  typeof treasuryPaymentReversals.$inferInsert;
+
+export const treasuryPaymentReversalItems = pgTable(
+  "treasuryPaymentReversalItems",
+  {
+    id: serial("id").primaryKey(),
+    reversalId: integer("reversalId")
+      .notNull()
+      .references(() => treasuryPaymentReversals.id, { onDelete: "restrict" }),
+    paymentItemId: integer("paymentItemId")
+      .notNull()
+      .references(() => treasuryPaymentItems.id, { onDelete: "restrict" }),
+    reason: text("reason").notNull(),
+    amountCents: bigint("amountCents", { mode: "number" }).notNull(),
+    appliedAt: timestamp("appliedAt", { withTimezone: true }),
+  },
+  table => ({
+    reversalItemUnique: uniqueIndex("tpri_reversal_item_unique").on(
+      table.reversalId,
+      table.paymentItemId
+    ),
+    appliedItemUnique: uniqueIndex("tpri_applied_item_unique")
+      .on(table.paymentItemId)
+      .where(sql`${table.appliedAt} is not null`),
+    reasonCheck: check(
+      "tpri_reason_check",
+      sql`length(btrim(${table.reason})) between 5 and 2000`
+    ),
+    amountCheck: check(
+      "tpri_amount_check",
+      sql`${table.amountCents} between 1 and 9007199254740991`
+    ),
+  })
+);
+
+export type TreasuryPaymentReversalItem =
+  typeof treasuryPaymentReversalItems.$inferSelect;
+export type InsertTreasuryPaymentReversalItem =
+  typeof treasuryPaymentReversalItems.$inferInsert;
 
 export const invoiceItems = pgTable(
   "invoiceItems",
@@ -2328,7 +2468,9 @@ export const warehouseExits = pgTable(
   {
     id: serial("id").primaryKey(),
     exitNumber: varchar("exitNumber", { length: 64 }).notNull().unique(),
-    projectId: integer("projectId").notNull(),
+    projectId: integer("projectId")
+      .notNull()
+      .references(() => projects.id, { onDelete: "restrict" }),
     warehouseId: integer("warehouseId").references(() => warehouses.id, {
       onDelete: "set null",
     }),
@@ -2340,7 +2482,9 @@ export const warehouseExits = pgTable(
       }
     ),
     materialRequestId: integer("materialRequestId"),
-    createdById: integer("createdById").notNull(),
+    createdById: integer("createdById")
+      .notNull()
+      .references(() => users.id, { onDelete: "restrict" }),
     emittedById: integer("emittedById"),
     cancelledById: integer("cancelledById"),
     status: warehouseExitStatusEnum("status").default("borrador").notNull(),
@@ -2373,6 +2517,10 @@ export const warehouseExits = pgTable(
     ),
     statusIdx: index("we_status_idx").on(table.status),
     createdByIdx: index("we_created_by_idx").on(table.createdById),
+    createdPageIdx: index("we_created_page_idx").on(
+      table.createdAt.desc(),
+      table.id.desc()
+    ),
   })
 );
 
@@ -2383,7 +2531,9 @@ export const warehouseExitItems = pgTable(
   "warehouseExitItems",
   {
     id: serial("id").primaryKey(),
-    warehouseExitId: integer("warehouseExitId").notNull(),
+    warehouseExitId: integer("warehouseExitId")
+      .notNull()
+      .references(() => warehouseExits.id, { onDelete: "cascade" }),
     warehouseId: integer("warehouseId").references(() => warehouses.id, {
       onDelete: "set null",
     }),
@@ -2441,9 +2591,15 @@ export const openingBalances = pgTable(
   {
     id: serial("id").primaryKey(),
     balanceNumber: varchar("balanceNumber", { length: 64 }).notNull().unique(),
-    projectId: integer("projectId").notNull(),
-    warehouseId: integer("warehouseId").notNull(),
-    createdById: integer("createdById").notNull(),
+    projectId: integer("projectId")
+      .notNull()
+      .references(() => projects.id, { onDelete: "restrict" }),
+    warehouseId: integer("warehouseId")
+      .notNull()
+      .references(() => warehouses.id, { onDelete: "restrict" }),
+    createdById: integer("createdById")
+      .notNull()
+      .references(() => users.id, { onDelete: "restrict" }),
     openingDate: timestamp("openingDate").defaultNow().notNull(),
     notes: text("notes"),
     createdAt: timestamp("createdAt").defaultNow().notNull(),
@@ -2457,6 +2613,10 @@ export const openingBalances = pgTable(
       table.projectId,
       table.warehouseId
     ),
+    retiredNumberCheck: check(
+      "ob_no_retired_balance_number",
+      sql`${table.balanceNumber} <> 'SI-024-00000001'`
+    ),
   })
 );
 
@@ -2467,7 +2627,9 @@ export const openingBalanceItems = pgTable(
   "openingBalanceItems",
   {
     id: serial("id").primaryKey(),
-    openingBalanceId: integer("openingBalanceId").notNull(),
+    openingBalanceId: integer("openingBalanceId")
+      .notNull()
+      .references(() => openingBalances.id, { onDelete: "cascade" }),
     projectId: integer("projectId").references(() => projects.id, {
       onDelete: "restrict",
     }),
@@ -2870,6 +3032,7 @@ export const financialGroups = pgTable(
     }).notNull(),
     codN2: varchar("codN2", { length: 20 }).notNull(),
     nivel2: varchar("nivel2", { length: 255 }).notNull(),
+    sapAccountCode: varchar("sapAccountCode", { length: 50 }),
     isActive: boolean("isActive").default(true).notNull(),
     createdAt: timestamp("createdAt").defaultNow().notNull(),
     updatedAt: timestamp("updatedAt").defaultNow().notNull(),
@@ -2980,6 +3143,7 @@ export const suppliers = pgTable(
     name: varchar("name", { length: 500 }).notNull(),
     email: varchar("email", { length: 320 }),
     rtn: varchar("rtn", { length: 50 }),
+    isLocal: boolean("isLocal"),
     address: text("address"),
     allowsTaxWithholding: boolean("allowsTaxWithholding")
       .default(true)
@@ -3204,6 +3368,7 @@ export type InsertSupplierDocument = typeof supplierDocuments.$inferInsert;
 export const invoiceContractualAmortizations = pgTable("invoiceContractualAmortizations", {
   invoiceId: integer("invoiceId").primaryKey().references(() => invoices.id, { onDelete: "restrict" }),
   purchaseOrderId: integer("purchaseOrderId").notNull().references(() => purchaseOrders.id, { onDelete: "restrict" }),
+  treatment: varchar("treatment", { length: 20 }).$type<"contractual" | "legacy_manual">().default("contractual").notNull(),
   invoiceDocumentAdjustmentId: integer("invoiceDocumentAdjustmentId").references(() => invoiceDocumentAdjustments.id, { onDelete: "set null" }),
   inputMode: varchar("inputMode", { length: 20 }).$type<"percentage" | "amount">().notNull(),
   inputValue: decimal("inputValue", { precision: 14, scale: 4 }).notNull(),
@@ -3218,6 +3383,7 @@ export const invoiceContractualAmortizations = pgTable("invoiceContractualAmorti
   orderIdx: index("invoice_contractual_order_idx").on(t.purchaseOrderId),
   amountCheck: check("invoice_contractual_amount_check", sql`${t.amount} >= 0 and ${t.amount} <= ${t.baseAmount} and ${t.inputValue} >= 0 and ${t.proposedAmount} >= 0`),
   modeCheck: check("invoice_contractual_mode_check", sql`${t.inputMode} in ('percentage','amount') and ${t.baseKind} in ('subtotal','total') and (${t.inputMode} <> 'percentage' or ${t.inputValue} <= 100)`),
+  treatmentCheck: check("invoice_amortization_treatment_check", sql`${t.treatment} = 'contractual' or (${t.treatment} = 'legacy_manual' and ${t.baseKind} = 'subtotal' and ${t.proposedAmount} = 0 and ${t.overrideReason} is null)`),
 }));
 
 export const advanceFinancialEvents = pgTable("advanceFinancialEvents", {
@@ -3233,3 +3399,10 @@ export const advanceFinancialEvents = pgTable("advanceFinancialEvents", {
   operationKey: varchar("operationKey", { length: 200 }).unique(),
   createdAt: timestamp("createdAt", { withTimezone: true }).defaultNow().notNull(),
 }, t => ({ orderIdx: index("advance_events_order_idx").on(t.purchaseOrderId, t.id) }));
+
+// Foreign-key callbacks in the separate module are lazy, as with the notes schema.
+export {
+  invoiceSettlementActivations,
+  invoiceSettlementPolicies,
+  invoiceSettlementSettings,
+} from "./invoice-settlement-schema";

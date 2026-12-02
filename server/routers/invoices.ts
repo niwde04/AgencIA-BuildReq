@@ -1,6 +1,7 @@
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import * as db from "../db";
+import { prepareInvoiceRetentionPrint } from "../retentionDocuments";
 import { listInvoicesPage } from "../paginatedLists";
 import { protectedProcedure, router } from "../_core/trpc";
 import {
@@ -12,19 +13,24 @@ import {
   isFiscalInvoiceRangeOrdered,
   isInvoiceNumberWithinFiscalRange,
   isValidInvoiceNumber,
+  canRevertAccountedInvoices,
 } from "@shared/invoices";
+import {
+  revertInvoiceToTreasury,
+  getInvoiceReversalHistory,
+  setReversalQualityAmount,
+} from "../invoiceReversals";
 import {
   ASSET_CONDITION_VALUES,
   normalizeFixedAssetDetails,
 } from "@shared/fixed-assets";
 import {
-  isMissingCpcRequiredRetention,
-  requiresMissingCpcRetention,
-} from "@shared/supplier-documents";
+  assertInvoicePendingAccounting,
+  assertRequiredMissingCpcRetention,
+  assertReversalQualityRecorded,
+  assertUnrestrictedInvoiceEdit,
+} from "../invoiceAccountingValidation";
 import { applyProjectScope, canAccessProject } from "../projectAccess";
-
-const MISSING_CPC_RETENTION_MESSAGE =
-  "El proveedor no tiene una CPC vigente para la fecha de emisión de la factura. Registre la retención RT01 (1%) antes de continuar.";
 
 function canAccessInvoices(user: {
   role: string;
@@ -153,58 +159,6 @@ function assertInvoiceDraft(
   }
 }
 
-function assertInvoicePendingAccounting(
-  detail: NonNullable<Awaited<ReturnType<typeof db.getInvoiceById>>>
-) {
-  if (detail.invoice.status !== "pendiente_contabilizar") {
-    throw new TRPCError({
-      code: "BAD_REQUEST",
-      message: "Envíe primero la factura a contabilizar desde Facturas",
-    });
-  }
-}
-
-function assertRequiredMissingCpcRetention(
-  detail: NonNullable<Awaited<ReturnType<typeof db.getInvoiceById>>>
-) {
-  const withholdingBase = (detail.items ?? [])
-    .filter(item => item.allowsTaxWithholding !== false)
-    .reduce((sum, item) => {
-      const subtotal = Number(String(item.subtotal ?? 0).replace(/,/g, ""));
-      return sum + (Number.isFinite(subtotal) ? subtotal : 0);
-    }, 0);
-  if (
-    !requiresMissingCpcRetention({
-      isFiscalDocument: detail.invoice.isFiscalDocument,
-      certificateStatus: detail.accountPaymentCertificate?.status,
-      retentionPolicy: detail.retentionPolicy,
-      withholdingBase,
-    })
-  ) {
-    return;
-  }
-  if (!detail.invoice.documentDate) {
-    throw new TRPCError({
-      code: "BAD_REQUEST",
-      message:
-        "Seleccione la fecha de emisión de la factura antes de continuar",
-    });
-  }
-
-  const hasRequiredRetention = (detail.retentions ?? []).some(retention =>
-    isMissingCpcRequiredRetention({
-      taxCode: retention.retentionCode,
-      ratePercent: retention.percentage,
-    })
-  );
-  if (!hasRequiredRetention) {
-    throw new TRPCError({
-      code: "BAD_REQUEST",
-      message: MISSING_CPC_RETENTION_MESSAGE,
-    });
-  }
-}
-
 function assertInvoiceReadyForReview(
   detail: NonNullable<Awaited<ReturnType<typeof db.getInvoiceById>>>
 ) {
@@ -307,6 +261,19 @@ function assertInvoiceReadyForReview(
   assertRequiredMissingCpcRetention(detail);
   if ((detail.retentions?.length ?? 0) > 0) {
     assertRetentionFiscalData(invoice, true);
+  }
+}
+
+async function assertInvoiceReviewPrerequisites(
+  detail: NonNullable<Awaited<ReturnType<typeof db.getInvoiceById>>>
+) {
+  assertInvoiceReadyForReview(detail);
+  const attachments = await db.getAttachmentsByEntity("invoice", detail.invoice.id);
+  if (attachments.length === 0) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: "Adjunte al menos un archivo antes de enviar a revisión",
+    });
   }
 }
 
@@ -508,6 +475,9 @@ const invoiceItemAssetSchema = z.object({
 });
 
 export const invoicesRouter = router({
+  printRetention: protectedProcedure
+    .input(z.object({ id: z.number().int().positive() }))
+    .mutation(({ ctx, input }) => prepareInvoiceRetentionPrint(input.id, ctx.user)),
   listPage: protectedProcedure
     .input(
       z.object({
@@ -973,6 +943,7 @@ export const invoicesRouter = router({
       assertProjectScopedAccess(ctx.user, detail.invoice.projectId);
       assertInvoiceDraft(detail);
 
+      assertUnrestrictedInvoiceEdit(detail);
       const isFiscalDocument = input.isFiscalDocument !== false;
       const retentionReceiptNumber =
         input.retentionReceiptNumber?.trim() || null;
@@ -1157,15 +1128,8 @@ export const invoicesRouter = router({
       }
       assertProjectScopedAccess(ctx.user, detail.invoice.projectId);
       assertInvoiceDraft(detail);
-      assertInvoiceReadyForReview(detail);
-
-      const attachments = await db.getAttachmentsByEntity("invoice", input.id);
-      if (attachments.length === 0) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: "Adjunte al menos un archivo antes de enviar a revisión",
-        });
-      }
+      assertReversalQualityRecorded(detail);
+      await assertInvoiceReviewPrerequisites(detail);
 
       return db.reviewInvoice(input.id, ctx.user.id);
     }),
@@ -1227,6 +1191,7 @@ export const invoicesRouter = router({
         });
       }
       assertInvoicePendingAccounting(detail);
+      assertReversalQualityRecorded(detail);
       assertRequiredMissingCpcRetention(detail);
 
       return db.accountInvoice({
@@ -1238,7 +1203,105 @@ export const invoicesRouter = router({
 
   returnToReview: protectedProcedure
     .input(z.object({ id: z.number().int().positive() }))
-    .mutation(() => { throw new TRPCError({ code: "BAD_REQUEST", message: "La factura contabilizada está cerrada y no puede regresar a revisión" }); }),
+    .mutation(() => {
+      throw new TRPCError({
+        code: "BAD_REQUEST",
+        message:
+          "La factura contabilizada está cerrada y no puede regresar a revisión",
+      });
+    }),
+
+  revertToTreasury: protectedProcedure
+    .input(
+      z.object({
+        id: z.number().int().positive(),
+        reason: z.string().trim().min(5).max(2000),
+        scope: z.enum(["standard", "quality_only"]).optional(),
+      })
+    )
+    .mutation(async ({ ctx, input }) => {
+      if (!canRevertAccountedInvoices(ctx.user)) {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message:
+            "Solo ed_barah@hotmail.com puede revertir facturas contabilizadas",
+        });
+      }
+      const detail = await db.getInvoiceById(input.id);
+      if (!detail)
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Factura no encontrada",
+        });
+      if (!canAccessProject(ctx.user, detail.invoice.projectId)) {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "No tiene acceso al proyecto de esta factura",
+        });
+      }
+      if (input.scope === "quality_only") {
+        if (!detail.qualityReversalAvailable) {
+          throw new TRPCError({
+            code: "PRECONDITION_FAILED",
+            message: "La corrección de calidad aún no está instalada en este entorno",
+          });
+        }
+        await assertInvoiceReviewPrerequisites(detail);
+      }
+      return revertInvoiceToTreasury(
+        input.id,
+        ctx.user.id,
+        input.reason,
+        input.scope
+      );
+    }),
+
+  setReversalQualityAmount: protectedProcedure
+    .input(
+      z.object({
+        id: z.number().int().positive(),
+        amount: z.number().finite().positive().multipleOf(0.01),
+      })
+    )
+    .mutation(async ({ ctx, input }) => {
+      if (!canEditInvoices(ctx.user)) {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "No tiene permiso para corregir la retención de calidad",
+        });
+      }
+      const detail = await db.getInvoiceById(input.id);
+      if (!detail) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Factura no encontrada" });
+      }
+      assertProjectScopedAccess(ctx.user, detail.invoice.projectId);
+      if (!detail.qualityOnlyReversal || detail.invoice.status !== "rechazada") {
+        throw new TRPCError({
+          code: "CONFLICT",
+          message: "Envíe la factura a revisión para corregir la retención de calidad",
+        });
+      }
+      return setReversalQualityAmount(input.id, ctx.user.id, input.amount);
+    }),
+
+  reversalHistory: protectedProcedure
+    .input(z.object({ id: z.number().int().positive() }))
+    .query(async ({ ctx, input }) => {
+      if (!canAccessInvoices(ctx.user))
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "No tiene acceso a facturas",
+        });
+      const detail = await db.getInvoiceById(input.id);
+      if (!detail)
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Factura no encontrada",
+        });
+      assertProjectScopedAccess(ctx.user, detail.invoice.projectId);
+      assertAccountingAccess(ctx.user, detail);
+      return getInvoiceReversalHistory(input.id);
+    }),
 
   reject: protectedProcedure
     .input(
@@ -1311,6 +1374,7 @@ export const invoicesRouter = router({
           message: "No se puede corregir una factura contabilizada",
         });
       }
+      assertUnrestrictedInvoiceEdit(detail);
       if (detail.invoice.status === "anulada") {
         throw new TRPCError({
           code: "BAD_REQUEST",
@@ -1373,6 +1437,7 @@ export const invoicesRouter = router({
       }
       assertProjectScopedAccess(ctx.user, detail.invoice.projectId);
       assertInvoiceDraft(detail);
+      assertUnrestrictedInvoiceEdit(detail);
       const effectiveRetentionFiscalData: RetentionFiscalDataInput = {
         retentionReceiptNumber:
           input.retentionReceiptNumber?.trim() ||
@@ -1502,6 +1567,7 @@ export const invoicesRouter = router({
         });
       }
       assertProjectScopedAccess(ctx.user, detail.invoice.projectId);
+      assertUnrestrictedInvoiceEdit(detail);
       if (!canEditDocumentAdjustments(ctx.user, detail.invoice.status)) {
         throw new TRPCError({
           code: "FORBIDDEN",
@@ -1563,6 +1629,7 @@ export const invoicesRouter = router({
       assertProjectScopedAccess(ctx.user, detail.invoice.projectId);
       assertInvoiceDraft(detail);
 
+      assertUnrestrictedInvoiceEdit(detail);
       const invoiceItem = detail.items.find(
         (item: any) => item.id === input.invoiceItemId
       );

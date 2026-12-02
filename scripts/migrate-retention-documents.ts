@@ -21,6 +21,28 @@ async function main() {
           )
         )
       );
+      await tx.execute(
+        sql.raw(
+          readFileSync(
+            new URL(
+              "../drizzle/20261001155841_invoice_accounting_reversal.sql",
+              import.meta.url
+            ),
+            "utf8"
+          )
+        )
+      );
+      await tx.execute(
+        sql.raw(
+          readFileSync(
+            new URL(
+              "../drizzle/20261005120000_retention_print.sql",
+              import.meta.url
+            ),
+            "utf8"
+          )
+        )
+      );
       return reclassifyRetentionDocuments(tx);
     });
     console.log(JSON.stringify(report, null, 2));

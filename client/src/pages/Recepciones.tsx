@@ -1,5 +1,11 @@
 import { trpc } from "@/lib/trpc";
 import { DataPagination } from "@/components/DataPagination";
+import { TransferReceiptSourceSelector } from "@/components/TransferReceiptSourceSelector";
+import {
+  getInternalRelocationDestinationError,
+  getTransferMovementKind,
+  isInternalRelocationLine,
+} from "@shared/internal-relocations";
 import { ProjectFilterSelect } from "@/components/ProjectFilterSelect";
 import { DocumentNumberButton } from "@/components/DocumentNumberButton";
 import {
@@ -114,6 +120,10 @@ import {
   type PurchaseOrderTaxCode,
   type SalesTaxCatalogItem,
 } from "@shared/purchase-orders";
+import {
+  getContractBillingDecision,
+  type PurchaseOrderBillingAuthorization,
+} from "@shared/purchase-order-billing";
 import { isPurchaseOrderNonInventoryLine } from "@shared/receipt-inventory";
 import {
   isReceiptArticleSubstitution,
@@ -477,10 +487,14 @@ function canReceivePurchaseOrderRow(row: any) {
   }
 
   const contractSummary = row.contractSummary;
+  const authorization = contractSummary?.billingAuthorization;
   return Boolean(
     contractSummary &&
       contractSummary.expectedInvoiceCount > 0 &&
-      !contractSummary.isFullyInvoiced
+      (!contractSummary.isFullyInvoiced ||
+        (authorization?.isUsable &&
+          contractSummary.registeredInvoiceCount <
+            authorization.maxInvoiceCount))
   );
 }
 
@@ -977,14 +991,37 @@ function getTransferDestinationLabel(transferDetail: any, fallback: string) {
       : fallback;
 }
 
+function formatContractReceiptProgress(summary: {
+  registeredInvoiceCount: number;
+  expectedInvoiceCount: number;
+  remainingInvoiceCount: number;
+  billingAuthorization?: PurchaseOrderBillingAuthorization | null;
+}) {
+  const registered = summary.registeredInvoiceCount;
+  const expected = summary.expectedInvoiceCount;
+  const remaining = summary.remainingInvoiceCount;
+  const original = `${registered} ${registered === 1 ? "factura registrada" : "facturas registradas"} de ${expected} ${expected === 1 ? "programada" : "programadas"} · ${remaining} ${remaining === 1 ? "pendiente" : "pendientes"}`;
+  const authorization = summary.billingAuthorization;
+  const available = Math.max(
+    (authorization?.maxInvoiceCount ?? 0) - registered,
+    0
+  );
+  return authorization?.isUsable
+    ? `${registered} ${registered === 1 ? "factura registrada" : "facturas registradas"} · ${expected} ${expected === 1 ? "programada" : "programadas"} originalmente + ${authorization.additionalInvoiceCount} ${authorization.additionalInvoiceCount === 1 ? "adicional autorizada" : "adicionales autorizadas"} · ${available} ${available === 1 ? "disponible" : "disponibles"} en total`
+    : original;
+}
+
 function formatPurchaseOrderReceiptSourceLabel(row: any) {
   const orderNumber = row?.purchaseOrder?.orderNumber ?? "Orden pendiente";
   const supplierName = row?.supplier?.name || "Proveedor pendiente";
+  const contractLabel = row?.purchaseOrder?.appliesContract
+    ? " — OC con contrato"
+    : "";
   const contractStatus =
-    row?.purchaseOrder?.appliesContract && row?.contractSummary?.statusLabel
-      ? ` — ${row.contractSummary.statusLabel}`
+    row?.purchaseOrder?.appliesContract && row?.contractSummary
+      ? ` — ${formatContractReceiptProgress(row.contractSummary)}`
       : "";
-  return `${orderNumber} — ${supplierName}${contractStatus}`;
+  return `${orderNumber}${contractLabel} — ${supplierName}${contractStatus}`;
 }
 
 function formatTransferReceiptSourceLabel(row: any) {
@@ -1128,6 +1165,7 @@ const ASSET_DETAIL_OPTIONAL_FIELDS: Array<{
 
 export default function Recepciones() {
   const utils = trpc.useUtils();
+  const [sourceChangePending, setSourceChangePending] = useState(false);
   const [, setLocation] = useLocation();
   const urlSearch = useSearch();
   const { user } = useAuth();
@@ -1372,23 +1410,25 @@ export default function Recepciones() {
           contractEndDate: purchaseOrderDetail?.purchaseOrder.contractEndDate,
         })
       : false;
-  const contractReceiptBlockReason = isContractPurchaseOrder
-    ? purchaseOrderContractSummary.expectedInvoiceCount <= 0
-      ? "La OC de contrato no tiene una programación de pagos válida."
-      : purchaseOrderContractSummary.isFullyInvoiced
-        ? "La OC de contrato ya alcanzó el total de facturas programadas."
-        : documentDate && !contractDocumentDateWithinTerm
-          ? "La fecha del documento fiscal es posterior al vencimiento del contrato."
-          : purchaseOrderContractSummary.isExpired && !documentDate
-            ? "El contrato ya venció. Ingrese la fecha del documento fiscal para validar si fue emitido dentro de la vigencia."
-            : ""
-    : "";
-  const contractReceiptStatusMessage =
+  const contractEndDateLabel = formatDateLabel(
+    purchaseOrderDetail?.purchaseOrder.contractEndDate
+  );
+  const contractBillingAuthorization =
+    purchaseOrderContractSummary.billingAuthorization;
+  const contractDocumentDateInvalid =
     isContractPurchaseOrder &&
-    purchaseOrderContractSummary.isExpired &&
-    contractDocumentDateWithinTerm
-      ? "Documento fiscal dentro de vigencia: su fecha es igual o anterior al vencimiento del contrato."
-      : "OC con contrato: " + purchaseOrderContractSummary.statusLabel + ".";
+    Boolean(documentDate) &&
+    !contractDocumentDateWithinTerm &&
+    (!contractBillingAuthorization?.isUsable ||
+      documentDate > contractBillingAuthorization.authorizedUntil);
+  const contractReceiptDocumentDateRequired =
+    isContractPurchaseOrder &&
+    (purchaseOrderContractSummary.isExpired ||
+      purchaseOrderContractSummary.isFullyInvoiced) &&
+    !documentDate;
+  const contractReceiptWarningMessage = contractReceiptDocumentDateRequired
+    ? `Vencimiento original: ${contractEndDateLabel}. Ingresa la fecha real del documento para comprobar la vigencia y el cupo disponibles.`
+    : "";
 
   const {
     data: receiptPurchaseOrderDetail,
@@ -1494,6 +1534,12 @@ export default function Recepciones() {
     setReceiptCorrectionReason("");
   }, [viewReceiptId]);
 
+  // Refetched timestamps are new Date objects. Only changed item values should
+  // reinitialize the receipt drafts when the billing authorization is refreshed.
+  const sourceItemsRevision = useMemo(
+    () => JSON.stringify(activeSourceDetail?.items ?? []),
+    [activeSourceDetail?.items]
+  );
   const sourceItems = useMemo(
     () =>
       (activeSourceDetail?.items ?? []).filter((item: any) =>
@@ -1501,7 +1547,7 @@ export default function Recepciones() {
           ? !item.receiptClosed
           : getPendingQuantity(item) > 0
       ),
-    [activeSourceDetail, isContractPurchaseOrder]
+    [sourceItemsRevision, isContractPurchaseOrder]
   );
   const getReceivableQuantity = (item: any) =>
     isContractPurchaseOrder
@@ -1564,11 +1610,27 @@ export default function Recepciones() {
     setExpandedReceiptDetailItemIds([]);
   }, [sourceId, sourceType]);
 
+  const isInternalRelocationReceipt = Boolean(
+    sourceType === "transfer" &&
+      transferDetail?.transferRequest &&
+      getTransferMovementKind(
+        transferDetail.transferRequest,
+        transferDetail.items ?? []
+      ) === "internal"
+  );
+  const isInternalRelocationItem = (item: any) =>
+    Boolean(
+      isInternalRelocationReceipt &&
+        transferDetail?.transferRequest &&
+        isInternalRelocationLine(transferDetail.transferRequest, item)
+    );
+
   const isSameTransferOriginScope = (
     item: any,
     warehouseId?: string | number | null
   ) => {
     if (sourceType !== "transfer") return false;
+    if (isInternalRelocationItem(item)) return false;
     const selectedWarehouseId = Number(warehouseId);
     const sourceWarehouseId = Number(item?.sourceWarehouseId);
     if (
@@ -1597,6 +1659,14 @@ export default function Recepciones() {
     return originProjectId === destinationProjectId;
   };
   const getDefaultReceiptWarehouseIdForItem = (item: any) => {
+    if (isInternalRelocationItem(item)) {
+      return receiptProjectWarehouseOptions.some(
+        (warehouse: any) =>
+          Number(warehouse.id) === Number(item.sourceWarehouseId)
+      )
+        ? String(item.sourceWarehouseId)
+        : "";
+    }
     if (
       receiptWarehouseId &&
       receiptProjectWarehouseOptions.some(
@@ -1614,7 +1684,7 @@ export default function Recepciones() {
 
     if (
       destinationWarehouseId &&
-      lockedReturnDestinationWarehouseId &&
+      lockedTransferDestinationWarehouseId &&
       receiptProjectWarehouseOptions.some(
         (warehouse: any) => String(warehouse.id) === destinationWarehouseId
       ) &&
@@ -1625,13 +1695,15 @@ export default function Recepciones() {
 
     return "";
   };
-  const lockedReturnDestinationWarehouseId =
+  const lockedTransferDestinationWarehouseId =
     sourceType === "transfer" &&
     transferDetail?.transferRequest?.reverseLogisticId &&
     transferDetail.transferRequest.destinationType === "proyecto" &&
     transferDetail.destinationWarehouse?.id
       ? String(transferDetail.destinationWarehouse.id)
-      : "";
+      : isInternalRelocationReceipt
+        ? String(transferDetail?.transferRequest?.destinationWarehouseId || "")
+        : "";
   useEffect(() => {
     if (!dialogOpen || !sourceId || !receiptProjectWarehouseOptions.length) {
       setReceiptWarehouseId("");
@@ -1644,17 +1716,17 @@ export default function Recepciones() {
         receiptProjectWarehouseOptions.some(
           (warehouse: any) => String(warehouse.id) === current
         ) &&
-        (!lockedReturnDestinationWarehouseId ||
-          current === lockedReturnDestinationWarehouseId);
+        (!lockedTransferDestinationWarehouseId ||
+          current === lockedTransferDestinationWarehouseId);
 
       if (currentIsAvailable) return current;
-      if (lockedReturnDestinationWarehouseId)
-        return lockedReturnDestinationWarehouseId;
+      if (lockedTransferDestinationWarehouseId)
+        return lockedTransferDestinationWarehouseId;
       return "";
     });
   }, [
     dialogOpen,
-    lockedReturnDestinationWarehouseId,
+    lockedTransferDestinationWarehouseId,
     receiptProjectWarehouseOptions,
     sourceId,
   ]);
@@ -2134,7 +2206,9 @@ export default function Recepciones() {
       toast.success(
         result.invoiceDocumentNumber
           ? `Recepción registrada y documento ${result.invoiceDocumentNumber} creado`
-          : "Recepción registrada"
+          : isInternalRelocationReceipt
+            ? "Reubicación interna registrada"
+            : "Recepción registrada"
       );
       setDialogOpen(false);
       resetForm();
@@ -2145,6 +2219,9 @@ export default function Recepciones() {
         utils.materialRequests.invalidate(),
         utils.supplyFlows.pendingQueue.invalidate(),
         utils.supplyFlows.invalidate(),
+        ...(isInternalRelocationReceipt
+          ? [utils.inventory.invalidate(), utils.transferRequests.invalidate()]
+          : []),
         sourceType === "transfer" && sourceId
           ? utils.transfers.getById.invalidate({ id: Number(sourceId) })
           : Promise.resolve(),
@@ -2412,7 +2489,7 @@ export default function Recepciones() {
   const sourceStatusLabel = sourceStatusKey
     ? sourceType === "purchase_order"
       ? isContractPurchaseOrder
-        ? purchaseOrderContractSummary.statusLabel
+        ? formatContractReceiptProgress(purchaseOrderContractSummary)
         : PURCHASE_ORDER_STATUS_LABELS[sourceStatusKey] || sourceStatusKey
       : TRANSFER_STATUS_LABELS[sourceStatusKey] || sourceStatusKey
     : null;
@@ -2736,8 +2813,8 @@ export default function Recepciones() {
       return false;
     }
     if (
-      lockedReturnDestinationWarehouseId &&
-      warehouseKey !== lockedReturnDestinationWarehouseId
+      lockedTransferDestinationWarehouseId &&
+      warehouseKey !== lockedTransferDestinationWarehouseId
     ) {
       return false;
     }
@@ -2879,6 +2956,16 @@ export default function Recepciones() {
     }
 
     const value = storageLocationByItemId[item.id] ?? "";
+    const internalRelocation = isInternalRelocationItem(item);
+    const relocationLocationError = internalRelocation
+      ? getInternalRelocationDestinationError(
+          transferDetail!.transferRequest!,
+          item,
+          Number(selectedWarehouseValue || warehouseByItemId[item.id]) ||
+            undefined,
+          value
+        )
+      : null;
     const datalistId = `receipt-storage-location-${item.id}`;
     const suggestions =
       storageLocationSuggestionItemId === item.id
@@ -2887,12 +2974,35 @@ export default function Recepciones() {
 
     return (
       <div className="min-w-0 space-y-1.5">
-        {!compact ? <Label>Ubicación</Label> : null}
+        {!compact ? (
+          <Label>
+            {internalRelocation ? "Ubicación destino *" : "Ubicación"}
+          </Label>
+        ) : null}
+        {internalRelocation ? (
+          <p className="text-xs text-muted-foreground">
+            Origen:{" "}
+            <span className="font-semibold">
+              {item.sourceStorageLocation || "Sin ubicación"}
+            </span>
+          </p>
+        ) : null}
         <Input
           list={datalistId}
           maxLength={255}
-          placeholder="Ubicación"
+          placeholder={
+            internalRelocation ? "Nueva ubicación destino" : "Ubicación"
+          }
           value={value}
+          aria-label={
+            internalRelocation
+              ? `Ubicación destino de ${item.itemName}`
+              : undefined
+          }
+          aria-invalid={Boolean(value && relocationLocationError)}
+          aria-describedby={
+            value && relocationLocationError ? `${datalistId}-error` : undefined
+          }
           onFocus={() => setStorageLocationSuggestionItemId(item.id)}
           onChange={event =>
             setStorageLocationByItemId(current => ({
@@ -2912,6 +3022,15 @@ export default function Recepciones() {
             <option key={storageLocation} value={storageLocation} />
           ))}
         </datalist>
+        {value && relocationLocationError ? (
+          <p
+            id={`${datalistId}-error`}
+            role="alert"
+            className="text-xs text-destructive"
+          >
+            {relocationLocationError}
+          </p>
+        ) : null}
       </div>
     );
   };
@@ -2940,7 +3059,7 @@ export default function Recepciones() {
       );
     }
 
-    const lockedDestinationWarehouseId = lockedReturnDestinationWarehouseId;
+    const lockedDestinationWarehouseId = lockedTransferDestinationWarehouseId;
     const itemWarehouseOptions = receiptProjectWarehouseOptions;
     const hasSelectableWarehouses = itemWarehouseOptions.some(
       (warehouse: any) => {
@@ -2992,6 +3111,7 @@ export default function Recepciones() {
           disabled={
             !itemWarehouseOptions.length ||
             !hasSelectableWarehouses ||
+            isInternalRelocationItem(item) ||
             registerMutation.isPending
           }
         >
@@ -3067,7 +3187,9 @@ export default function Recepciones() {
           </p>
         ) : selectedIsWrongReturnDestination ? (
           <p className="text-[10px] font-medium text-destructive">
-            Este traslado debe ingresar a la bodega destino de la devolución.
+            {isInternalRelocationItem(item)
+              ? "La reubicación debe conservar la misma bodega."
+              : "Este traslado debe ingresar a la bodega destino de la devolución."}
           </p>
         ) : selectedWarehouse ? (
           <p className="truncate text-[10px] text-muted-foreground">
@@ -3309,6 +3431,37 @@ export default function Recepciones() {
     () => getOtherChargesTotal(otherChargeDrafts),
     [otherChargeDrafts]
   );
+  const contractReceiptAmount =
+    receiptPricingSummary.total + receiptOtherChargesTotal;
+  const contractBillingDecision = isContractPurchaseOrder
+    ? getContractBillingDecision({
+        contractSummary: purchaseOrderContractSummary,
+        contractEndDate: purchaseOrderDetail?.purchaseOrder.contractEndDate,
+        documentDate,
+        receiptAmount: (Number.isFinite(contractReceiptAmount) &&
+        contractReceiptAmount >= 0
+          ? contractReceiptAmount
+          : 0
+        ).toFixed(4),
+      })
+    : null;
+  const contractReceiptValidationError =
+    isContractPurchaseOrder &&
+    (!contractReceiptDocumentDateRequired ||
+      purchaseOrderContractSummary.expectedInvoiceCount <= 0)
+      ? contractBillingDecision?.error || ""
+      : "";
+  const contractReceiptBlockReason =
+    contractReceiptValidationError || contractReceiptWarningMessage;
+  const contractReceiptStatusMessage =
+    contractBillingDecision?.allowed &&
+    contractBillingDecision.requiresAuthorization
+      ? `Recepción cubierta por la autorización de Administración Central hasta el ${formatDateLabel(contractBillingAuthorization?.authorizedUntil)}. Se aplicarán sus límites de facturas e importe.`
+      : isContractPurchaseOrder &&
+          purchaseOrderContractSummary.isExpired &&
+          contractDocumentDateWithinTerm
+        ? `La fecha del documento es igual o anterior al vencimiento del contrato (${contractEndDateLabel}).`
+        : `Contrato vigente hasta el ${contractEndDateLabel}.`;
   const receiptTableColumnCount = sourceType === "purchase_order" ? 12 : 9;
   const isReceiptLineDetailsExpanded = (itemId: string | number) =>
     expandedReceiptDetailItemIds.includes(String(itemId));
@@ -3771,6 +3924,7 @@ export default function Recepciones() {
   };
 
   const handleRegisterReceipt = () => {
+    if (sourceChangePending) return;
     if (!canManageReceipts) {
       toast.error("No tiene permisos para registrar recepciones");
       return;
@@ -3964,6 +4118,13 @@ export default function Recepciones() {
         const basePayload = {
           requiresWarehouse: !isNonInventoryLine,
           sourceItemId: item.id,
+          ...(isInternalRelocationItem(item)
+            ? {
+                expectedReceivedQuantity: String(item.receivedQuantity ?? "0"),
+                expectedSourceStorageLocation:
+                  item.sourceStorageLocation ?? null,
+              }
+            : {}),
           warehouseId: isNonInventoryLine
             ? undefined
             : warehouseByItemId[item.id]
@@ -4095,6 +4256,31 @@ export default function Recepciones() {
       const sourceItemById = new Map(
         (sourceItems as any[]).map(item => [Number(item.id), item])
       );
+      for (const item of receiptItems) {
+        const sourceItem = sourceItemById.get(Number(item.sourceItemId));
+        if (
+          !sourceItem ||
+          !isInternalRelocationItem(sourceItem) ||
+          Number(item.quantityReceived || 0) <= 0
+        )
+          continue;
+        const error = getInternalRelocationDestinationError(
+          transferDetail!.transferRequest!,
+          sourceItem,
+          Number(item.warehouseId) || undefined,
+          item.storageLocation
+        );
+        if (error) {
+          toast.error(`${sourceItem.itemName}: ${error}`);
+          return;
+        }
+        if (Number(item.quantityReceived) > getPendingQuantity(sourceItem)) {
+          toast.error(
+            `${sourceItem.itemName}: la cantidad supera el saldo pendiente de reubicar`
+          );
+          return;
+        }
+      }
       const sameOriginWarehouse = receiptItems.find(item => {
         if (Number(item.quantityReceived || 0) <= 0 || !item.warehouseId) {
           return false;
@@ -4112,18 +4298,20 @@ export default function Recepciones() {
         if (
           Number(item.quantityReceived || 0) <= 0 ||
           !item.warehouseId ||
-          !lockedReturnDestinationWarehouseId
+          !lockedTransferDestinationWarehouseId
         ) {
           return false;
         }
         return (
           Number(item.warehouseId) !==
-          Number(lockedReturnDestinationWarehouseId)
+          Number(lockedTransferDestinationWarehouseId)
         );
       });
       if (wrongReturnDestinationWarehouse) {
         toast.error(
-          `${wrongReturnDestinationWarehouse.itemName}: debe ingresar a la bodega destino de la devolución`
+          isInternalRelocationReceipt
+            ? `${wrongReturnDestinationWarehouse.itemName}: la reubicación debe conservar la misma bodega`
+            : `${wrongReturnDestinationWarehouse.itemName}: debe ingresar a la bodega destino de la devolución`
         );
         return;
       }
@@ -5072,13 +5260,9 @@ export default function Recepciones() {
                   {sourceStatusLabel ? (
                     <Badge
                       variant="outline"
-                      className={`text-sm ${
+                      className={`max-w-full whitespace-normal text-left text-sm leading-relaxed ${
                         isContractPurchaseOrder
-                          ? purchaseOrderContractSummary.isExpired
-                            ? "border-rose-300 bg-rose-50 text-rose-700"
-                            : purchaseOrderContractSummary.expiresSoon
-                              ? "border-amber-300 bg-amber-50 text-amber-800"
-                              : "border-cyan-300 bg-cyan-50 text-cyan-700"
+                          ? "border-border bg-muted text-foreground"
                           : getSourceStatusColor(sourceType, sourceStatusKey)
                       }`}
                     >
@@ -5089,7 +5273,26 @@ export default function Recepciones() {
               </DialogHeader>
 
               <div className="min-w-0 space-y-5">
-                <div className="grid gap-3 md:grid-cols-12">
+                {isInternalRelocationReceipt ? (
+                  <div className="space-y-2 rounded-xl border border-primary/20 bg-primary/5 p-3.5">
+                    <Badge variant="outline">Reubicación interna</Badge>
+                    <p className="text-sm text-muted-foreground">
+                      El proyecto y la bodega se conservan. Indique la nueva
+                      ubicación de cada artículo; solo se moverá la cantidad
+                      recibida.
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      Esta reubicación no cambia la ubicación de otros traslados
+                      o salidas pendientes. Revise esos documentos antes de
+                      mover el saldo.
+                    </p>
+                    <p className="whitespace-pre-wrap text-sm">
+                      <span className="font-semibold">Motivo: </span>
+                      {transferDetail?.transferRequest?.notes}
+                    </p>
+                  </div>
+                ) : null}
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-12">
                   <div className="space-y-2.5 rounded-2xl border border-border/70 bg-muted/20 p-3.5 sm:p-4 md:col-span-3">
                     <Label className="text-[11px] uppercase tracking-[0.18em] text-muted-foreground sm:text-xs">
                       Tipo de origen
@@ -5137,7 +5340,9 @@ export default function Recepciones() {
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="purchase_order">
-                          Orden de Compra
+                          {isContractPurchaseOrder
+                            ? "OC con contrato"
+                            : "Orden de Compra"}
                         </SelectItem>
                         <SelectItem value="transfer">Traslado</SelectItem>
                       </SelectContent>
@@ -5195,12 +5400,10 @@ export default function Recepciones() {
                                         row
                                       );
                                     const searchValue = [
-                                      row.purchaseOrder.orderNumber,
+                                      label,
                                       row.supplier?.supplierCode,
-                                      row.supplier?.name,
                                       row.project?.code,
                                       row.project?.name,
-                                      row.contractSummary?.statusLabel,
                                     ]
                                       .filter(Boolean)
                                       .join(" ");
@@ -5214,13 +5417,13 @@ export default function Recepciones() {
                                         className="py-2.5"
                                       >
                                         <Check
-                                          className={`mr-2 h-4 w-4 ${
+                                          className={`mr-2 h-4 w-4 shrink-0 ${
                                             sourceId === value
                                               ? "opacity-100"
                                               : "opacity-0"
                                           }`}
                                         />
-                                        <span className="truncate">
+                                        <span className="min-w-0 whitespace-normal break-words">
                                           {label}
                                         </span>
                                       </CommandItem>
@@ -5268,7 +5471,7 @@ export default function Recepciones() {
                     </Popover>
                     <p className="text-sm leading-relaxed text-muted-foreground">
                       {sourceType === "purchase_order"
-                        ? "Solo aparecen órdenes emitidas con saldo pendiente o contratos vigentes por facturar."
+                        ? "Órdenes emitidas con saldo pendiente y OC con contrato pendientes de facturar. Los contratos vencidos requieren una fecha de documento igual o anterior a su vencimiento."
                         : "Solo aparecen traslados confirmados con saldo pendiente por recibir."}
                     </p>
                   </div>
@@ -5289,10 +5492,20 @@ export default function Recepciones() {
                     <p className="text-sm font-semibold leading-snug sm:text-base">
                       {sourceNeededByLabel}
                     </p>
+                    {isContractPurchaseOrder ? (
+                      <div className="space-y-1.5 border-t border-border/70 pt-2">
+                        <p className="text-[11px] uppercase tracking-[0.18em] text-muted-foreground sm:text-xs">
+                          Vencimiento del contrato
+                        </p>
+                        <p className="text-sm font-semibold leading-snug sm:text-base">
+                          {contractEndDateLabel}
+                        </p>
+                      </div>
+                    ) : null}
                   </div>
                 </div>
 
-                <div className="grid gap-3 md:grid-cols-12">
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-12">
                   <div
                     className={`space-y-1.5 rounded-2xl border border-border/70 bg-muted/20 p-3.5 sm:p-4 ${
                       sourceType === "transfer"
@@ -5332,7 +5545,9 @@ export default function Recepciones() {
                     }`}
                   >
                     <Label className="text-[11px] uppercase tracking-[0.18em] text-muted-foreground sm:text-xs">
-                      Estado del origen
+                      {isContractPurchaseOrder
+                        ? "Facturas del contrato"
+                        : "Estado del origen"}
                     </Label>
                     <p className="text-sm font-semibold leading-snug sm:text-base">
                       {sourceStatusLabel || "Pendiente de selección"}
@@ -5379,7 +5594,7 @@ export default function Recepciones() {
                           onValueChange={handleReceiptHeaderWarehouseChange}
                           disabled={
                             !receiptHeaderWarehouseOptions.length ||
-                            Boolean(lockedReturnDestinationWarehouseId) ||
+                            Boolean(lockedTransferDestinationWarehouseId) ||
                             registerMutation.isPending
                           }
                         >
@@ -5455,20 +5670,114 @@ export default function Recepciones() {
 
                 {isContractPurchaseOrder ? (
                   <div
+                    id="receipt-contract-status"
+                    role="status"
+                    aria-live="polite"
+                    aria-atomic="true"
                     className={`flex items-start gap-2 rounded-xl border p-3 text-sm ${
-                      contractReceiptBlockReason
-                        ? "border-rose-300 bg-rose-50 text-rose-700"
-                        : purchaseOrderContractSummary.expiresSoon
-                          ? "border-amber-300 bg-amber-50 text-amber-800"
-                          : "border-cyan-300 bg-cyan-50 text-cyan-700"
+                      contractReceiptValidationError
+                        ? "border-destructive/40 bg-destructive/10 text-destructive"
+                        : contractReceiptWarningMessage ||
+                            purchaseOrderContractSummary.expiresSoon
+                          ? "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
+                          : "border-border bg-muted/40 text-foreground"
                     }`}
                   >
-                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                    {contractReceiptBlockReason ||
+                    purchaseOrderContractSummary.expiresSoon ? (
+                      <AlertTriangle
+                        aria-hidden="true"
+                        className="mt-0.5 h-4 w-4 shrink-0"
+                      />
+                    ) : (
+                      <Check
+                        aria-hidden="true"
+                        className="mt-0.5 h-4 w-4 shrink-0"
+                      />
+                    )}
                     <span>
                       {contractReceiptBlockReason ||
                         contractReceiptStatusMessage}
                     </span>
                   </div>
+                ) : null}
+
+                {isContractPurchaseOrder && contractBillingAuthorization ? (
+                  <section
+                    className="min-w-0 space-y-3 rounded-xl border border-border bg-muted/20 p-3 text-sm"
+                    aria-label="Autorización de facturación de la OC"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <p className="font-semibold">
+                        {contractBillingAuthorization.isUsable
+                          ? "Autorización de Administración Central"
+                          : "Autorización no disponible para nuevas excepciones"}
+                      </p>
+                      <p>
+                        Válida hasta{" "}
+                        <span className="font-semibold">
+                          {formatDateLabel(
+                            contractBillingAuthorization.authorizedUntil
+                          )}
+                        </span>
+                      </p>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                      <p>
+                        <span className="block text-xs text-muted-foreground">
+                          Cupo de facturas
+                        </span>
+                        {
+                          contractBillingAuthorization.originalExpectedInvoiceCount
+                        }{" "}
+                        {contractBillingAuthorization.originalExpectedInvoiceCount ===
+                        1
+                          ? "original"
+                          : "originales"}{" "}
+                        + {contractBillingAuthorization.additionalInvoiceCount}{" "}
+                        {contractBillingAuthorization.additionalInvoiceCount ===
+                        1
+                          ? "adicional"
+                          : "adicionales"}{" "}
+                        = {contractBillingAuthorization.maxInvoiceCount}
+                      </p>
+                      <p>
+                        <span className="block text-xs text-muted-foreground">
+                          Disponibles en total
+                        </span>
+                        {Math.max(
+                          contractBillingAuthorization.maxInvoiceCount -
+                            purchaseOrderContractSummary.registeredInvoiceCount,
+                          0
+                        )}{" "}
+                        {contractBillingAuthorization.maxInvoiceCount -
+                          purchaseOrderContractSummary.registeredInvoiceCount ===
+                        1
+                          ? "factura"
+                          : "facturas"}
+                      </p>
+                      <p>
+                        <span className="block text-xs text-muted-foreground">
+                          Importe excepcional disponible
+                        </span>
+                        {contractBillingAuthorization.remainingAmount == null
+                          ? "Sin límite adicional de importe"
+                          : formatPurchaseOrderCurrency(
+                              contractBillingAuthorization.remainingAmount,
+                              purchaseOrderDetail?.purchaseOrder.currency ??
+                                "HNL"
+                            )}
+                      </p>
+                    </div>
+                    <p className="break-words text-xs text-muted-foreground">
+                      {contractBillingAuthorization.reason} · Respaldo:{" "}
+                      {contractBillingAuthorization.supportFileName}
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      La autorización conserva el vencimiento original y no
+                      aprueba, contabiliza ni paga la factura.
+                    </p>
+                  </section>
                 ) : null}
 
                 <div className="space-y-4 rounded-2xl border border-border/70 bg-muted/10 p-4 sm:p-5">
@@ -5628,6 +5937,18 @@ export default function Recepciones() {
                             id="receipt-document-date"
                             type="date"
                             value={documentDate}
+                            aria-describedby={
+                              isContractPurchaseOrder
+                                ? "receipt-contract-status"
+                                : undefined
+                            }
+                            aria-invalid={
+                              contractDocumentDateInvalid || undefined
+                            }
+                            aria-required={
+                              isFiscalDocument ||
+                              contractReceiptDocumentDateRequired
+                            }
                             onChange={event =>
                               setDocumentDate(event.target.value)
                             }
@@ -6292,6 +6613,25 @@ export default function Recepciones() {
                                         {isManualItem ? "SKU" : "Original"}:{" "}
                                         {sourceCode}
                                       </div>
+                                    ) : null}
+                                    {sourceType === "transfer" &&
+                                    !isInternalRelocationItem(item) &&
+                                    !transferDetail?.transferRequest
+                                      ?.reverseLogisticId &&
+                                    !item.receiptClosed &&
+                                    Number(item.receivedQuantity || 0) === 0 &&
+                                    Number(
+                                      item.returnedToOriginQuantity || 0
+                                    ) === 0 ? (
+                                      <TransferReceiptSourceSelector
+                                        transferId={Number(sourceId)}
+                                        lineId={item.id}
+                                        disabled={
+                                          registerMutation.isPending ||
+                                          sourceChangePending
+                                        }
+                                        onBusyChange={setSourceChangePending}
+                                      />
                                     ) : null}
                                     <div className="mt-2 flex max-w-[360px] flex-wrap items-center gap-1.5">
                                       {renderReceiptLineDetailsButton(
@@ -7401,7 +7741,13 @@ export default function Recepciones() {
                     size="lg"
                     className="min-w-[240px] text-sm font-semibold sm:h-11 sm:text-base"
                     onClick={handleRegisterReceipt}
+                    aria-describedby={
+                      contractReceiptBlockReason
+                        ? "receipt-contract-submit-block"
+                        : undefined
+                    }
                     disabled={
+                      sourceChangePending ||
                       registerMutation.isPending ||
                       !sourceId ||
                       activeSourceLoading ||
@@ -7413,8 +7759,50 @@ export default function Recepciones() {
                   >
                     {registerMutation.isPending
                       ? "Registrando..."
-                      : "Registrar recepción"}
+                      : isInternalRelocationReceipt
+                        ? "Registrar reubicación"
+                        : "Registrar recepción"}
                   </Button>
+                  {contractReceiptBlockReason ? (
+                    <div
+                      id="receipt-contract-submit-block"
+                      className="mt-2 w-full max-w-lg space-y-2 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-left text-xs"
+                    >
+                      <p className="font-medium text-destructive">
+                        {contractReceiptBlockReason}
+                      </p>
+                      {contractBillingDecision?.requiresAuthorization ? (
+                        <>
+                          <p className="text-foreground">
+                            Solicite a Administración Central que revise la
+                            autorización en la orden de compra, sección
+                            “Facturación posterior al contrato”. Después de que
+                            guarde la autorización, pulse “Consultar
+                            autorización”.
+                          </p>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="min-h-11 whitespace-normal"
+                            disabled={purchaseOrderDetailFetching}
+                            onClick={async () => {
+                              const result = await refetchPurchaseOrderDetail();
+                              if (result.error) {
+                                toast.error(
+                                  `No se pudo consultar la autorización: ${result.error.message}`
+                                );
+                              }
+                            }}
+                          >
+                            {purchaseOrderDetailFetching
+                              ? "Consultando…"
+                              : "Consultar autorización"}
+                          </Button>
+                        </>
+                      ) : null}
+                    </div>
+                  ) : null}
                   {fixedAssetReceiptBlockReason ? (
                     <p className="mt-2 max-w-md text-right text-xs text-amber-700">
                       {fixedAssetReceiptBlockReason}

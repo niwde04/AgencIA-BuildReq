@@ -1,6 +1,6 @@
 # Notas de crédito y débito
 
-> Retenciones desplegadas en SSH: las retenciones fiscales pasan a comprobantes independientes y las NC automáticas quedan como antecedentes cerrados. Procedimiento y alcance por entorno en [retenciones.md](retenciones.md). Los detalles de NC automáticas siguientes documentan el flujo anterior.
+> Retenciones desplegadas en SSH y Cloud: las retenciones fiscales pasan a comprobantes independientes y las NC automáticas quedan como antecedentes cerrados. Procedimiento y alcance por entorno en [retenciones.md](retenciones.md). Los detalles de NC automáticas siguientes documentan el flujo anterior.
 
 Implementado el 22 de septiembre de 2026. Las rutas son `/notas-credito`, `/notas-debito`, `/conceptos-notas-credito` y `/conceptos-notas-debito`.
 
@@ -37,6 +37,8 @@ La eliminación del límite por fecha no genera notas retroactivas en lote. La r
 El procedimiento bloquea la factura, usa su responsable original de contabilización y reutiliza la generación normal. Si encuentra una NC de retenciones vigente, devuelve `already_exists` sin modificarla. Compara huellas de la factura, retenciones, pagos y anticipos antes/después y registra un evento de recuperación técnica. No ejecuta `accountInvoice`, no reaplica anticipos ni descuenta otra vez la retención.
 
 La imagen actual incluye el código de servidor pero no los scripts ni `tsconfig.json`. Para ejecutar este mantenimiento con `tsx`, copiar únicamente ese script a `/app/scripts/` y `tsconfig.json` a `/app/` desde el checkout del mismo commit desplegado. Ambos archivos quedan disponibles en Git para reproducir el procedimiento. La recuperación crea un borrador; conserva el flujo fiscal normal de revisión y contabilización.
+
+Ejecutado en SSH el 29 de septiembre de 2026 (Honduras), con el commit `532eebc`: se creó **NC-018-00000001**, ID 1, por **L 4,568.4000**, en borrador. La verificación confirmó su presencia en el listado autorizado y que factura, retenciones, pagos, anticipos y configuración permanecieron iguales al respaldo previo. Evidencia local: `output/retention-cutoff/`. Una reversión de código conserva este documento y sus relaciones; no requiere restaurar datos ni resetear consecutivos.
 
 ## Devoluciones
 

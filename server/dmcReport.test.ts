@@ -25,7 +25,9 @@ import {
 import * as XLSX from "xlsx";
 import { appRouter } from "./routers";
 import * as db from "./db";
-import * as treasury from "./treasury";
+import * as invoiceReportPayments from "./invoiceReportPayments";
+import * as settlement from "./invoiceSettlement";
+import { decimalToMinorUnits } from "@shared/money";
 import type { TrpcContext } from "./_core/context";
 
 type AuthenticatedUser = NonNullable<TrpcContext["user"]>;
@@ -94,6 +96,7 @@ function sarInvoice(
     invoiceId: overrides.invoiceId ?? 100,
     invoiceDocumentNumber: overrides.invoiceDocumentNumber ?? "FT-2026-0001",
     invoiceNumber: overrides.invoiceNumber ?? "000-001-01-00000001",
+    notes: overrides.notes,
     status: overrides.status ?? "borrador",
     isFiscalDocument: overrides.isFiscalDocument ?? true,
     cai: overrides.cai ?? "338827-15203E-A419E0-63BE03-0909A6-53",
@@ -1270,7 +1273,422 @@ describe("internal BuildReq workbook", () => {
   });
 });
 
+describe("invoice report notes", () => {
+  it.each([
+    undefined,
+    null,
+    "",
+    "Boleto aéreo para viaje de trabajo — César, compra de noviembre.",
+    "Primera línea\nSegunda línea con acentos: compra, recepción y envío.",
+    "Nota extensa: ".padEnd(2000, "á"),
+    "=SUM(1,2)",
+    "+Compra de materiales",
+    "@Referencia de compra",
+  ])(
+    "preserves header notes as text in every invoice line and both Excel exports: %j",
+    notes => {
+      const source = sarInvoice({ notes });
+      source.items = [source.items[0], { ...source.items[0], id: 2 }];
+      const params = { generatedAt: new Date("2026-11-13T12:00:00.000Z") };
+      const payload = buildSystemWorkbookPayload([source], [], params);
+      const withoutNotes = buildSystemWorkbookPayload(
+        [{ ...source, notes: undefined }],
+        [],
+        params
+      );
+      expect(payload.summary).toEqual(withoutNotes.summary);
+      expect(payload.invoices.map(({ Notas, ...row }) => row)).toEqual(
+        withoutNotes.invoices.map(({ Notas, ...row }) => row)
+      );
+      expect(payload.invoices.map(row => row.Notas)).toEqual([
+        notes ?? "",
+        notes ?? "",
+      ]);
+      for (const build of [buildSystemInvoicesWorkbook, buildSystemWorkbook]) {
+        const workbook = build(XLSX, JSON.parse(JSON.stringify(payload)));
+        const restored = XLSX.read(
+          XLSX.write(workbook, { type: "buffer", bookType: "xlsx" }),
+          { type: "buffer" }
+        );
+        const sheet = restored.Sheets["Registro Facturacion"];
+        const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+          header: 1,
+          defval: "",
+        });
+        const column = rows[1].indexOf("Notas");
+        expect(rows[1].slice(-2)).toEqual(["Notas", "Destino (Subproyecto)"]);
+        expect(column).toBe(rows[1].length - 2);
+        expect(rows.slice(2, 4).map(row => row[column])).toEqual([
+          notes ?? "",
+          notes ?? "",
+        ]);
+        expect(rows[4][column]).toBe("");
+        for (const row of [2, 3]) {
+          const cell = sheet[XLSX.utils.encode_cell({ r: row, c: column })];
+          expect(cell?.f).toBeUndefined();
+          if (notes) expect(cell).toMatchObject({ t: "s", v: notes });
+        }
+        expect(
+          workbook.Sheets["Registro Facturacion"]["!cols"]?.[column]?.wch
+        ).toBe(60);
+      }
+    }
+  );
+
+  it.each(["systemInvoices", "systemWorkbook"] as const)(
+    "includes saved invoice notes through %s",
+    async endpoint => {
+      const notes = "Compra de boletos para viaje de trabajo de César.";
+      vi.spyOn(db, "listDmcReportSourceInvoices").mockResolvedValue([
+        sarInvoice({ notes }),
+        sarInvoice({ invoiceId: 101, notes: null }),
+      ]);
+      vi.spyOn(db, "listSystemReportPurchaseOrderLines").mockResolvedValue([]);
+      vi.spyOn(db, "getDb").mockResolvedValue({} as any);
+      vi.spyOn(settlement, "getInvoiceSettlementMap").mockResolvedValue(
+        new Map()
+      );
+      vi.spyOn(
+        invoiceReportPayments,
+        "getInvoiceReportPaymentMetadata"
+      ).mockResolvedValue(new Map());
+      const caller = appRouter.createCaller(createUserContext());
+      const payload = await caller.reports[endpoint]({
+        dateFrom: null,
+        dateTo: null,
+      });
+      expect(payload.invoices.map(row => row.Notas)).toEqual([notes, ""]);
+    }
+  );
+});
+
 describe("DMC report authorization", () => {
+  it.each(["systemInvoices", "systemWorkbook"] as const)(
+    "exports applied advance payment metadata in all six invoice lines through %s without changing money",
+    async endpoint => {
+      const source = sarInvoice({
+        invoiceId: 1938,
+        invoiceDocumentNumber: "FT-010-00000302",
+        invoiceNumber: "000-001-01-00409048",
+        status: "registrada",
+        supplierName: "CYME S DE RL",
+        subtotal: "79041.9700",
+        taxAmount: "11856.2955",
+        total: "90898.2655",
+        netPayable: "90898.2655",
+        items: Array.from({ length: 6 }, (_, index) => ({
+          id: index + 1,
+          itemName: `Repuesto ${index + 1}`,
+          taxCode: "isv_15",
+          subtotal: index === 5 ? "13173.6615" : "13173.6617",
+          taxAmount: "1976.04925",
+          total: index === 5 ? "15149.71075" : "15149.71095",
+          taxBreakdown: [],
+        })),
+      });
+      const original = structuredClone(source);
+      vi.spyOn(db, "listDmcReportSourceInvoices").mockResolvedValue([source]);
+      vi.spyOn(db, "listSystemReportPurchaseOrderLines").mockResolvedValue([]);
+      vi.spyOn(db, "getDb").mockResolvedValue({} as any);
+      vi.spyOn(settlement, "getInvoiceSettlementMap").mockResolvedValue(
+        new Map()
+      );
+      const paymentSpy = vi
+        .spyOn(invoiceReportPayments, "getInvoiceReportPaymentMetadata")
+        .mockResolvedValue(new Map());
+      const caller = appRouter.createCaller(createUserContext());
+      const input = { dateFrom: null, dateTo: null };
+      const before = await caller.reports[endpoint](input);
+      paymentSpy.mockResolvedValue(
+        new Map([
+          [
+            1938,
+            [
+              {
+                batchNumber: "TES-2026-000240",
+                bankReference: "FT26253PPMML",
+                paidDate: new Date("2026-09-10T12:00:00.000"),
+              },
+            ],
+          ],
+        ])
+      );
+      const after = await caller.reports[endpoint](input);
+      expect(paymentSpy).toHaveBeenLastCalledWith([1938]);
+      expect(after.invoices).toHaveLength(6);
+      const metadata = new Set([
+        "Lote de pago",
+        "Referencia bancaria",
+        "Fecha de pago",
+      ]);
+      const financialRows = (rows: typeof after.invoices) =>
+        rows.map(row =>
+          Object.fromEntries(
+            Object.entries(row).filter(([key]) => !metadata.has(key))
+          )
+        );
+      expect(financialRows(after.invoices)).toEqual(
+        financialRows(before.invoices)
+      );
+      const { generatedAt: _beforeGeneratedAt, ...beforeSummary } =
+        before.summary;
+      const { generatedAt: _afterGeneratedAt, ...afterSummary } = after.summary;
+      expect(afterSummary).toEqual(beforeSummary);
+      for (const row of after.invoices) {
+        expect(row["Lote de pago"]).toBe("TES-2026-000240");
+        expect(row["Referencia bancaria"]).toBe("FT26253PPMML");
+        expect(row["Fecha de pago"]).toEqual(
+          new Date("2026-09-10T12:00:00.000")
+        );
+      }
+      const workbook = buildSystemInvoicesWorkbook(XLSX, after);
+      const sheet = workbook.Sheets[workbook.SheetNames[0]];
+      const rows = XLSX.utils.sheet_to_json(sheet, {
+        header: 1,
+      }) as unknown[][];
+      const headers = rows[1];
+      expect(headers.slice(1)).toEqual([...SYSTEM_INVOICE_HEADERS]);
+      for (const row of rows.slice(2, 8)) {
+        expect(row[headers.indexOf("Lote de pago")]).toBe("TES-2026-000240");
+        expect(row[headers.indexOf("Referencia bancaria")]).toBe(
+          "FT26253PPMML"
+        );
+        expect(row[headers.indexOf("Fecha de pago")]).toEqual(
+          new Date("2026-09-10T12:00:00.000")
+        );
+      }
+      expect(source).toEqual(original);
+    }
+  );
+
+  it("uses the latest bank date for mixed payments even when the advance metadata arrives last", () => {
+    const payload = buildSystemWorkbookPayload(
+      [sarInvoice({ invoiceId: 1938, status: "registrada" })],
+      [],
+      {},
+      new Map([
+        [
+          1938,
+          [
+            {
+              batchNumber: "TES-DIRECT",
+              bankReference: "DIRECT",
+              paidDate: new Date("2026-09-25T12:00:00.000"),
+            },
+            {
+              batchNumber: "TES-ADVANCE",
+              bankReference: "ADVANCE",
+              paidDate: new Date("2026-09-10T12:00:00.000"),
+            },
+          ],
+        ],
+      ])
+    );
+    expect(payload.invoices[0]["Fecha de pago"]).toEqual(
+      new Date("2026-09-25T12:00:00.000")
+    );
+    expect(payload.invoices[0]["Lote de pago"]).toBe("TES-DIRECT, TES-ADVANCE");
+  });
+
+  it.each([
+    ["local midnight", false, new Date("2026-09-10T00:00:00")],
+    ["local midnight", true, new Date("2026-09-10T00:00:00")],
+    ["Drizzle midnight UTC", false, new Date("2026-09-10T00:00:00.000Z")],
+    ["Drizzle midnight UTC", true, new Date("2026-09-10T00:00:00.000Z")],
+    [
+      "date-only JSON payload",
+      false,
+      JSON.parse(JSON.stringify("2026-09-10")) as string,
+    ],
+    [
+      "date-only JSON payload",
+      true,
+      JSON.parse(JSON.stringify("2026-09-10")) as string,
+    ],
+  ] as const)(
+    "preserves the bank calendar day from %s through XLSX with cellDates=%s",
+    (_label, cellDates, bankDate) => {
+      const payload = buildSystemWorkbookPayload(
+        [sarInvoice({ invoiceId: 1938, status: "registrada" })],
+        [],
+        {},
+        new Map([
+          [
+            1938,
+            [
+              {
+                batchNumber: "TES-2026-000240",
+                bankReference: "FT26253PPMML",
+                paidDate: bankDate,
+              },
+            ],
+          ],
+        ])
+      );
+      const wirePayload =
+        typeof bankDate === "string"
+          ? JSON.parse(JSON.stringify(payload))
+          : payload;
+      const workbook = buildSystemInvoicesWorkbook(XLSX, wirePayload);
+      const buffer = XLSX.write(workbook, {
+        type: "buffer",
+        bookType: "xlsx",
+        cellDates,
+      });
+      const reopened = XLSX.read(buffer, {
+        type: "buffer",
+        cellDates: true,
+        cellNF: true,
+      });
+      const sheet = reopened.Sheets[reopened.SheetNames[0]];
+      const rows = XLSX.utils.sheet_to_json(sheet, {
+        header: 1,
+      }) as unknown[][];
+      const column = rows[1].indexOf("Fecha de pago");
+      const cell = sheet[XLSX.utils.encode_cell({ r: 2, c: column })];
+      expect(XLSX.utils.format_cell(cell)).toBe("10/09/2026");
+      expect(cell.v).toBeInstanceOf(Date);
+      expect((cell.v as Date).getFullYear()).toBe(2026);
+      expect((cell.v as Date).getMonth()).toBe(8);
+      expect((cell.v as Date).getDate()).toBe(10);
+    }
+  );
+
+  it.each(["systemInvoices", "systemWorkbook"] as const)(
+    "uses official cents in %s while preserving legacy values and fiscal DMC",
+    async endpoint => {
+      const items = ["19164.0733", "19164.0733", "19164.0734"].map(
+        (total, index) => ({
+          id: index + 1,
+          itemName: `Line ${index + 1}`,
+          taxCode: "isv_0",
+          subtotal: total,
+          taxAmount: "0.0000",
+          total,
+          taxBreakdown: [],
+          dmcDestination: "costo" as const,
+        })
+      );
+      const base = {
+        status: "registrada",
+        subtotal: "57492.2200",
+        taxAmount: "0.0000",
+        total: "57492.2200",
+        retentionTotal: "14373.0550",
+        netPayable: "43119.1650",
+        items,
+      };
+      const sources = [
+        sarInvoice({
+          ...base,
+          invoiceId: 100,
+          invoiceNumber: "001-001-01-00000100",
+        }),
+        sarInvoice({
+          ...base,
+          invoiceId: 101,
+          invoiceNumber: "001-001-01-00000101",
+        }),
+        sarInvoice({
+          ...base,
+          invoiceId: 102,
+          invoiceNumber: "001-001-01-00000102",
+          netPayable: "0.0000",
+        }),
+      ];
+      const originalSources = structuredClone(sources);
+      const fiscalBefore = buildDmcReportPayload(sources);
+      vi.spyOn(db, "listDmcReportSourceInvoices").mockResolvedValue(sources);
+      vi.spyOn(db, "listSystemReportPurchaseOrderLines").mockResolvedValue([]);
+      vi.spyOn(db, "getDb").mockResolvedValue({} as any);
+      vi.spyOn(
+        invoiceReportPayments,
+        "getInvoiceReportPaymentMetadata"
+      ).mockResolvedValue(new Map());
+      const settlements = vi
+        .spyOn(settlement, "getInvoiceSettlementMap")
+        .mockResolvedValue(
+          new Map([
+            [
+              100,
+              {
+                policy: "document_cents_v1",
+                amount: 43119.16,
+                originalNetPayable: 43119.165,
+                difference: -0.01,
+              },
+            ],
+            [
+              101,
+              {
+                policy: "legacy",
+                amount: 43119.17,
+                originalNetPayable: 43119.165,
+                difference: 0,
+              },
+            ],
+            [
+              102,
+              {
+                policy: "document_cents_v1",
+                amount: 0,
+                originalNetPayable: 0,
+                difference: 0,
+              },
+            ],
+          ])
+        );
+      const caller = appRouter.createCaller(createUserContext());
+      const payload = await caller.reports[endpoint]({
+        dateFrom: null,
+        dateTo: null,
+      });
+      const invoiceRows = (number: string) =>
+        payload.invoices.filter(row => row["Nro. Factura"] === number);
+      const officialRows = invoiceRows("001-001-01-00000100");
+      expect(officialRows).toHaveLength(3);
+      expect(
+        officialRows.every(
+          row =>
+            Number(row.Neto_Pagar) * 100 ===
+            Math.round(Number(row.Neto_Pagar) * 100)
+        )
+      ).toBe(true);
+      expect(
+        officialRows.reduce(
+          (sum, row) => sum + decimalToMinorUnits(Number(row.Neto_Pagar)),
+          0
+        )
+      ).toBe(4311916);
+      expect(
+        invoiceRows("001-001-01-00000101").map(row => row.Neto_Pagar)
+      ).toEqual(
+        buildSystemWorkbookPayload([sources[1]], []).invoices.map(
+          row => row.Neto_Pagar
+        )
+      );
+      expect(
+        invoiceRows("001-001-01-00000102").map(row => row.Neto_Pagar)
+      ).toEqual([0, 0, 0]);
+      expect(payload.summary.netPayable).toBe(86238.325);
+      expect(settlements).toHaveBeenCalledOnce();
+      expect(settlements).toHaveBeenCalledWith(
+        expect.anything(),
+        [100, 101, 102]
+      );
+      const fiscalAfter = await caller.reports.dmcPurchases({
+        dateFrom: null,
+        dateTo: null,
+        statusMode: "non_void",
+      });
+      expect(fiscalAfter.rows).toEqual(fiscalBefore.rows);
+      expect(fiscalAfter.totalsByCurrency).toEqual(
+        fiscalBefore.totalsByCurrency
+      );
+      expect(settlements).toHaveBeenCalledOnce();
+      expect(sources).toEqual(originalSources);
+    }
+  );
   it("builds each internal module report with its own filtered source", async () => {
     const invoiceSpy = vi
       .spyOn(db, "listDmcReportSourceInvoices")
@@ -1279,7 +1697,7 @@ describe("DMC report authorization", () => {
       .spyOn(db, "listSystemReportPurchaseOrderLines")
       .mockResolvedValue([]);
     const treasuryPaymentsSpy = vi
-      .spyOn(treasury, "getTreasuryInvoiceReportPayments")
+      .spyOn(invoiceReportPayments, "getInvoiceReportPaymentMetadata")
       .mockResolvedValue(new Map());
     const caller = appRouter.createCaller(createUserContext());
 
@@ -1354,6 +1772,16 @@ describe("DMC report authorization", () => {
         statusMode: "non_void",
       })
     ).rejects.toThrow("No tiene acceso a reportes");
+    await expect(
+      caller.reports.systemInvoices({ dateFrom: null, dateTo: null })
+    ).rejects.toThrow("No tiene acceso a reportes");
+    await expect(
+      caller.reports.systemWorkbook({
+        dateFrom: null,
+        dateTo: null,
+        statusMode: "non_void",
+      })
+    ).rejects.toThrow("No tiene acceso a reportes");
   });
 
   it("applies assigned project scope to system, DMC, and retention endpoints", async () => {
@@ -1363,9 +1791,9 @@ describe("DMC report authorization", () => {
     const orderSpy = vi
       .spyOn(db, "listSystemReportPurchaseOrderLines")
       .mockResolvedValue([]);
-    vi.spyOn(treasury, "getTreasuryInvoiceReportPayments").mockResolvedValue(
-      new Map()
-    );
+    const paymentSpy = vi
+      .spyOn(invoiceReportPayments, "getInvoiceReportPaymentMetadata")
+      .mockResolvedValue(new Map());
     const caller = appRouter.createCaller(
       createUserContext({
         role: "user",
@@ -1381,6 +1809,7 @@ describe("DMC report authorization", () => {
     };
 
     await caller.reports.systemWorkbook(input);
+    await caller.reports.systemInvoices({ dateFrom: null, dateTo: null });
     await caller.reports.dmcSarPurchases(input);
     await caller.reports.retentionSar({ ...input, type: "RT01" });
 
@@ -1390,6 +1819,9 @@ describe("DMC report authorization", () => {
     expect(orderSpy).toHaveBeenCalledWith(
       expect.objectContaining({ projectIds: [7] })
     );
+    expect(paymentSpy).toHaveBeenCalledTimes(2);
+    expect(paymentSpy).toHaveBeenNthCalledWith(1, []);
+    expect(paymentSpy).toHaveBeenNthCalledWith(2, []);
   });
 });
 

@@ -123,6 +123,7 @@ export type DmcReportSourceItem = {
   itemName: string;
   sapItemCode?: string | null;
   articleDescription?: string | null;
+  subProjectLabel?: string | null;
   financialGroupCode?: string | null;
   financialGroupDescription?: string | null;
   taxCode?: string | null;
@@ -161,6 +162,7 @@ export type DmcReportSourceInvoice = {
   invoiceId: number;
   invoiceDocumentNumber: string;
   invoiceNumber?: string | null;
+  notes?: string | null;
   status: string;
   isFiscalDocument?: boolean | null;
   cai?: string | null;

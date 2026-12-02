@@ -58,6 +58,13 @@ function assertCanManageFinancialGroups(user: {
 }
 
 const financialGroupFields = z.object({
+  sapAccountCode: z
+    .string()
+    .trim()
+    .max(50)
+    .nullable()
+    .optional()
+    .transform(value => value === "" ? null : value),
   financialGroupDescription: z.string().trim().min(1).max(500),
   codN2: z.string().trim().min(1).max(20),
   nivel2: z.string().trim().min(1).max(255),

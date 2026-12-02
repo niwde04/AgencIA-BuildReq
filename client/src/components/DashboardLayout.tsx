@@ -115,6 +115,12 @@ const PROCUREMENT_APPROVER_MENU_PATHS = new Set([
 ]);
 
 const allMenuItems: MenuItem[] = [
+  {
+    icon: RotateCcw,
+    label: "Integración SAP",
+    path: "/integracion-sap",
+    roles: ["contable", "financiero", "administracion_central", "admin"],
+  },
   { icon: LayoutDashboard, label: "Dashboard", path: "/" },
   { icon: ClipboardList, label: "Requisiciones", path: "/solicitudes" },
   { icon: Package, label: "Flujos de Abastecimiento", path: "/flujos" },
@@ -481,6 +487,7 @@ const MAIN_MENU_SECTIONS = [
     label: "FINANZAS",
     tone: "blue",
     paths: [
+      "/integracion-sap",
       "/tesoreria",
       "/facturas",
       "/notas-credito",
@@ -656,7 +663,7 @@ function DashboardLayoutContent({
         return PROCUREMENT_APPROVER_MENU_PATHS.has(item.path);
       }
       if (userRole === "financiero") {
-        return item.path === "/tesoreria";
+        return item.path === "/tesoreria" || item.path === "/integracion-sap";
       }
       if (userRole === "contable") {
         return (
@@ -675,7 +682,8 @@ function DashboardLayoutContent({
           item.path === "/reportes" ||
           item.path === "/impuestos" ||
           item.path === "/retenciones" ||
-          item.path === "/tipos-retencion"
+          item.path === "/tipos-retencion" ||
+          item.path === "/integracion-sap"
         );
       }
       if (!item.roles) return true;
@@ -720,7 +728,8 @@ function DashboardLayoutContent({
     location !== "/reportes" &&
     location !== "/impuestos" &&
     location !== "/retenciones" &&
-    location !== "/tipos-retencion";
+    location !== "/tipos-retencion" &&
+    location !== "/integracion-sap";
   const isSuperintendentAllowedPath =
     location === "/" ||
     location === "/articulos" ||
@@ -745,6 +754,7 @@ function DashboardLayoutContent({
     !isAllowedCostMatrixPath &&
     userRole === "financiero" &&
     location !== "/tesoreria" &&
+    location !== "/integracion-sap" &&
     location !== "/notificaciones";
   const shouldRedirectUserManagement =
     location.startsWith("/usuarios") &&

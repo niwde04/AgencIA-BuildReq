@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TrpcContext } from "./_core/context";
 import { appRouter } from "./routers";
 import * as db from "./db";
 import * as treasury from "./treasury";
+import * as settlement from "./invoiceSettlement";
 
 function createTreasuryContext(
   buildreqRole:
@@ -365,6 +366,83 @@ describe("treasury accounting correction permissions", () => {
 });
 
 describe("treasury invoice summary report", () => {
+  beforeEach(() => {
+    vi.spyOn(db, "getDb").mockResolvedValue({} as any);
+    vi.spyOn(settlement, "getInvoiceSettlementMap").mockResolvedValue(
+      new Map()
+    );
+  });
+
+  it("uses the document-cent payable consistently for the paid filter and operational report without repricing its fiscal source", async () => {
+    mockDisabledApprovalSettings();
+    const source = {
+      invoiceId: 2538,
+      invoiceDocumentNumber: "FT-023-00000164",
+      status: "registrada",
+      subtotal: "57492.2200",
+      taxAmount: "0.0000",
+      total: "57492.2200",
+      retentionTotal: "14373.0550",
+      otherRetentionTotal: "0.0000",
+      documentDiscountTotal: "0.0000",
+      netPayable: "43119.1650",
+      currency: "USD" as const,
+      items: [],
+      retentions: [],
+      documentAdjustments: [],
+      materialRequests: [],
+      subProjectLabels: [],
+    };
+    vi.spyOn(db, "listDmcReportSourceInvoices").mockResolvedValue([
+      source,
+    ] as any);
+    vi.mocked(settlement.getInvoiceSettlementMap).mockResolvedValue(
+      new Map([
+        [
+          2538,
+          {
+            policy: "document_cents_v1",
+            amount: 43119.16,
+            originalNetPayable: 43119.165,
+            difference: -0.01,
+          },
+        ],
+      ])
+    );
+    vi.spyOn(treasury, "getTreasuryInvoiceReportPayments").mockResolvedValue(
+      new Map([
+        [
+          2538,
+          [
+            {
+              batchId: 700,
+              batchNumber: "TES-2026-000700",
+              amount: 43119.16,
+              bankReference: "REF-700",
+              paidDate: new Date("2026-10-30T12:00:00Z"),
+            },
+          ],
+        ],
+      ])
+    );
+    const payload = await appRouter
+      .createCaller(createTreasuryContext("financiero"))
+      .treasury.invoiceSummaryReport({
+        currency: "USD",
+        paymentStatus: "paid",
+      });
+    expect(payload.invoices).toHaveLength(1);
+    expect(payload.invoices[0]).toMatchObject({
+      Estado: "Pagado",
+      "Neto a pagar": 43119.16,
+      "Monto pagado": 43119.16,
+      "Total factura": 57492.22,
+      "Retenciones fiscales": 14373.055,
+    });
+    expect(source.netPayable).toBe("43119.1650");
+    expect(source.retentionTotal).toBe("14373.0550");
+  });
+
   it("allows Financiero to export one row per filtered invoice", async () => {
     mockDisabledApprovalSettings();
     const invoiceSpy = vi
@@ -909,5 +987,72 @@ describe("treasury bank workbook export", () => {
       caller.treasury.exportBankWorkbook({ id: 83 })
     ).rejects.toMatchObject({ code: "FORBIDDEN" });
     expect(exportSpy).not.toHaveBeenCalled();
+  });
+});
+
+
+describe("treasury reversal permissions", () => {
+  const submission = {
+    batchId: 80,
+    clientRequestId: "e749b594-babc-418b-91fc-669fe58caded",
+    cause: "no_disbursement" as const,
+    items: [
+      { itemId: 15, reason: "El banco confirma que no hubo desembolso." },
+    ],
+    attachment: {
+      fileName: "evidencia.pdf",
+      mimeType: "application/pdf",
+      base64: "JVBERi0xLjQK",
+    },
+  };
+
+  it("limits submission to Administración Central or administrators", async () => {
+    mockDisabledApprovalSettings();
+    const submit = vi.spyOn(treasury, "submitTreasuryPaymentReversal");
+    const accountant = appRouter.createCaller(
+      createTreasuryContext("contable")
+    );
+    await expect(
+      accountant.treasury.submitPaymentReversal(submission)
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("limits decisions to Contabilidad or administrators", async () => {
+    mockDisabledApprovalSettings();
+    const decide = vi.spyOn(treasury, "decideTreasuryPaymentReversal");
+    const central = appRouter.createCaller(
+      createTreasuryContext("administracion_central")
+    );
+    await expect(
+      central.treasury.decidePaymentReversal({
+        batchId: 80,
+        reversalId: 2,
+        decision: "approve",
+      })
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(decide).not.toHaveBeenCalled();
+  });
+
+  it("uses the authenticated request actor after validating access to the batch", async () => {
+    mockDisabledApprovalSettings();
+    vi.spyOn(treasury, "getTreasuryBatchById").mockResolvedValue({
+      batch: { id: 80, projectId: 1 },
+      projectIds: [1],
+    } as any);
+    const submit = vi
+      .spyOn(treasury, "submitTreasuryPaymentReversal")
+      .mockResolvedValue({ id: 2, status: "pending" } as any);
+    const central = appRouter.createCaller(
+      createTreasuryContext("administracion_central")
+    );
+    await central.treasury.submitPaymentReversal(submission);
+    expect(submit).toHaveBeenCalledWith({
+      ...submission,
+      actor: expect.objectContaining({
+        id: 21,
+        buildreqRole: "administracion_central",
+      }),
+    });
   });
 });

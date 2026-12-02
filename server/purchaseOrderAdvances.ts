@@ -1,14 +1,18 @@
 import {
   contractualAdvancesEnabled,
+  getInvoiceAdvanceReconciliationMap,
   lockAdvanceOrder,
 } from "./contractualAdvances";
+import { getInvoiceSettlementMap } from "./invoiceSettlement";
 import { randomUUID } from "node:crypto";
+import { selectPublicUserColumns } from "./userPublicProjection";
 import {
   and,
   asc,
   desc,
   eq,
   inArray,
+  isNotNull,
   isNull,
   ne,
   notExists,
@@ -16,6 +20,7 @@ import {
   sql,
 } from "drizzle-orm";
 import {
+  attachments,
   invoices,
   invoiceContractualAmortizations,
   advanceFinancialEvents,
@@ -27,7 +32,10 @@ import {
   purchaseOrders,
   receipts,
   suppliers,
+  treasuryPaymentEvents,
   treasuryPaymentItems,
+  treasuryPaymentReversalItems,
+  treasuryPaymentReversals,
   users,
 } from "../drizzle/schema";
 import {
@@ -38,6 +46,7 @@ import {
   type PurchaseCurrency,
 } from "../shared/purchase-orders";
 import { decimalToMinorUnits, hasAtMostDecimalPlaces } from "../shared/money";
+import type { AdvanceApplicationMode } from "../shared/contractual-advances";
 import { getDb } from "./db";
 
 type DbExecutor = NonNullable<Awaited<ReturnType<typeof getDb>>> | any;
@@ -79,15 +88,17 @@ export type PurchaseOrderAdvanceMoneySummary = {
   accountedAmount: number;
   reservedAmount: number;
   bankPaidPendingAmount: number;
-  /** Total consumed by both treatments. */
+  /** Total consumed across direct and documentary treatments. */
   appliedAmount: number;
   directAppliedAmount: number;
   contractualAmortizationAmount: number;
+  legacyManualAmortizationAmount: number;
   availableToPayAmount: number;
   unappliedAmount: number;
   status:
     | "pendiente_pago"
     | "en_lote"
+    | "retenido_por_reversion"
     | "pagado_pendiente_contabilizacion"
     | "parcialmente_contabilizado"
     | "contabilizado"
@@ -102,10 +113,11 @@ export type PurchaseOrderAdvancesSummary = {
   accountedAmount: number;
   reservedAmount: number;
   bankPaidPendingAmount: number;
-  /** Total consumed by both treatments. */
+  /** Total consumed across direct and documentary treatments. */
   appliedAmount: number;
   directAppliedAmount: number;
   contractualAmortizationAmount: number;
+  legacyManualAmortizationAmount: number;
   availableToPayAmount: number;
   unappliedAmount: number;
 };
@@ -116,8 +128,9 @@ export function buildPurchaseOrderAdvanceMoneySummary(input: {
   reservedAmount?: string | number | null;
   bankPaidPendingAmount?: string | number | null;
   appliedAmount?: string | number | null;
-  applicationMode?: "direct" | "contractual";
+  applicationMode?: AdvanceApplicationMode;
   cancelled?: boolean;
+  reversalHeld?: boolean;
 }): PurchaseOrderAdvanceMoneySummary {
   const requestedAmount = money(input.requestedAmount);
   const accountedAmount = money(input.accountedAmount);
@@ -125,12 +138,15 @@ export function buildPurchaseOrderAdvanceMoneySummary(input: {
   const bankPaidPendingAmount = money(input.bankPaidPendingAmount);
   const appliedAmount = Math.min(accountedAmount, money(input.appliedAmount));
   const availableToPayAmount = money(
-    Math.max(0, requestedAmount - accountedAmount - reservedAmount)
+    input.reversalHeld
+      ? 0
+      : Math.max(0, requestedAmount - accountedAmount - reservedAmount)
   );
   const unappliedAmount = money(Math.max(0, accountedAmount - appliedAmount));
 
   let status: PurchaseOrderAdvanceMoneySummary["status"];
   if (input.cancelled) status = "anulado";
+  else if (input.reversalHeld) status = "retenido_por_reversion";
   else if (bankPaidPendingAmount > 0)
     status = "pagado_pendiente_contabilizacion";
   else if (reservedAmount > 0) status = "en_lote";
@@ -148,9 +164,13 @@ export function buildPurchaseOrderAdvanceMoneySummary(input: {
     bankPaidPendingAmount,
     appliedAmount,
     directAppliedAmount:
-      input.applicationMode === "contractual" ? 0 : appliedAmount,
+      !input.applicationMode || input.applicationMode === "direct"
+        ? appliedAmount
+        : 0,
     contractualAmortizationAmount:
       input.applicationMode === "contractual" ? appliedAmount : 0,
+    legacyManualAmortizationAmount:
+      input.applicationMode === "legacy_manual" ? appliedAmount : 0,
     availableToPayAmount,
     unappliedAmount,
     status,
@@ -173,6 +193,9 @@ export function buildPurchaseOrderAdvancesSummary(
       contractualAmortizationAmount:
         result.contractualAmortizationAmount +
         summary.contractualAmortizationAmount,
+      legacyManualAmortizationAmount:
+        result.legacyManualAmortizationAmount +
+        summary.legacyManualAmortizationAmount,
       availableToPayAmount:
         result.availableToPayAmount + summary.availableToPayAmount,
       unappliedAmount: result.unappliedAmount + summary.unappliedAmount,
@@ -185,6 +208,7 @@ export function buildPurchaseOrderAdvancesSummary(
       appliedAmount: 0,
       directAppliedAmount: 0,
       contractualAmortizationAmount: 0,
+      legacyManualAmortizationAmount: 0,
       availableToPayAmount: 0,
       unappliedAmount: 0,
     }
@@ -199,6 +223,9 @@ export function buildPurchaseOrderAdvancesSummary(
     appliedAmount: money(totals.appliedAmount),
     directAppliedAmount: money(totals.directAppliedAmount),
     contractualAmortizationAmount: money(totals.contractualAmortizationAmount),
+    legacyManualAmortizationAmount: money(
+      totals.legacyManualAmortizationAmount
+    ),
     availableToPayAmount: money(totals.availableToPayAmount),
     unappliedAmount: money(totals.unappliedAmount),
   };
@@ -279,6 +306,7 @@ async function getAdvanceFinancialMap(
         appliedAmount,
         applicationMode: advance.applicationMode,
         cancelled: Boolean(advance.cancelledAt),
+        reversalHeld: advance.reversalHoldId != null,
       })
     );
   }
@@ -367,7 +395,8 @@ export async function getPurchaseOrderAdvanceBlockingSet(
     const summary = financials.get(advance.id);
     if (
       summary &&
-      (summary.availableToPayAmount > 0 ||
+      (advance.reversalHoldId != null ||
+        summary.availableToPayAmount > 0 ||
         summary.reservedAmount > 0 ||
         summary.bankPaidPendingAmount > 0)
     ) {
@@ -578,6 +607,25 @@ export async function listEligiblePurchaseOrdersForAdvance(filters?: {
   );
 }
 
+async function hasRegisteredPurchaseOrderReceipt(
+  executor: DbExecutor,
+  purchaseOrderId: number
+) {
+  const [registeredReceipt] = await executor
+    .select({ id: receipts.id })
+    .from(receipts)
+    .where(
+      and(
+        eq(receipts.sourceType, "purchase_order"),
+        eq(receipts.sourceId, purchaseOrderId),
+        ne(receipts.status, "borrador"),
+        ne(receipts.status, "anulada")
+      )
+    )
+    .limit(1);
+  return Boolean(registeredReceipt);
+}
+
 export async function createPurchaseOrderAdvance(input: {
   actor: PurchaseOrderAdvanceActor;
   purchaseOrderId: number;
@@ -639,19 +687,7 @@ export async function createPurchaseOrderAdvance(input: {
       );
     }
 
-    const [registeredReceipt] = await tx
-      .select({ id: receipts.id })
-      .from(receipts)
-      .where(
-        and(
-          eq(receipts.sourceType, "purchase_order"),
-          eq(receipts.sourceId, purchaseOrder.id),
-          ne(receipts.status, "borrador"),
-          ne(receipts.status, "anulada")
-        )
-      )
-      .limit(1);
-    if (registeredReceipt) {
+    if (await hasRegisteredPurchaseOrderReceipt(tx, purchaseOrder.id)) {
       throw new PurchaseOrderAdvanceRuleError(
         "No se pueden crear nuevos anticipos después de registrar la primera recepción."
       );
@@ -673,6 +709,10 @@ export async function createPurchaseOrderAdvance(input: {
     const first = active[0];
     const applicationMode =
       input.applicationMode ?? first?.applicationMode ?? "direct";
+    if (applicationMode !== "direct" && applicationMode !== "contractual")
+      throw new PurchaseOrderAdvanceRuleError(
+        "La modalidad histórica requiere habilitación auditada; no se permite crear anticipos con ella."
+      );
     const amortizationMode =
       applicationMode === "contractual"
         ? (input.amortizationMode ?? first?.amortizationMode)
@@ -824,7 +864,7 @@ export async function listPurchaseOrderAdvances(filters?: {
       purchaseOrder: purchaseOrders,
       supplier: suppliers,
       project: projects,
-      createdBy: users,
+      createdBy: selectPublicUserColumns(users),
     })
     .from(purchaseOrderAdvances)
     .innerJoin(
@@ -903,6 +943,16 @@ export async function getPurchaseOrderAdvanceSnapshots(
   if (rows.length !== uniqueIds.length) {
     throw new PurchaseOrderAdvanceRuleError("Uno o más anticipos no existen.");
   }
+  if (
+    rows.some(
+      (row: { advance: typeof purchaseOrderAdvances.$inferSelect }) =>
+        row.advance.reversalHoldId != null
+    )
+  ) {
+    throw new PurchaseOrderAdvanceRuleError(
+      "El anticipo está retenido por una reversión bancaria y requiere una liberación autorizada antes de volver a pagarse."
+    );
+  }
   const financials = await getAdvanceFinancialMap(
     executor,
     uniqueIds,
@@ -912,6 +962,175 @@ export async function getPurchaseOrderAdvanceSnapshots(
     ...row,
     money: financials.get(row.advance.id)!,
   }));
+}
+
+export async function releasePurchaseOrderAdvanceReversalHold(input: {
+  advanceId: number;
+  reversalId: number;
+  actor: PurchaseOrderAdvanceActor;
+  reason: string;
+  evidenceNote: string;
+}) {
+  const reason = input.reason.trim();
+  const evidenceNote = input.evidenceNote.trim();
+  if (
+    reason.length < 5 ||
+    reason.length > 2000 ||
+    evidenceNote.length < 5 ||
+    evidenceNote.length > 2000
+  ) {
+    throw new PurchaseOrderAdvanceRuleError(
+      "Ingrese un motivo y una justificación del respaldo de 5 a 2.000 caracteres cada uno."
+    );
+  }
+  const db = await getDb();
+  if (!db) throw new Error("DB not available");
+
+  return db.transaction(async tx => {
+    const [source] = await tx
+      .select({ orderId: purchaseOrderAdvances.purchaseOrderId })
+      .from(purchaseOrderAdvances)
+      .where(eq(purchaseOrderAdvances.id, input.advanceId));
+    if (!source) {
+      throw new PurchaseOrderAdvanceRuleError("Anticipo no encontrado.");
+    }
+    await lockAdvanceOrder(tx, source.orderId);
+
+    const [target] = await tx
+      .select({ advance: purchaseOrderAdvances, order: purchaseOrders })
+      .from(purchaseOrderAdvances)
+      .innerJoin(
+        purchaseOrders,
+        eq(purchaseOrders.id, purchaseOrderAdvances.purchaseOrderId)
+      )
+      .where(eq(purchaseOrderAdvances.id, input.advanceId));
+    if (!target || target.advance.cancelledAt) {
+      throw new PurchaseOrderAdvanceRuleError(
+        "Solo se puede liberar la retención de un anticipo activo."
+      );
+    }
+    const { advance, order } = target;
+    if (advance.reversalHoldId !== input.reversalId) {
+      throw new PurchaseOrderAdvanceRuleError(
+        "La retención del anticipo cambió. Actualice e intente nuevamente."
+      );
+    }
+
+    if (
+      !["emitida", "enviada"].includes(order.status) ||
+      !allowsPurchaseOrderAdvance(order.paymentMethod) ||
+      order.projectId !== advance.projectId ||
+      order.supplierId !== advance.supplierId ||
+      order.currency !== advance.currency
+    ) {
+      throw new PurchaseOrderAdvanceRuleError(
+        "La orden de compra ya no reúne las condiciones para volver a pagar el anticipo."
+      );
+    }
+    if (await hasRegisteredPurchaseOrderReceipt(tx, order.id)) {
+      throw new PurchaseOrderAdvanceRuleError(
+        "La orden de compra ya tiene una recepción registrada."
+      );
+    }
+
+    const [proof] = await tx
+      .select({
+        batchId: treasuryPaymentReversals.batchId,
+        itemId: treasuryPaymentReversalItems.paymentItemId,
+        evidenceAttachmentId: treasuryPaymentReversals.evidenceAttachmentId,
+      })
+      .from(treasuryPaymentReversals)
+      .innerJoin(
+        treasuryPaymentReversalItems,
+        eq(treasuryPaymentReversalItems.reversalId, treasuryPaymentReversals.id)
+      )
+      .innerJoin(
+        treasuryPaymentItems,
+        and(
+          eq(
+            treasuryPaymentItems.id,
+            treasuryPaymentReversalItems.paymentItemId
+          ),
+          eq(treasuryPaymentItems.batchId, treasuryPaymentReversals.batchId)
+        )
+      )
+      .innerJoin(
+        attachments,
+        eq(attachments.id, treasuryPaymentReversals.evidenceAttachmentId)
+      )
+      .where(
+        and(
+          eq(treasuryPaymentReversals.id, input.reversalId),
+          eq(treasuryPaymentReversals.status, "approved"),
+          isNotNull(treasuryPaymentReversalItems.appliedAt),
+          eq(treasuryPaymentItems.sourceType, "purchase_order_advance"),
+          eq(treasuryPaymentItems.purchaseOrderAdvanceId, advance.id),
+          eq(treasuryPaymentItems.status, "revertida"),
+          eq(attachments.entityType, "treasury_payment_batch"),
+          eq(attachments.entityId, treasuryPaymentReversals.batchId),
+          eq(attachments.category, "comprobante_reversion_pago")
+        )
+      )
+      .limit(1);
+    if (!proof) {
+      throw new PurchaseOrderAdvanceRuleError(
+        "El anticipo no tiene un reverso aplicado con respaldo bancario válido."
+      );
+    }
+
+    const financials = await getAdvanceFinancialMap(tx, [advance.id]);
+    const summary = financials.get(advance.id)!;
+    const [application] = await tx
+      .select({ id: purchaseOrderAdvanceApplications.id })
+      .from(purchaseOrderAdvanceApplications)
+      .where(
+        eq(purchaseOrderAdvanceApplications.purchaseOrderAdvanceId, advance.id)
+      )
+      .limit(1);
+    if (
+      summary.reservedAmount > 0 ||
+      summary.bankPaidPendingAmount > 0 ||
+      application
+    ) {
+      throw new PurchaseOrderAdvanceRuleError(
+        "El anticipo tiene reservas, pagos pendientes o aplicaciones que deben conciliarse antes de liberarlo."
+      );
+    }
+    if (summary.requestedAmount <= summary.accountedAmount) {
+      throw new PurchaseOrderAdvanceRuleError(
+        "El anticipo ya no tiene saldo disponible para un nuevo pago."
+      );
+    }
+
+    await tx
+      .update(purchaseOrderAdvances)
+      .set({ reversalHoldId: null, updatedAt: new Date() })
+      .where(eq(purchaseOrderAdvances.id, advance.id));
+    await tx.insert(treasuryPaymentEvents).values({
+      batchId: proof.batchId,
+      itemId: proof.itemId,
+      action: "liberar_retencion_anticipo_reversion",
+      previousStatus: "retenido_por_reversion",
+      newStatus:
+        summary.accountedAmount > 0
+          ? "parcialmente_contabilizado"
+          : "pendiente_pago",
+      actorUserId: input.actor.id,
+      actorName: input.actor.name?.trim() || `Usuario ${input.actor.id}`,
+      actorRole:
+        input.actor.role === "admin"
+          ? "admin"
+          : input.actor.buildreqRole || "sin_rol",
+      comment: reason,
+      metadata: {
+        advanceId: advance.id,
+        reversalId: input.reversalId,
+        evidenceAttachmentId: proof.evidenceAttachmentId,
+        evidenceNote,
+      },
+    });
+    return { advanceId: advance.id, reversalId: input.reversalId };
+  });
 }
 
 export async function cancelPurchaseOrderAdvance(input: {
@@ -943,7 +1162,7 @@ export async function cancelPurchaseOrderAdvance(input: {
       throw new PurchaseOrderAdvanceRuleError("Anticipo no encontrado.");
     }
     if (advance.cancelledAt) return advance;
-    if (advance.applicationMode === "contractual") {
+    if (advance.applicationMode !== "direct") {
       const [commitment] = await tx
         .select({ invoiceId: invoiceContractualAmortizations.invoiceId })
         .from(invoiceContractualAmortizations)
@@ -1071,6 +1290,28 @@ export async function applyAvailableAdvancesForPurchaseOrder(input: {
     input.executor,
     advances.map((advance: any) => advance.id)
   );
+  // Recheck documentary provenance before consuming any funded balance. A legacy
+  // amortization without its snapshot must never fall through to a full direct
+  // application, including when the advance is funded after invoice accounting.
+  if (
+    advances.some(
+      (advance: any) =>
+        money(advanceFinancials.get(advance.id)?.unappliedAmount ?? 0) > 0
+    )
+  ) {
+    const reconciliation = await getInvoiceAdvanceReconciliationMap(
+      input.executor,
+      invoiceRows.map((invoice: any) => invoice.id)
+    );
+    const unreadyInvoice = invoiceRows.find((invoice: any) =>
+      reconciliation.has(invoice.id)
+    );
+    if (unreadyInvoice)
+      throw new PurchaseOrderAdvanceRuleError(
+        `${unreadyInvoice.invoiceDocumentNumber}: la amortización del anticipo requiere conciliación antes de aplicar fondos.`
+      );
+  }
+
   const advanceAccountingRows = await input.executor
     .select({
       purchaseOrderAdvanceId: treasuryPaymentItems.purchaseOrderAdvanceId,
@@ -1103,6 +1344,10 @@ export async function applyAvailableAdvancesForPurchaseOrder(input: {
           Number.MAX_SAFE_INTEGER) || left.id - right.id
   );
   const invoiceIds = invoiceRows.map((invoice: any) => invoice.id);
+  const settlementByInvoice = await getInvoiceSettlementMap(
+    input.executor,
+    invoiceIds
+  );
   const [applicationRows, invoicePaymentRows] = await Promise.all([
     input.executor
       .select()
@@ -1170,9 +1415,13 @@ export async function applyAvailableAdvancesForPurchaseOrder(input: {
         throw new PurchaseOrderAdvanceRuleError(
           "El anticipo y la factura no corresponden a la misma operación."
         );
-      const contractual = advance.applicationMode === "contractual";
+      const contractual = advance.applicationMode !== "direct";
       const snapshot = contractualByInvoice.get(invoice.id);
       if (contractual && (!snapshot || Number(snapshot.amount) <= 0)) continue;
+      if (contractual && snapshot.treatment !== advance.applicationMode)
+        throw new PurchaseOrderAdvanceRuleError(
+          "El tratamiento de la amortización no coincide con el anticipo."
+        );
       if (!contractual && snapshot)
         throw new PurchaseOrderAdvanceRuleError(
           "La orden tiene tratamientos incompatibles; requiere conciliación."
@@ -1180,7 +1429,9 @@ export async function applyAvailableAdvancesForPurchaseOrder(input: {
       // Contractual consumption is already deducted inside invoice.netPayable.
       const remainingCents =
         decimalToMinorUnits(
-          contractual ? snapshot.amount : invoice.netPayable
+          contractual
+            ? snapshot.amount
+            : (settlementByInvoice.get(invoice.id)?.amount ?? invoice.netPayable)
         ) -
         decimalToMinorUnits(invoiceApplied.get(invoice.id) ?? 0) -
         (contractual
@@ -1197,8 +1448,7 @@ export async function applyAvailableAdvancesForPurchaseOrder(input: {
       );
       if (
         existing &&
-        (existing.applicationMode ?? "direct") !==
-          (contractual ? "contractual" : "direct")
+        (existing.applicationMode ?? "direct") !== advance.applicationMode
       )
         throw new PurchaseOrderAdvanceRuleError(
           "La aplicación existente requiere conciliación."
@@ -1216,7 +1466,7 @@ export async function applyAvailableAdvancesForPurchaseOrder(input: {
             purchaseOrderAdvanceId: advance.id,
             invoiceId: invoice.id,
             amount: moneyString(amount),
-            applicationMode: contractual ? "contractual" : "direct",
+            applicationMode: advance.applicationMode,
             invoiceDocumentAdjustmentId: contractual
               ? snapshot.invoiceDocumentAdjustmentId
               : null,

@@ -100,9 +100,18 @@ export function matchesTreasuryBatchSearch(input: {
   values: unknown[];
   invoiceDocumentNumbers?: Array<string | null | undefined>;
   invoiceNumbers?: Array<string | null | undefined>;
+  bankReferences?: Array<string | null | undefined>;
 }) {
   const term = normalizeTreasurySearchText(input.search);
   if (!term) return true;
+
+  if (
+    input.bankReferences?.some(value =>
+      normalizeTreasurySearchText(value).includes(term)
+    )
+  ) {
+    return true;
+  }
 
   const searchableText = input.values
     .map(normalizeTreasurySearchText)
@@ -137,6 +146,7 @@ export const TREASURY_ITEM_STATUS_CODES = [
   "rechazada_banco",
   "con_diferencia",
   "contabilizada",
+  "revertida",
 ] as const;
 
 export type TreasuryItemStatus = (typeof TREASURY_ITEM_STATUS_CODES)[number];
@@ -151,6 +161,7 @@ export const TREASURY_ITEM_STATUS_LABELS: Readonly<
   rechazada_banco: "Rechazada por el banco",
   con_diferencia: "Con diferencia",
   contabilizada: "Contabilizada",
+  revertida: "Pago revertido",
 };
 
 export const TREASURY_PAYMENT_STATUS_CODES = [

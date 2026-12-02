@@ -38,6 +38,22 @@ async function startServer() {
     res.status(200).json({
       ok: true,
       service: "buildreq",
+      capabilities: {
+        legacyManualAdvances: 1,
+        advanceAmortizationGuard: 1,
+        explicitOpeningBalanceProject: 1,
+        openingBalanceRetiredNumberGuard: 1,
+        invoiceSettlementDocumentCents: 1,
+        transferReceiptSourceSelection: 1,
+        inventoryPendingScopes: 1,
+        inventoryUnitAliases: 1,
+        userProfileFields: 1,
+        inventoryCutoffReport: 1,
+        inventoryCutoffMultiBaseline: 1,
+        inventoryCutoffFullHistory: 1,
+      },
+      legacyManualCaptureEnabled:
+        process.env.LEGACY_MANUAL_ADVANCES_ENABLED !== "false",
       timestamp: new Date().toISOString(),
     });
   });
@@ -67,6 +83,10 @@ async function startServer() {
   server.listen(port, () => {
     console.log(`Server running on http://localhost:${port}/`);
   });
+
+  const { startErpSyncWorker } = await import("../erpSync/runner");
+  const { createBuildPayload } = await import("../erpSync/loaders");
+  startErpSyncWorker({ buildPayload: createBuildPayload() });
 
   void runContractExpiryNotificationJob();
   setInterval(

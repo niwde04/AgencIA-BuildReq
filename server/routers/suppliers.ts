@@ -204,6 +204,7 @@ const supplierContactPayloadSchema = supplierContactBaseSchema.extend({
 });
 
 const supplierCreateSchema = z.object({
+  isLocal: z.boolean().nullable().optional(),
   supplierCode: z
     .string()
     .trim()
@@ -404,6 +405,7 @@ export const suppliersRouter = router({
     .mutation(async ({ ctx, input }) => {
       assertCanCreateSupplierCatalog(ctx.user);
       return db.createSupplier({
+        isLocal: input.isLocal,
         supplierCode: input.supplierCode.trim().toUpperCase(),
         name: input.name.trim(),
         email: input.email?.trim().toLowerCase() || null,
@@ -433,11 +435,15 @@ export const suppliersRouter = router({
         address: z.string().trim().max(1000).optional(),
         allowsTaxWithholding: z.boolean().optional(),
         subjectToAccountPayments: z.boolean().optional(),
+        isLocal: z.boolean().nullable().optional(),
       })
     )
     .mutation(async ({ ctx, input }) => {
       assertCanManageSupplierFiscalProfile(ctx.user);
       const data: Parameters<typeof db.updateSupplier>[1] = {};
+      if (input.isLocal !== undefined) {
+        data.isLocal = input.isLocal;
+      }
       if (!canCreateSupplierCatalog(ctx.user) && input.name !== undefined) {
         throw new TRPCError({
           code: "FORBIDDEN",

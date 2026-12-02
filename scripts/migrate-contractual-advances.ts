@@ -18,6 +18,16 @@ async function main() {
         "utf8"
       )
     );
+    // Keep the latest origin guard when this older entry point is repeated.
+    await client.query(
+      readFileSync(
+        new URL(
+          "../drizzle/20261005223104_legacy_manual_advances.sql",
+          import.meta.url
+        ),
+        "utf8"
+      )
+    );
     console.log(
       "Migración aditiva de anticipos contractuales aplicada. No se regularizó ningún anticipo histórico."
     );

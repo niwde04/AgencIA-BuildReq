@@ -1,5 +1,15 @@
 import { assertContractualInvoiceReady, getContractualInvoiceContext, getInvoiceAdvanceReconciliationMap, lockInvoiceAdvanceOrder, prepareContractualAmortization, saveContractualSnapshot } from "./contractualAdvances";
+import { enrollNewInvoiceSettlement, getInvoiceSettlementMap } from "./invoiceSettlement";
+import { hasInvoiceQualityReversal } from "./invoiceReversals";
 import { TRPCError } from "@trpc/server";
+import {
+  omitUserProfileFields,
+  selectPublicUserColumns,
+  type PublicUser,
+} from "./userPublicProjection";
+import * as purchaseOrderBilling from "./purchaseOrderBilling";
+import { getContractBillingDecision } from "../shared/purchase-order-billing";
+import { getFixedAssetExportDescription } from "./fixedAssetExportDescriptions";
 import { createHash, randomBytes } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { performance } from "node:perf_hooks";
@@ -27,10 +37,23 @@ import {
   normalizeOpeningBalanceItems,
   type OpeningBalanceItemInput,
 } from "../shared/opening-balances";
+import { isRetiredOpeningBalanceNumber } from "../shared/opening-balance-numbering";
+import {
+  getInventoryPendingScopeKey,
+  loadInventoryPendingQuantitiesByScope,
+} from "../shared/inventory-pending";
 import {
   assertValidTransferConversionDestination,
   TransferConversionValidationError,
 } from "./transferConversionValidation";
+import {
+  getInternalRelocationDestinationError,
+  getInternalRelocationReason,
+  getTransferMovementKind,
+  isInternalRelocationLine,
+  isSameTransferScope,
+  sameStorageLocation,
+} from "../shared/internal-relocations";
 import {
   assertConfirmedTransferCanBeCancelled,
   ConfirmedTransferCancellationError,
@@ -235,6 +258,7 @@ import {
 } from "@shared/receipt-substitutions";
 import { extractSapItemGroupCode } from "@shared/sap-item-codes";
 import {
+  normalizeInventoryUnitValue,
   normalizeUnitValue,
   resolveArticleTranslationUnit,
 } from "@shared/units";
@@ -1316,7 +1340,7 @@ export function calculateProjectScopedWarehouseAssignmentChanges(params: {
 
 function mapWarehouseAssignedUser(row: {
   assignment: typeof warehouseUserAssignments.$inferSelect;
-  user: User;
+  user: PublicUser;
 }) {
   return {
     assignmentId: row.assignment.id,
@@ -1465,9 +1489,9 @@ async function replaceInvitationProjectAssignmentsForInvitation(
   }
 }
 
-async function hydrateUsersWithAssignedProjects<T extends User>(
-  rows: T[]
-): Promise<
+async function hydrateUsersWithAssignedProjects<
+  T extends Pick<User, "id" | "assignedProjectId">,
+>(rows: T[]): Promise<
   Array<T & { assignedProjectIds: number[]; assignedProjects: any[] }>
 > {
   const db = await getDb();
@@ -1572,7 +1596,14 @@ export async function upsertUser(
   const values: InsertUser = { openId: user.openId };
   const updateSet: Record<string, unknown> = {};
 
-  const textFields = ["name", "email", "loginMethod"] as const;
+  const textFields = [
+    "name",
+    "email",
+    "loginMethod",
+    "phone",
+    "jobTitle",
+    "identityNumber",
+  ] as const;
   type TextField = (typeof textFields)[number];
   const assignNullable = (field: TextField) => {
     const value = user[field];
@@ -1770,6 +1801,9 @@ export async function updateUserAdmin(
   data: {
     name: string;
     email: string;
+    phone?: string | null;
+    jobTitle?: string | null;
+    identityNumber?: string | null;
     buildreqRole: BuildReqRole;
     assignedProjectIds?: number[] | null;
     isActive: boolean;
@@ -1786,6 +1820,11 @@ export async function updateUserAdmin(
     .set({
       name: data.name,
       email: data.email,
+      ...(data.phone !== undefined ? { phone: data.phone } : {}),
+      ...(data.jobTitle !== undefined ? { jobTitle: data.jobTitle } : {}),
+      ...(data.identityNumber !== undefined
+        ? { identityNumber: data.identityNumber }
+        : {}),
       buildreqRole: data.buildreqRole,
       assignedProjectId: legacyAssignedProjectId,
       isActive: data.isActive,
@@ -2669,7 +2708,7 @@ export async function listMaterialRequests(filters?: {
     .select({
       request: materialRequests,
       project: projects,
-      requestedBy: users,
+      requestedBy: selectPublicUserColumns(users),
     })
     .from(materialRequests)
     .leftJoin(projects, eq(materialRequests.projectId, projects.id))
@@ -3542,7 +3581,7 @@ export async function getMaterialRequestById(id: number) {
     .select({
       request: materialRequests,
       project: projects,
-      requestedBy: users,
+      requestedBy: selectPublicUserColumns(users),
     })
     .from(materialRequests)
     .leftJoin(projects, eq(materialRequests.projectId, projects.id))
@@ -5991,15 +6030,25 @@ export async function generateOpeningBalanceNumber(projectId: number) {
   const db = await getDb();
   if (!db) throw new Error("DB not available");
 
-  return generateProjectScopedDocumentNumber({
+  const project = await getProjectForDiagnostic(projectId);
+  if (!project) throw new Error("Proyecto no encontrado para correlativo");
+  const rows = await db
+    .select({ documentNumber: openingBalances.balanceNumber })
+    .from(openingBalances)
+    .where(eq(openingBalances.projectId, projectId));
+
+  return findAvailableProjectScopedDocumentNumber({
     prefix: "SI",
-    projectId,
-    selectExistingNumbers: async scopedProjectId => {
-      const rows = await db
-        .select({ documentNumber: openingBalances.balanceNumber })
+    projectCode: project.code,
+    existingNumbers: rows.map(row => row.documentNumber),
+    isDocumentNumberTaken: async documentNumber => {
+      if (isRetiredOpeningBalanceNumber(documentNumber)) return true;
+      const [existing] = await db
+        .select({ id: openingBalances.id })
         .from(openingBalances)
-        .where(eq(openingBalances.projectId, scopedProjectId));
-      return rows.map(row => row.documentNumber);
+        .where(eq(openingBalances.balanceNumber, documentNumber))
+        .limit(1);
+      return Boolean(existing);
     },
   });
 }
@@ -6340,7 +6389,7 @@ async function buildOfficialPurchaseOrderDocument(
       purchaseRequest: purchaseRequests,
       project: projects,
       supplier: suppliers,
-      createdBy: users,
+      createdBy: selectPublicUserColumns(users),
     })
     .from(purchaseOrders)
     .leftJoin(
@@ -6466,7 +6515,10 @@ async function buildOfficialPurchaseOrderDocument(
   const sourceRequestRows =
     sourceMaterialRequestIds.length > 0
       ? await database
-          .select({ request: materialRequests, requester: users })
+          .select({
+            request: materialRequests,
+            requester: selectPublicUserColumns(users),
+          })
           .from(materialRequests)
           .leftJoin(users, eq(materialRequests.requestedById, users.id))
           .where(inArray(materialRequests.id, sourceMaterialRequestIds))
@@ -6474,7 +6526,7 @@ async function buildOfficialPurchaseOrderDocument(
   const [purchaseRequestCreatedBy] =
     sourceRequestRows.length === 0 && header.purchaseRequest?.createdById
       ? await database
-          .select()
+          .select(selectPublicUserColumns(users))
           .from(users)
           .where(eq(users.id, header.purchaseRequest.createdById))
           .limit(1)
@@ -7001,8 +7053,8 @@ export async function listPurchaseRequests(filters?: {
       ),
       project: projects,
       materialRequest: materialRequests,
-      requestedBy: materialRequestRequestedByUsers,
-      createdBy: purchaseRequestCreatedByUsers,
+      requestedBy: selectPublicUserColumns(materialRequestRequestedByUsers),
+      createdBy: selectPublicUserColumns(purchaseRequestCreatedByUsers),
     })
     .from(purchaseRequests)
     .leftJoin(projects, eq(purchaseRequests.projectId, projects.id))
@@ -7210,7 +7262,7 @@ export async function listPurchaseRequests(filters?: {
   const requestedByUsers =
     requestedByUserIds.length > 0
       ? await db
-          .select()
+          .select(selectPublicUserColumns(users))
           .from(users)
           .where(inArray(users.id, requestedByUserIds))
       : [];
@@ -7227,7 +7279,7 @@ export async function listPurchaseRequests(filters?: {
   const approverUsers =
     approvedByUserIds.length > 0
       ? await db
-          .select()
+          .select(selectPublicUserColumns(users))
           .from(users)
           .where(inArray(users.id, approvedByUserIds))
       : [];
@@ -7257,12 +7309,12 @@ export async function listPurchaseRequests(filters?: {
       requestedByIdsByPurchaseRequestId.get(row.purchaseRequest.id) ?? [];
     const requestedByUsers = requestedByIds
       .map(id => requestedByUsersById.get(id))
-      .filter((user): user is User => Boolean(user));
+      .filter((user): user is PublicUser => Boolean(user));
     const approvedByIds =
       approvedByIdsByPurchaseRequestId.get(row.purchaseRequest.id) ?? [];
     const approvedByUsers = approvedByIds
       .map(id => approvedByUsersById.get(id))
-      .filter((user): user is User => Boolean(user));
+      .filter((user): user is PublicUser => Boolean(user));
     const approvalHistory =
       approvalHistoryByPurchaseRequestId.get(row.purchaseRequest.id) ?? [];
     const approvalActor = mapApprovalActorFromHistory(approvalHistory);
@@ -7393,7 +7445,10 @@ export async function getPurchaseRequestById(id: number) {
   );
   const userRows =
     userIds.length > 0
-      ? await db.select().from(users).where(inArray(users.id, userIds))
+      ? await db
+          .select(selectPublicUserColumns(users))
+          .from(users)
+          .where(inArray(users.id, userIds))
       : [];
   const usersById = new Map(userRows.map(user => [user.id, user]));
 
@@ -8577,7 +8632,7 @@ export async function createPurchaseOrder(
         .limit(1)
     : [null];
   const [createdBy] = await db
-    .select()
+    .select(selectPublicUserColumns(users))
     .from(users)
     .where(eq(users.id, data.createdById))
     .limit(1);
@@ -8762,7 +8817,8 @@ async function getPurchaseOrderInvoiceCountMap(orderIds: number[]) {
 
 function buildPurchaseOrderContractSummary(
   purchaseOrder: typeof purchaseOrders.$inferSelect,
-  registeredInvoiceCount: number
+  registeredInvoiceCount: number,
+  billing?: Awaited<ReturnType<typeof purchaseOrderBilling.getPurchaseOrderBillingMap>>
 ) {
   return getPurchaseOrderContractSummary({
     appliesContract: purchaseOrder.appliesContract,
@@ -8770,6 +8826,8 @@ function buildPurchaseOrderContractSummary(
     contractFirstPaymentDate: purchaseOrder.contractFirstPaymentDate,
     contractEndDate: purchaseOrder.contractEndDate,
     registeredInvoiceCount,
+    billingAuthorization: billing?.authorizations.get(purchaseOrder.id) ?? null,
+    billingAuthorizationReady: billing?.ready ?? false,
   });
 }
 
@@ -8820,7 +8878,7 @@ export async function listPurchaseOrders(filters?: {
       materialRequest: purchaseOrderMaterialRequests,
       project: projects,
       supplier: suppliers,
-      createdBy: purchaseOrderCreatedByUsers,
+      createdBy: selectPublicUserColumns(purchaseOrderCreatedByUsers),
     })
     .from(purchaseOrders)
     .leftJoin(
@@ -9006,7 +9064,7 @@ export async function listPurchaseOrders(filters?: {
   const requestedByUsers =
     requestedByUserIds.length > 0
       ? await db
-          .select()
+          .select(selectPublicUserColumns(users))
           .from(users)
           .where(inArray(users.id, requestedByUserIds))
       : [];
@@ -9015,13 +9073,16 @@ export async function listPurchaseOrders(filters?: {
   );
   const invoiceCountMap =
     await getPurchaseOrderInvoiceCountMap(purchaseOrderIds);
+  const billingMap = await purchaseOrderBilling.getPurchaseOrderBillingMap(
+    db, rows.filter(row => row.purchaseOrder.appliesContract).map(row => row.purchaseOrder.id)
+  );
 
   return rows.map(row => {
     const requestedByIds =
       requestedByIdsByOrderId.get(row.purchaseOrder.id) ?? [];
     const requestedByUsers = requestedByIds
       .map(id => requestedByUsersById.get(id))
-      .filter((user): user is User => Boolean(user));
+      .filter((user): user is PublicUser => Boolean(user));
     const totalAmount = summarizePurchaseOrderLines(
       (purchaseOrderLinesByOrderId.get(row.purchaseOrder.id) ?? []).map(
         item => ({
@@ -9044,7 +9105,8 @@ export async function listPurchaseOrders(filters?: {
       requestedByUsers,
       contractSummary: buildPurchaseOrderContractSummary(
         row.purchaseOrder,
-        invoiceCountMap.get(row.purchaseOrder.id) ?? 0
+        invoiceCountMap.get(row.purchaseOrder.id) ?? 0,
+        billingMap
       ),
     };
   });
@@ -9059,7 +9121,7 @@ export async function getPurchaseOrderById(id: number) {
       purchaseRequest: purchaseRequests,
       project: projects,
       supplier: suppliers,
-      createdBy: users,
+      createdBy: selectPublicUserColumns(users),
     })
     .from(purchaseOrders)
     .leftJoin(
@@ -9259,7 +9321,7 @@ export async function getPurchaseOrderById(id: number) {
       ? await db
           .select({
             request: materialRequests,
-            requester: users,
+            requester: selectPublicUserColumns(users),
           })
           .from(materialRequests)
           .leftJoin(users, eq(materialRequests.requestedById, users.id))
@@ -9272,7 +9334,9 @@ export async function getPurchaseOrderById(id: number) {
   const originalRequester =
     sourceRequestRows.find(row => row.requester?.name || row.requester?.email)
       ?.requester ??
-    purchaseRequestCreatedBy ??
+    (purchaseRequestCreatedBy
+      ? omitUserProfileFields(purchaseRequestCreatedBy)
+      : null) ??
     rows[0].createdBy ??
     null;
   const originalRequestNumbers = Array.from(
@@ -9283,10 +9347,12 @@ export async function getPurchaseOrderById(id: number) {
     )
   );
   const invoiceCountMap = await getPurchaseOrderInvoiceCountMap([id]);
+  const billingMap = await purchaseOrderBilling.getPurchaseOrderBillingMap(db,
+    rows[0].purchaseOrder.appliesContract ? [id] : []);
   const auditLogs = await db
     .select({
       log: purchaseOrderAuditLogs,
-      changedBy: users,
+      changedBy: selectPublicUserColumns(users),
     })
     .from(purchaseOrderAuditLogs)
     .leftJoin(users, eq(purchaseOrderAuditLogs.changedById, users.id))
@@ -9457,7 +9523,8 @@ export async function getPurchaseOrderById(id: number) {
     },
     contractSummary: buildPurchaseOrderContractSummary(
       rows[0].purchaseOrder,
-      invoiceCountMap.get(id) ?? 0
+      invoiceCountMap.get(id) ?? 0,
+      billingMap
     ),
     preferredSupplierContact,
     directPurchasePaymentMethod,
@@ -10691,6 +10758,36 @@ export async function createPurchaseOrderAuditLog(
   return created;
 }
 
+export async function getPurchaseOrderBillingAuthorization(id: number) {
+  const client = await getDb();
+  if (!client) throw new Error("DB not available");
+  return purchaseOrderBilling.getPurchaseOrderBillingHistory(client, id);
+}
+
+export async function authorizePurchaseOrderBilling(
+  actor: purchaseOrderBilling.BillingActor,
+  input: Parameters<typeof purchaseOrderBilling.grantPurchaseOrderBilling>[2]
+) {
+  const client = await getDb();
+  if (!client) throw new Error("DB not available");
+  return client.transaction(tx => purchaseOrderBilling.grantPurchaseOrderBilling(tx, actor, input));
+}
+
+export async function revokePurchaseOrderBillingAuthorization(
+  actor: purchaseOrderBilling.BillingActor,
+  input: Parameters<typeof purchaseOrderBilling.revokePurchaseOrderBilling>[2]
+) {
+  const client = await getDb();
+  if (!client) throw new Error("DB not available");
+  return client.transaction(tx => purchaseOrderBilling.revokePurchaseOrderBilling(tx, actor, input));
+}
+
+export async function createPurchaseOrderBillingSupportAttachment(data: InsertAttachment, actor: purchaseOrderBilling.BillingActor) {
+  const client = await getDb();
+  if (!client) throw new Error("DB not available");
+  return client.transaction(tx => purchaseOrderBilling.createPurchaseOrderBillingSupportAttachment(tx, data, actor));
+}
+
 export async function updatePurchaseOrderContractTerms(params: {
   purchaseOrderId: number;
   changedById: number;
@@ -11168,10 +11265,31 @@ export async function getTransferRequestById(id: number) {
 
 export async function updateTransferRequest(
   id: number,
-  data: Partial<InsertTransferRequest>
+  data: Partial<InsertTransferRequest>,
+  options?: { requirePending?: boolean }
 ) {
   const db = await getDb();
   if (!db) throw new Error("DB not available");
+  if (options?.requirePending) {
+    const updated = await db
+      .update(transferRequests)
+      .set({ ...data, updatedAt: new Date() })
+      .where(
+        and(
+          eq(transferRequests.id, id),
+          eq(transferRequests.status, "pendiente")
+        )
+      )
+      .returning({ id: transferRequests.id });
+    if (updated.length === 0) {
+      throw new TRPCError({
+        code: "CONFLICT",
+        message:
+          "La solicitud ya cambió de estado. Actualice antes de cambiar su destino",
+      });
+    }
+    return { success: true };
+  }
   await db
     .update(transferRequests)
     .set({ ...data, updatedAt: new Date() })
@@ -11270,12 +11388,23 @@ export async function createTransferFromRequest(
     sourceProjectId?: number | null;
     sourceWarehouseId?: number | null;
     sourceStorageLocation?: string | null;
-  }>
-) {
+  }>,
+  options?: { relocationReason?: string }
+): Promise<{
+  id: number;
+  transferNumber: string;
+  guideNumber: string;
+  sapCorrelative: string;
+}> {
   const db = await getDb();
   if (!db) throw new Error("DB not available");
   const detail = await getTransferRequestById(transferRequestId);
   if (!detail) throw new Error("Solicitud de traslado no encontrada");
+  if (detail.transferRequest.status !== "pendiente") {
+    throw new TransferConversionValidationError(
+      "Solo se puede convertir una solicitud de traslado pendiente"
+    );
+  }
 
   assertValidTransferConversionDestination({
     destinationType: detail.transferRequest.destinationType,
@@ -11367,9 +11496,14 @@ export async function createTransferFromRequest(
         destinationProjectId: detail.transferRequest.destinationProjectId,
         destinationWarehouseId: detail.transferRequest.destinationWarehouseId,
         fallbackSourceProjectId: detail.transferRequest.projectId,
+        materialRequestId: detail.transferRequest.materialRequestId,
+        reverseLogisticId: detail.transferRequest.reverseLogisticId,
+        notes: detail.transferRequest.notes,
+        relocationReason: options?.relocationReason,
         items: [
           {
             itemName: item.itemName,
+            materialRequestItemId: item.materialRequestItemId,
             quantity: transferQuantity,
             sourceProjectId,
             sourceWarehouseId,
@@ -11410,6 +11544,53 @@ export async function createTransferFromRequest(
 
   if (!transferItems.some(entry => entry.transferQuantity > 0)) {
     throw new Error("Debe trasladar al menos una cantidad mayor que cero");
+  }
+
+  const movementItems = transferItems.map(entry => ({
+    ...entry.item,
+    quantity: entry.transferQuantity,
+    sourceProjectId: entry.sourceProjectId,
+    sourceWarehouseId: entry.sourceWarehouseId,
+    sourceStorageLocation: entry.sourceStorageLocation,
+  }));
+  assertValidTransferConversionDestination({
+    ...detail.transferRequest,
+    fallbackSourceProjectId: detail.transferRequest.projectId,
+    relocationReason: options?.relocationReason,
+    items: movementItems,
+  });
+  const internalRelocation =
+    getTransferMovementKind(detail.transferRequest, movementItems) ===
+    "internal";
+  const relocationReason = getInternalRelocationReason(
+    detail.transferRequest,
+    options?.relocationReason
+  );
+  if (
+    internalRelocation &&
+    process.env.INTERNAL_RELOCATIONS_ENABLED === "false"
+  ) {
+    throw new TRPCError({
+      code: "FORBIDDEN",
+      message: "Las reubicaciones internas están deshabilitadas temporalmente",
+    });
+  }
+  if (internalRelocation && !databaseTransactionScope.getStore()) {
+    return db.transaction(transactionDb =>
+      databaseTransactionScope.run(transactionDb as any, async () => {
+        await transactionDb
+          .select({ id: transferRequests.id })
+          .from(transferRequests)
+          .where(eq(transferRequests.id, transferRequestId))
+          .for("update");
+        return createTransferFromRequest(
+          transferRequestId,
+          confirmedById,
+          itemQuantities,
+          options
+        );
+      })
+    );
   }
 
   await assertAggregatedTransferStockAvailability(transferItems);
@@ -11573,6 +11754,18 @@ export async function createTransferFromRequest(
           : `Proyecto ${detail.transferRequest.destinationProjectId ?? ""}`
       }`,
       `Correlativo SAP: ${sapCorrelative}`,
+      ...(internalRelocation
+        ? [
+            "Movimiento: Reubicación interna en el mismo proyecto y bodega",
+            `Motivo: ${relocationReason}`,
+            ...transferItems
+              .filter(entry => entry.transferQuantity > 0)
+              .map(
+                entry =>
+                  `${entry.item.itemName}: ${toDecimalString(entry.transferQuantity)} ${entry.item.unit ?? ""}; ubicación origen ${entry.sourceStorageLocation || "Sin ubicación"}. Destino: se define en recepción.`
+              ),
+          ]
+        : []),
     ]
   );
 
@@ -11601,6 +11794,7 @@ export async function createTransferFromRequest(
   await updateTransferRequest(transferRequestId, {
     projectId: documentProjectId,
     status: "convertida",
+    ...(internalRelocation ? { notes: relocationReason } : {}),
   });
   if (detail.transferRequest.reverseLogisticId) {
     await updateReverseLogisticStatus(
@@ -12002,8 +12196,8 @@ export async function getTransferById(id: number) {
       transferRequest: transferRequests,
       project: projects,
       remissionGuide: remissionGuides,
-      createdBy: transferRequestCreatedByUsers,
-      confirmedBy: transferConfirmedByUsers,
+      createdBy: selectPublicUserColumns(transferRequestCreatedByUsers),
+      confirmedBy: selectPublicUserColumns(transferConfirmedByUsers),
     })
     .from(transfers)
     .leftJoin(
@@ -12617,6 +12811,7 @@ async function createInvoiceFromPurchaseOrderReceipt(params: {
     });
 
   await upsertSupplierFiscalDocumentRangeForInvoiceId(createdInvoice.id);
+  await enrollNewInvoiceSettlement(db, createdInvoice.id, params.receiptData.receivedById);
 
   if (invoiceLines.length > 0) {
     await db.insert(invoiceItems).values(
@@ -13034,6 +13229,8 @@ export async function registerReceipt(
   items: Array<
     Omit<InsertReceiptItem, "receiptId"> & {
       closeRemaining?: boolean;
+      expectedReceivedQuantity?: string;
+      expectedSourceStorageLocation?: string | null;
       closeReason?: string | null;
       closeNote?: string | null;
       closedById?: number | null;
@@ -13066,10 +13263,26 @@ export async function registerReceipt(
   let purchaseOrderDetailForReceipt: Awaited<
     ReturnType<typeof getPurchaseOrderById>
   > = undefined;
+  let transferDetailForReceipt: Awaited<ReturnType<typeof getTransferById>>;
+  let receiptBillingAuthorizationId: number | null = null;
   if (data.sourceType === "purchase_order") {
+    // Count, grant/revoke and consumption share this lock until commit.
+    await purchaseOrderBilling.lockPurchaseOrderForBilling(db, data.sourceId);
     purchaseOrderDetailForReceipt = await getPurchaseOrderById(data.sourceId);
     if (!purchaseOrderDetailForReceipt) {
       throw new Error("Orden de compra no encontrada");
+    }
+    if (purchaseOrderDetailForReceipt.purchaseOrder.appliesContract) {
+      if (!["emitida", "enviada", "parcialmente_recibida", "recibida"].includes(purchaseOrderDetailForReceipt.purchaseOrder.status)) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Solo se pueden recibir contratos emitidos" });
+      }
+      const decision = getContractBillingDecision({
+        contractSummary: purchaseOrderDetailForReceipt.contractSummary,
+        contractEndDate: purchaseOrderDetailForReceipt.purchaseOrder.contractEndDate,
+        documentDate: data.documentDate,
+      });
+      if (!decision.allowed) throw new TRPCError({ code: "BAD_REQUEST", message: decision.error! });
+      receiptBillingAuthorizationId = decision.authorizationId;
     }
 
     if (data.isFiscalDocument) {
@@ -13125,6 +13338,171 @@ export async function registerReceipt(
     });
   } else if (data.sourceType === "transfer") {
     await lockTransferForReceipt(db, data.sourceId);
+
+    transferDetailForReceipt = await getTransferById(data.sourceId);
+    if (!transferDetailForReceipt?.transferRequest) {
+      throw new TRPCError({
+        code: "NOT_FOUND",
+        message: "Traslado no encontrado",
+      });
+    }
+    const request = transferDetailForReceipt.transferRequest;
+    const movementKind = getTransferMovementKind(
+      request,
+      transferDetailForReceipt.items
+    );
+    if (movementKind === "mixed") {
+      throw new TRPCError({
+        code: "BAD_REQUEST",
+        message:
+          "Separe las reubicaciones internas y los traslados entre bodegas o proyectos",
+      });
+    }
+    if (movementKind === "internal") {
+      if (process.env.INTERNAL_RELOCATIONS_ENABLED === "false") {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message:
+            "Las reubicaciones internas están deshabilitadas temporalmente",
+        });
+      }
+      if (data.projectId !== request.destinationProjectId) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "La reubicación debe conservar el proyecto de origen",
+        });
+      }
+      if (getInternalRelocationReason(request).length < 3) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "El traslado interno necesita un motivo",
+        });
+      }
+      // Serialize internal receipts in a warehouse, including creation of a new
+      // destination row, before taking stock row locks. Other operations still
+      // contend on the existing inventory locks when they consume that stock.
+      await db.execute(
+        sql`select pg_advisory_xact_lock(hashtextextended(${`buildreq:internal-relocation:${request.destinationWarehouseId}`}, 0))`
+      );
+      const sources = new Map(
+        transferDetailForReceipt.items.map(line => [line.id, line])
+      );
+      const seen = new Set<number>();
+      const stockEntries: TransferStockValidationEntry[] = [];
+      for (const item of items) {
+        const source = item.sourceItemId
+          ? sources.get(item.sourceItemId)
+          : undefined;
+        if (!source || seen.has(source.id)) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "La recepción incluye una línea inexistente o repetida",
+          });
+        }
+        seen.add(source.id);
+        const quantity = Number(item.quantityReceived);
+        const pending = getTransferOpenQuantity(source);
+        if (
+          !/^\d+(?:\.\d{1,2})?$/.test(item.quantityReceived.trim()) ||
+          !Number.isFinite(quantity) ||
+          quantity < 0 ||
+          quantity > pending
+        ) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message:
+              "La cantidad a reubicar supera el saldo pendiente del traslado",
+          });
+        }
+        if (
+          source.receiptClosed ||
+          (pending <= 0 && (quantity > 0 || item.closeRemaining))
+        ) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "La línea de reubicación ya fue recibida o cerrada",
+          });
+        }
+        if (
+          item.expectedReceivedQuantity === undefined ||
+          !Number.isFinite(Number(item.expectedReceivedQuantity)) ||
+          toDecimalString(item.expectedReceivedQuantity) !==
+            toDecimalString(source.receivedQuantity) ||
+          (item.expectedSourceStorageLocation !== undefined &&
+            !sameStorageLocation(
+              item.expectedSourceStorageLocation,
+              source.sourceStorageLocation
+            ))
+        ) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message:
+              "La línea cambió desde que abrió la recepción. Actualice el traslado antes de registrar otra vez",
+          });
+        }
+        if (quantity > 0) {
+          const error = getInternalRelocationDestinationError(
+            request,
+            source,
+            item.warehouseId,
+            item.storageLocation
+          );
+          if (error) throw new TRPCError({ code: "BAD_REQUEST", message: error });
+          if (item.isFixedAsset || item.isLeasing) {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message:
+                "La reubicación no puede cambiar la clasificación del artículo",
+            });
+          }
+          stockEntries.push({
+            item: source,
+            transferQuantity: quantity,
+            sourceProjectId: source.sourceProjectId ?? null,
+            sourceWarehouseId: source.sourceWarehouseId,
+            sourceStorageLocation: source.sourceStorageLocation,
+          });
+        }
+        // Persist the source identity, not an editable name/SAP/unit supplied by
+        // the browser. Only the received quantity and destination can change.
+        item.sapItemCode = source.sapItemCode;
+        item.itemName = source.itemName;
+        item.unit = source.unit;
+        item.quantityExpected = toDecimalString(pending);
+        item.storageLocation = normalizeInventoryStorageLocation(
+          item.storageLocation
+        );
+      }
+      if (
+        !items.some(
+          item => Number(item.quantityReceived) > 0 || item.closeRemaining
+        )
+      ) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message:
+            "Ingrese una cantidad mayor que cero o cierre un saldo pendiente",
+        });
+      }
+      await assertAggregatedTransferStockAvailability(stockEntries);
+    } else {
+      for (const item of items) {
+        const source = transferDetailForReceipt.items.find(
+          line => line.id === item.sourceItemId
+        );
+        if (
+          source &&
+          Number(item.quantityReceived) > 0 &&
+          isSameTransferScope(request, source, item.warehouseId)
+        ) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message:
+              "No se puede ingresar a la misma bodega/proyecto de origen desde una requisición o devolución",
+          });
+        }
+      }
+    }
 
     for (const item of items) {
       if (parseDecimal(item.quantityReceived) <= 0) continue;
@@ -13221,6 +13599,8 @@ export async function registerReceipt(
         items.map(item => {
           const {
             closeRemaining: _closeRemaining,
+            expectedReceivedQuantity: _expectedReceivedQuantity,
+            expectedSourceStorageLocation: _expectedSourceStorageLocation,
             closeReason: _closeReason,
             closeNote: _closeNote,
             closedById: _closedById,
@@ -13297,6 +13677,17 @@ export async function registerReceipt(
       receiptItems: insertedReceiptItems,
       receiptOtherCharges: insertedOtherCharges,
     });
+    if (receiptBillingAuthorizationId !== null) {
+      await purchaseOrderBilling.recordPurchaseOrderBillingUse(db, {
+        authorizationId: receiptBillingAuthorizationId,
+        purchaseOrderId: data.sourceId,
+        invoiceId: createdInvoice.id,
+        receiptId: created.id,
+        documentDate: data.documentDate!,
+        contractSummary: purchaseOrderDetail.contractSummary,
+        contractEndDate: purchaseOrderDetail.purchaseOrder.contractEndDate!,
+      });
+    }
   }
 
   if (data.sourceType === "purchase_order") {
@@ -13461,7 +13852,8 @@ export async function registerReceipt(
       }
     }
   } else {
-    const transferDetail = await getTransferById(data.sourceId);
+    const transferDetail =
+      transferDetailForReceipt ?? (await getTransferById(data.sourceId));
     if (transferDetail?.transfer) {
       const destinationProjectId =
         transferDetail.transferRequest?.destinationType === "proyecto"
@@ -13873,8 +14265,8 @@ export async function getReceiptById(id: number) {
       warehouse: warehouses,
       purchaseOrder: purchaseOrders,
       supplier: suppliers,
-      receivedBy: users,
-      voidedBy: voidedByUsers,
+      receivedBy: selectPublicUserColumns(users),
+      voidedBy: selectPublicUserColumns(voidedByUsers),
     })
     .from(receipts)
     .leftJoin(projects, eq(receipts.projectId, projects.id))
@@ -14631,7 +15023,7 @@ export async function listInvoices(filters?: {
       purchaseOrder: purchaseOrders,
       project: projects,
       supplier: suppliers,
-      createdBy: invoiceCreatedByUsers,
+      createdBy: selectPublicUserColumns(invoiceCreatedByUsers),
     })
     .from(invoices)
     .leftJoin(receipts, eq(invoices.receiptId, receipts.id))
@@ -14646,7 +15038,7 @@ export async function listInvoices(filters?: {
     .orderBy(desc(invoices.createdAt), desc(invoices.id));
 
   const invoiceIds = rows.map(row => row.invoice.id);
-  if (invoiceIds.length === 0) return rows;
+  if (invoiceIds.length === 0) return [];
 
   const requestRows = await db
     .select({
@@ -14713,7 +15105,7 @@ export async function listInvoices(filters?: {
   const requestedByUsers =
     requestedByUserIds.length > 0
       ? await db
-          .select()
+          .select(selectPublicUserColumns(users))
           .from(users)
           .where(inArray(users.id, requestedByUserIds))
       : [];
@@ -14721,14 +15113,18 @@ export async function listInvoices(filters?: {
     requestedByUsers.map(user => [user.id, user])
   );
 
+  const settlementByInvoice = await getInvoiceSettlementMap(db, invoiceIds);
+
   return rows.map(row => {
     const requestedByIds = requestedByIdsByInvoiceId.get(row.invoice.id) ?? [];
     const requestedByUsers = requestedByIds
       .map(id => requestedByUsersById.get(id))
-      .filter((user): user is User => Boolean(user));
+      .filter((user): user is PublicUser => Boolean(user));
 
     return {
       ...row,
+      settlement: settlementByInvoice.get(row.invoice.id),
+      settlementNetPayable: settlementByInvoice.get(row.invoice.id)?.amount.toFixed(2),
       materialRequests: requestsByInvoiceId.get(row.invoice.id) ?? [],
       requestedBy: requestedByUsers[0] ?? null,
       requestedByUsers,
@@ -14932,9 +15328,27 @@ export async function listDmcReportSourceInvoices(filters?: {
     "dmc_purchase_request_item_subprojects"
   );
 
+  const purchaseRequestSourceItemSubprojects = alias(
+    projectSubprojects,
+    "dmc_purchase_request_source_item_subprojects"
+  );
+
   const sourceRows = await db
     .select({
       invoiceId: invoiceItems.invoiceId,
+      invoiceItemId: invoiceItems.id,
+      invoiceTargetType: invoiceItems.targetType,
+      invoiceSubprojectId: invoiceItems.subProjectId,
+      directTargetType: directSourceItems.targetType,
+      directSubprojectId: directSourceItems.subProjectId,
+      purchaseRequestTargetType: purchaseRequestItems.targetType,
+      purchaseRequestSubprojectId: purchaseRequestItems.subProjectId,
+      purchaseRequestSourceTargetType: purchaseRequestSourceItems.targetType,
+      purchaseRequestSourceSubprojectId: purchaseRequestSourceItems.subProjectId,
+      purchaseRequestSourceSubprojectCode:
+        purchaseRequestSourceItemSubprojects.code,
+      purchaseRequestSourceSubprojectName:
+        purchaseRequestSourceItemSubprojects.name,
       directRequestId: directSourceRequests.id,
       directRequestNumber: directSourceRequests.requestNumber,
       directItemAssignedFlow: directSourceItems.assignedFlow,
@@ -14990,6 +15404,13 @@ export async function listDmcReportSourceInvoices(filters?: {
       purchaseRequestItemSubprojects,
       eq(purchaseRequestItems.subProjectId, purchaseRequestItemSubprojects.id)
     )
+    .leftJoin(
+      purchaseRequestSourceItemSubprojects,
+      eq(
+        purchaseRequestSourceItems.subProjectId,
+        purchaseRequestSourceItemSubprojects.id
+      )
+    )
     .where(inArray(invoiceItems.invoiceId, invoiceIds))
     .orderBy(asc(invoiceItems.invoiceId), asc(invoiceItems.id));
 
@@ -14998,6 +15419,7 @@ export async function listDmcReportSourceInvoices(filters?: {
     Pick<DmcReportSourceInvoice, "materialRequests" | "subProjectLabels">
   >();
   const seenRequestIdsByInvoiceId = new Map<number, Set<number>>();
+  const subprojectLabelsByItemId = new Map<number, string>();
 
   const getSourceData = (invoiceId: number) => {
     const existing = sourceDataByInvoiceId.get(invoiceId);
@@ -15045,6 +15467,47 @@ export async function listDmcReportSourceInvoices(filters?: {
   };
 
   sourceRows.forEach(row => {
+    const subprojectSource = [
+      {
+        targetType: row.invoiceTargetType,
+        id: row.invoiceSubprojectId,
+        code: row.invoiceSubprojectCode,
+        name: row.invoiceSubprojectName,
+      },
+      {
+        targetType: row.purchaseRequestTargetType,
+        id: row.purchaseRequestSubprojectId,
+        code: row.purchaseRequestSubprojectCode,
+        name: row.purchaseRequestSubprojectName,
+      },
+      {
+        targetType: row.directTargetType,
+        id: row.directSubprojectId,
+        code: row.directSubprojectCode,
+        name: row.directSubprojectName,
+      },
+      {
+        targetType: row.purchaseRequestSourceTargetType,
+        id: row.purchaseRequestSourceSubprojectId,
+        code: row.purchaseRequestSourceSubprojectCode,
+        name: row.purchaseRequestSourceSubprojectName,
+      },
+    ].find(
+      source =>
+        source.targetType === "activo_fijo" ||
+        source.id ||
+        source.code ||
+        source.name
+    );
+    const subprojectLabel =
+      subprojectSource && subprojectSource.targetType !== "activo_fijo"
+        ? [subprojectSource.code, subprojectSource.name]
+            .filter(Boolean)
+            .join(" - ")
+            .trim() ||
+          (subprojectSource.id ? `Subproyecto #${subprojectSource.id}` : "")
+        : "";
+    subprojectLabelsByItemId.set(row.invoiceItemId, subprojectLabel);
     addMaterialRequest(
       row.invoiceId,
       row.directRequestId,
@@ -15084,6 +15547,7 @@ export async function listDmcReportSourceInvoices(filters?: {
       invoiceId: invoice.id,
       invoiceDocumentNumber: invoice.invoiceDocumentNumber,
       invoiceNumber: invoice.invoiceNumber,
+      notes: invoice.notes,
       status: invoice.status,
       isFiscalDocument: invoice.isFiscalDocument,
       cai: invoice.cai,
@@ -15130,6 +15594,7 @@ export async function listDmcReportSourceInvoices(filters?: {
         sapItemCode:
           row.item.currentSapItemCode ?? row.item.originalSapItemCode,
         articleDescription: row.articleDescription,
+        subProjectLabel: subprojectLabelsByItemId.get(row.item.id) ?? "",
         financialGroupCode: row.financialGroupCode,
         financialGroupDescription: row.financialGroupDescription,
         taxCode: row.item.taxCode,
@@ -15354,17 +15819,21 @@ export async function getInvoiceById(id: number) {
   if (!db) return undefined;
   const voidedByUsers = alias(users, "invoice_voided_by_users");
   const invoiceCreatedByUsers = alias(users, "invoice_detail_created_by_users");
+  const qualityReversalAvailable = await hasInvoiceQualityReversal(db);
 
   const rows = await db
     .select({
+      qualityOnlyReversal: qualityReversalAvailable
+        ? sql<boolean>`private.invoice_quality_reversal_active(${invoices.id})`
+        : sql<boolean>`false`,
       invoice: invoices,
       receipt: receipts,
       purchaseOrder: purchaseOrders,
       project: projects,
       supplier: suppliers,
       supplierContact: supplierContacts,
-      createdBy: invoiceCreatedByUsers,
-      voidedBy: voidedByUsers,
+      createdBy: selectPublicUserColumns(invoiceCreatedByUsers),
+      voidedBy: selectPublicUserColumns(voidedByUsers),
     })
     .from(invoices)
     .leftJoin(receipts, eq(invoices.receiptId, receipts.id))
@@ -15546,8 +16015,13 @@ export async function getInvoiceById(id: number) {
       : [],
   }));
 
+  const settlement = (await getInvoiceSettlementMap(db, [id])).get(id)!;
+
   return {
     ...rows[0],
+    settlement,
+    qualityReversalAvailable,
+    settlementNetPayable: settlement.amount.toFixed(2),
     items: itemsWithFixedAssetArticles,
     contractualAmortization: await getContractualInvoiceContext(db, id),
     advanceReconciliationReason: (await getInvoiceAdvanceReconciliationMap(db, [id])).get(id) ?? null,
@@ -15759,45 +16233,44 @@ export async function updateInvoice(
     return updated;
   };
 
-  const updated = options?.syncReceiptFiscalData
-    ? await db.transaction(async tx => {
-        await tx.execute(
-          sql`select ${invoices.id} from ${invoices} where ${invoices.id} = ${id} for update`
+  const updated = await db.transaction(async tx => {
+    await tx.execute(
+      sql`select ${invoices.id} from ${invoices} where ${invoices.id} = ${id} for update`
+    );
+    const invoice = await updateInvoiceRow(tx);
+    if (!invoice) return invoice;
+
+    if (options?.syncReceiptFiscalData) {
+      const [updatedReceipt] = await tx
+        .update(receipts)
+        .set({
+          isFiscalDocument: invoice.isFiscalDocument,
+          cai: invoice.cai,
+          invoiceNumber: invoice.invoiceNumber,
+          documentRangeStart: invoice.documentRangeStart,
+          documentRangeEnd: invoice.documentRangeEnd,
+          documentDate: invoice.documentDate,
+          documentDueDate: invoice.documentDueDate,
+          postingDate: invoice.postingDate,
+          receiptDate: invoice.receiptDate,
+          emissionDeadline: invoice.emissionDeadline,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(eq(receipts.id, invoice.receiptId), sql`${receipts.status} <> 'anulada'`)
+        )
+        .returning({ id: receipts.id });
+
+      if (!updatedReceipt) {
+        throw new Error(
+          "No se pudo actualizar la recepción vinculada a la factura"
         );
-        const invoice = await updateInvoiceRow(tx);
-        if (!invoice) return invoice;
-
-        const [updatedReceipt] = await tx
-          .update(receipts)
-          .set({
-            isFiscalDocument: invoice.isFiscalDocument,
-            cai: invoice.cai,
-            invoiceNumber: invoice.invoiceNumber,
-            documentRangeStart: invoice.documentRangeStart,
-            documentRangeEnd: invoice.documentRangeEnd,
-            documentDate: invoice.documentDate,
-            documentDueDate: invoice.documentDueDate,
-            postingDate: invoice.postingDate,
-            receiptDate: invoice.receiptDate,
-            emissionDeadline: invoice.emissionDeadline,
-            updatedAt: new Date(),
-          })
-          .where(
-            and(
-              eq(receipts.id, invoice.receiptId),
-              sql`${receipts.status} <> 'anulada'`
-            )
-          )
-          .returning({ id: receipts.id });
-
-        if (!updatedReceipt) {
-          throw new Error(
-            "No se pudo actualizar la recepción vinculada a la factura"
-          );
-        }
-        return invoice;
-      })
-    : await updateInvoiceRow(db);
+      }
+    }
+    const { syncInvoiceRetentionDocument } = await import("./retentionDocuments");
+    await syncInvoiceRetentionDocument(tx, id);
+    return invoice;
+  });
 
   if (updated) {
     await Promise.all([
@@ -15854,10 +16327,18 @@ export async function reviewInvoice(id: number, reviewedById: number) {
   if (!db) throw new Error("DB not available");
 
   const now = new Date();
+  const qualityReversalAvailable = await hasInvoiceQualityReversal(db);
   return db.transaction(async tx => {
     await lockInvoiceAdvanceOrder(tx, id);
+    const correction = await tx.execute(sql`
+      select ${qualityReversalAvailable ? sql`private.invoice_quality_reversal_active(id)` : sql`false`} as active
+      from invoices where id=${id} for update
+    `);
     await assertContractualInvoiceReady(tx, id);
-    await tx.execute(buildDraftInvoiceItemTaxWithholdingSync(id));
+    // The original accounting froze the tax treatment on these lines.
+    if (!correction.rows[0]?.active) {
+      await tx.execute(buildDraftInvoiceItemTaxWithholdingSync(id));
+    }
 
     const [updated] = await tx
       .update(invoices)
@@ -15900,23 +16381,30 @@ export async function submitInvoiceForAccounting(params: {
   if (!database) throw new Error("DB not available");
   const now = new Date();
   // This transition only queues the invoice. Accounting/advances/notes happen later.
-  const [updated] = await database
-    .update(invoices)
-    .set({
-      status: "pendiente_contabilizar",
-      submittedForAccountingAt: now,
-      submittedForAccountingById: params.submittedById,
-      accountingComment: params.accountingComment?.trim() || null,
-      updatedAt: now,
-    })
-    .where(and(eq(invoices.id, params.id), eq(invoices.status, "revisada")))
-    .returning();
-  if (!updated)
-    throw new TRPCError({
-      code: "CONFLICT",
-      message: "La factura cambió de estado; actualice e intente nuevamente",
-    });
-  return updated;
+  return database.transaction(async tx => {
+    await lockInvoiceAdvanceOrder(tx, params.id);
+    await tx.execute(
+      sql`select id from invoices where id=${params.id} for update`
+    );
+    await assertContractualInvoiceReady(tx, params.id);
+    const [updated] = await tx
+      .update(invoices)
+      .set({
+        status: "pendiente_contabilizar",
+        submittedForAccountingAt: now,
+        submittedForAccountingById: params.submittedById,
+        accountingComment: params.accountingComment?.trim() || null,
+        updatedAt: now,
+      })
+      .where(and(eq(invoices.id, params.id), eq(invoices.status, "revisada")))
+      .returning();
+    if (!updated)
+      throw new TRPCError({
+        code: "CONFLICT",
+        message: "La factura cambió de estado; actualice e intente nuevamente",
+      });
+    return updated;
+  });
 }
 
 export async function returnAccountedInvoiceToReview(id: number, actorId?: number): Promise<never> {
@@ -15930,13 +16418,20 @@ export async function accountInvoice(params: {
 }) {
   const db = await getDb();
   if (!db) throw new Error("DB not available");
+  const qualityReversalAvailable = await hasInvoiceQualityReversal(db);
 
   return db.transaction(async tx => {
     await lockInvoiceAdvanceOrder(tx, params.id);
+    await tx.execute(sql`select id from invoices where id=${params.id} for update`);
     await assertContractualInvoiceReady(tx, params.id);
     const now = new Date();
     const [currentInvoice] = await tx
-      .select({ purchaseOrderId: invoices.purchaseOrderId })
+      .select({
+        purchaseOrderId: invoices.purchaseOrderId,
+        qualityOnlyReversal: qualityReversalAvailable
+          ? sql<boolean>`private.invoice_quality_reversal_active(${invoices.id})`
+          : sql<boolean>`false`,
+      })
       .from(invoices)
       .where(eq(invoices.id, params.id))
       .limit(1);
@@ -15975,6 +16470,10 @@ export async function accountInvoice(params: {
       );
     const { createInvoiceRetentionDocument } = await import("./retentionDocuments");
     await createInvoiceRetentionDocument(tx, updated.id);
+    const { captureAccountedInvoice } = await import("./erpSync/capture");
+    await captureAccountedInvoice(tx, updated.id);
+    // The fully applied advance was retained throughout this correction.
+    if (currentInvoice?.qualityOnlyReversal) return updated;
     const { applyAvailableAdvancesForPurchaseOrder } = await import(
       "./purchaseOrderAdvances"
     );
@@ -15997,35 +16496,38 @@ export async function rejectInvoiceFromAccounting(params: {
   if (!db) throw new Error("DB not available");
 
   const now = new Date();
-  const [updated] = await db
-    .update(invoices)
-    .set({
-      status: "rechazada",
-      rejectionComment: params.rejectionComment.trim(),
-      rejectedById: params.rejectedById,
-      rejectedAt: now,
-      reviewedById: null,
-      reviewedAt: null,
-      accountedById: null,
-      accountedAt: null,
-      accountingComment: null,
-      updatedAt: now,
-    })
-    .where(
-      and(
-        eq(invoices.id, params.id),
-        // Keep each rejection in its own validation stage, even after a concurrent send.
-        eq(invoices.status, params.expectedStatus ?? "pendiente_contabilizar")
+  return db.transaction(async tx => {
+    await lockInvoiceAdvanceOrder(tx, params.id);
+    const [updated] = await tx
+      .update(invoices)
+      .set({
+        status: "rechazada",
+        rejectionComment: params.rejectionComment.trim(),
+        rejectedById: params.rejectedById,
+        rejectedAt: now,
+        reviewedById: null,
+        reviewedAt: null,
+        accountedById: null,
+        accountedAt: null,
+        accountingComment: null,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(invoices.id, params.id),
+          // Keep each rejection in its own validation stage, even after a concurrent send.
+          eq(invoices.status, params.expectedStatus ?? "pendiente_contabilizar")
+        )
       )
-    )
-    .returning();
-  if (!updated)
-    throw new TRPCError({
-      code: "CONFLICT",
-      message: "La factura cambió de estado; actualice e intente nuevamente",
-    });
+      .returning();
+    if (!updated)
+      throw new TRPCError({
+        code: "CONFLICT",
+        message: "La factura cambió de estado; actualice e intente nuevamente",
+      });
 
-  return updated;
+    return updated;
+  });
 }
 
 export async function correctInvoiceReceiptFromInvoice(params: {
@@ -16400,7 +16902,8 @@ export async function correctInvoiceReceiptFromInvoice(params: {
       .where(eq(invoices.id, row.invoice.id))
       .returning();
 
-
+    const { syncInvoiceRetentionDocument } = await import("./retentionDocuments");
+    await syncInvoiceRetentionDocument(tx, row.invoice.id);
     return {
       invoice: updatedInvoice,
       receipt: updatedReceipt,
@@ -16725,6 +17228,8 @@ export async function replaceInvoiceRetentions(
       .where(eq(invoices.id, invoiceId))
       .returning();
 
+    const { syncInvoiceRetentionDocument } = await import("./retentionDocuments");
+    await syncInvoiceRetentionDocument(tx, invoiceId);
     return updatedInvoice;
   });
 
@@ -16838,8 +17343,10 @@ export async function replaceInvoiceDocumentAdjustments(
       calculated.calculations.map(calculation => ({
         invoiceId,
         adjustmentType: calculation.adjustmentType,
-        inputMode: calculation.inputMode,
-        percentage: calculation.percentage.toFixed(8),
+        inputMode: calculation.adjustmentType === "advance_amortization" && contractual?.snapshot.treatment === "legacy_manual"
+          ? contractual.snapshot.inputMode : calculation.inputMode,
+        percentage: (calculation.adjustmentType === "advance_amortization" && contractual?.snapshot.treatment === "legacy_manual" && contractual.snapshot.inputMode === "percentage"
+          ? Number(contractual.snapshot.inputValue) : calculation.percentage).toFixed(8),
         baseAmount: toMoneyString4(calculation.baseAmount),
         amount: toMoneyString4(calculation.amount),
         updatedAt: new Date(),
@@ -17027,7 +17534,7 @@ export async function listWarehouseExits(filters?: {
       ),
       project: projects,
       warehouse: warehouses,
-      createdBy: users,
+      createdBy: selectPublicUserColumns(users),
       itemCount: count(warehouseExitItems.id),
       totalQuantity: sql<string>`coalesce(sum(${warehouseExitItems.quantity}), 0)`,
     })
@@ -17153,7 +17660,7 @@ export async function getWarehouseExitById(id: number) {
       warehouse: warehouses,
       destinationProject: destinationProjects,
       destinationWarehouse: destinationWarehouses,
-      createdBy: users,
+      createdBy: selectPublicUserColumns(users),
     })
     .from(warehouseExits)
     .leftJoin(projects, eq(warehouseExits.projectId, projects.id))
@@ -17389,7 +17896,7 @@ export async function getWarehouseExitById(id: number) {
     const [requestRow] = await db
       .select({
         request: materialRequests,
-        requestedBy: users,
+        requestedBy: selectPublicUserColumns(users),
         requestProject: requestProjects,
       })
       .from(materialRequests)
@@ -18197,7 +18704,7 @@ export async function listOpeningBalances(filters?: {
       openingBalance: openingBalances,
       project: projects,
       warehouse: warehouses,
-      createdBy: users,
+      createdBy: selectPublicUserColumns(users),
       itemCount: count(openingBalanceItems.id),
       totalQuantity: sql<string>`coalesce(sum(${openingBalanceItems.quantity}), 0)`,
     })
@@ -18291,7 +18798,7 @@ export async function getOpeningBalanceById(id: number) {
       openingBalance: openingBalances,
       project: projects,
       warehouse: warehouses,
-      createdBy: users,
+      createdBy: selectPublicUserColumns(users),
     })
     .from(openingBalances)
     .leftJoin(projects, eq(openingBalances.projectId, projects.id))
@@ -18329,47 +18836,6 @@ export async function getOpeningBalanceById(id: number) {
       : null,
     items,
   };
-}
-
-async function getOpeningBalanceProjectForWarehouse(warehouseId: number) {
-  const db = await getDb();
-  if (!db) return null;
-
-  const assignmentRows = await db
-    .select({
-      project: projects,
-      isPrimary: projectWarehouseAssignments.isPrimary,
-    })
-    .from(projectWarehouseAssignments)
-    .innerJoin(projects, eq(projectWarehouseAssignments.projectId, projects.id))
-    .where(
-      and(
-        eq(projectWarehouseAssignments.warehouseId, warehouseId),
-        eq(projects.status, "activo" as any)
-      )
-    )
-    .orderBy(
-      desc(projectWarehouseAssignments.isPrimary),
-      asc(projects.code),
-      asc(projects.name)
-    )
-    .limit(1);
-
-  if (assignmentRows[0]?.project) return assignmentRows[0].project;
-
-  const legacyRows = await db
-    .select()
-    .from(projects)
-    .where(
-      and(
-        eq(projects.warehouseId, warehouseId),
-        eq(projects.status, "activo" as any)
-      )
-    )
-    .orderBy(asc(projects.code), asc(projects.name))
-    .limit(1);
-
-  return legacyRows[0] ?? null;
 }
 
 async function validateOpeningBalanceProjects(
@@ -18422,11 +18888,12 @@ export async function listOpeningBalanceStorageLocations(params: {
 }
 
 export async function createOpeningBalance(
-  data: Omit<InsertOpeningBalance, "balanceNumber" | "projectId"> & {
-    projectId?: number | null;
-  },
+  data: Omit<InsertOpeningBalance, "balanceNumber">,
   items: OpeningBalanceItemInput[]
 ): Promise<{ id: number; balanceNumber: string; warehouseId: number }> {
+  if (!Number.isSafeInteger(data.projectId) || data.projectId <= 0) {
+    throw new Error("Seleccione el proyecto de apertura del saldo inicial");
+  }
   const db = await getDb();
   if (!db) throw new Error("DB not available");
   if (!databaseTransactionScope.getStore()) {
@@ -18450,19 +18917,15 @@ export async function createOpeningBalance(
       "Seleccione un almacén activo para registrar el saldo inicial"
     );
 
-  const project = data.projectId
-    ? (
-        await db
-          .select()
-          .from(projects)
-          .where(eq(projects.id, data.projectId))
-          .limit(1)
-      )[0]
-    : await getOpeningBalanceProjectForWarehouse(warehouse.id);
+  // Serialize numbering for a project even when it has several warehouses.
+  const [project] = await db
+    .select()
+    .from(projects)
+    .where(eq(projects.id, data.projectId))
+    .limit(1)
+    .for("update");
   if (!project || project.status !== "activo") {
-    throw new Error(
-      "El almacén seleccionado debe tener un proyecto activo asignado"
-    );
+    throw new Error("Seleccione un proyecto de apertura activo");
   }
   const normalized = normalizeOpeningBalanceItems(items, project.id);
   await validateOpeningBalanceProjects(
@@ -18917,7 +19380,7 @@ export async function getReverseLogisticById(id: number) {
       sourceWarehouseExit: warehouseExits,
       sourceReceipt: receipts,
       sourceWarehouse: warehouses,
-      createdBy: users,
+      createdBy: selectPublicUserColumns(users),
     })
     .from(reverseLogistics)
     .leftJoin(projects, eq(reverseLogistics.sourceProjectId, projects.id))
@@ -19825,7 +20288,7 @@ async function getWarehouseAssignedUsersByWarehouseIds(warehouseIds: number[]) {
     .select({
       warehouseId: warehouseUserAssignments.warehouseId,
       assignment: warehouseUserAssignments,
-      user: users,
+      user: selectPublicUserColumns(users),
     })
     .from(warehouseUserAssignments)
     .innerJoin(users, eq(warehouseUserAssignments.userId, users.id))
@@ -19865,6 +20328,7 @@ async function listInventoryRowsForStock(params: {
   warehouseLocation?: string | null;
   storageLocation?: string | null;
   includeUnclassifiedProjectStock?: boolean;
+  lockRows?: boolean;
 }) {
   const db = await getDb();
   if (!db) return [] as InventoryItem[];
@@ -19916,11 +20380,12 @@ async function listInventoryRowsForStock(params: {
     }
   }
 
-  return db
+  const query = db
     .select()
     .from(inventoryItems)
     .where(and(...conditions))
     .orderBy(asc(inventoryItems.id));
+  return params.lockRows ? query.for("update") : query;
 }
 
 async function consumeInventoryStock(params: {
@@ -19942,7 +20407,7 @@ async function consumeInventoryStock(params: {
   }
   await resolveProjectAssignment(params.projectId, params.warehouseId);
 
-  const rows = await listInventoryRowsForStock(params);
+  const rows = await listInventoryRowsForStock({ ...params, lockRows: true });
   const consumptionRows =
     params.includeUnclassifiedProjectStock &&
     params.projectId !== null &&
@@ -20214,7 +20679,9 @@ async function addInventoryStock(params: {
         description: normalizeOptionalArticleDescription(
           existingRow.description ?? params.description ?? null
         ),
-        unit: existingRow.unit ?? params.unit ?? null,
+        unit:
+          normalizeInventoryUnitValue(existingRow.unit) ??
+          normalizeInventoryUnitValue(params.unit),
         projectId: inventoryProjectId,
         warehouseId: warehouseAssignment.warehouseId,
         warehouseLocation: warehouseAssignment.warehouseLocation,
@@ -20247,7 +20714,7 @@ async function addInventoryStock(params: {
       description: normalizeOptionalArticleDescription(
         params.description ?? null
       ),
-      unit: params.unit ?? null,
+      unit: normalizeInventoryUnitValue(params.unit),
       currentStock: toDecimalString(quantityToAdd),
       projectId: inventoryProjectId,
       warehouseId: warehouseAssignment.warehouseId,
@@ -21101,7 +21568,7 @@ export async function listWarehouseAssignableUsers() {
   if (!db) return [];
 
   const rows = await db
-    .select()
+    .select(selectPublicUserColumns(users))
     .from(users)
     .where(inArray(users.buildreqRole, WAREHOUSE_ASSIGNABLE_ROLES))
     .orderBy(asc(users.name), asc(users.email));
@@ -21135,7 +21602,7 @@ export async function assignUserToWarehouse(params: {
   }
 
   const [targetUser] = await db
-    .select()
+    .select(selectPublicUserColumns(users))
     .from(users)
     .where(eq(users.id, params.userId))
     .limit(1);
@@ -21339,53 +21806,15 @@ async function getInventoryIdsByFilters(filters?: InventoryListFilters) {
   return rows.map(row => row.id);
 }
 
-function getInventoryPendingScopeKey(item: any) {
-  return [
-    item.sapItemCode,
-    item.project?.id ?? "no-project",
-    item.warehouse?.id ??
-      item.warehouseId ??
-      item.warehouseLocation ??
-      "no-warehouse",
-  ].join("::");
-}
-
 async function getPendingQuantitiesForInventoryItems(items: any[]) {
-  const pendingQuantityByScope = new Map<
-    string,
-    { totalRequiredQuantity: string; pendingReceiptQuantity: string }
-  >();
-  const pendingQuantityParamsByScope = new Map<
-    string,
-    {
-      sapItemCode: string;
-      projectId: number | null;
-      warehouseId: number | null;
-      warehouseLocation: string | null;
-    }
-  >();
-
-  for (const item of items) {
-    const scopeKey = getInventoryPendingScopeKey(item);
-    if (pendingQuantityParamsByScope.has(scopeKey)) continue;
-    pendingQuantityParamsByScope.set(scopeKey, {
-      sapItemCode: item.sapItemCode,
-      projectId: item.project?.id ?? null,
+  return loadInventoryPendingQuantitiesByScope(items, item =>
+    getInventoryPendingProcessQuantities({
+      sapItemCode: item.sapItemCode?.trim() ?? "",
+      projectId: item.project?.id ?? item.projectId ?? null,
       warehouseId: item.warehouse?.id ?? item.warehouseId ?? null,
       warehouseLocation: item.warehouseLocation ?? null,
-    });
-  }
-
-  for (const [scopeKey, params] of Array.from(
-    pendingQuantityParamsByScope.entries()
-  )) {
-    pendingQuantityByScope.set(
-      scopeKey,
-      await getInventoryPendingProcessQuantities(params)
-    );
-  }
-
-  return pendingQuantityByScope;
+    })
+  );
 }
 
 export async function getInventoryPendingQuantitiesByItemIds(
@@ -21462,6 +21891,7 @@ export async function getInventoryPendingQuantitiesByItemIds(
     );
     return {
       id: item.id,
+      pendingScopeKey: getInventoryPendingScopeKey(item),
       totalRequiredQuantity: pendingQuantity?.totalRequiredQuantity ?? "0.00",
       pendingReceiptQuantity: pendingQuantity?.pendingReceiptQuantity ?? "0.00",
     };
@@ -21599,6 +22029,7 @@ export async function listInventoryItems(filters?: InventoryListFilters) {
   return {
     items: items.map(item => ({
       ...item,
+      pendingScopeKey: getInventoryPendingScopeKey(item),
       totalRequiredQuantity:
         pendingQuantityByScope.get(getInventoryPendingScopeKey(item))
           ?.totalRequiredQuantity ?? "0.00",
@@ -22117,11 +22548,7 @@ export async function getInventoryKardex(params: {
 
   const openingItemProjectId = sql<number>`coalesce(${openingBalanceItems.projectId}, ${openingBalances.projectId})`;
   const openingConditions = [eq(openingBalanceItems.sapItemCode, sapItemCode)];
-  applyProjectScope(
-    openingConditions,
-    openingItemProjectId,
-    scopeProjectIds
-  );
+  applyProjectScope(openingConditions, openingItemProjectId, scopeProjectIds);
   if (params.warehouseId) {
     openingConditions.push(eq(openingBalances.warehouseId, params.warehouseId));
   }
@@ -22258,6 +22685,7 @@ export async function getInventoryKardex(params: {
         receiptItem: receiptItems,
         sourceItem: transferRequestItems,
         transfer: transfers,
+        transferRequest: transferRequests,
         project: projects,
         warehouse: warehouses,
       })
@@ -22268,6 +22696,10 @@ export async function getInventoryKardex(params: {
         eq(receiptItems.sourceItemId, transferRequestItems.id)
       )
       .leftJoin(transfers, eq(receipts.sourceId, transfers.id))
+      .leftJoin(
+        transferRequests,
+        eq(transferRequestItems.transferRequestId, transferRequests.id)
+      )
       .leftJoin(projects, eq(receipts.projectId, projects.id))
       .leftJoin(warehouses, eq(receiptItems.warehouseId, warehouses.id))
       .where(and(...transferReceiptConditions))
@@ -22321,7 +22753,7 @@ export async function getInventoryKardex(params: {
     id: item.id,
     sapItemCode: item.sapItemCode,
     itemName: item.name,
-    unit: item.unit,
+    unit: normalizeInventoryUnitValue(item.unit),
     currentStock: toDecimalString(item.currentStock),
     project,
     warehouse: warehouse
@@ -22333,10 +22765,60 @@ export async function getInventoryKardex(params: {
         }
       : null,
     warehouseLocation: warehouse?.displayName ?? item.warehouseLocation,
+    storageLocation: item.storageLocation,
     updatedAt: item.updatedAt,
   }));
 
+  const internalRelocationMovements = transferReceiptRows.flatMap(
+    ({
+      receipt,
+      receiptItem,
+      sourceItem,
+      transfer,
+      transferRequest,
+      project,
+      warehouse,
+    }) => {
+      if (
+        !transferRequest ||
+        !isInternalRelocationLine(transferRequest, sourceItem) ||
+        parseDecimal(receiptItem.quantityReceived) <= 0
+      )
+        return [];
+      const common = {
+        documentNumber: receipt.receiptNumber,
+        sourceNumber: transfer?.transferNumber ?? null,
+        date: receipt.receiptDate,
+        project,
+        warehouse: warehouse ? mapWarehouseSummary(warehouse) : null,
+        itemName: sourceItem.itemName,
+        quantity: toDecimalString(receiptItem.quantityReceived),
+        unit: sourceItem.unit ?? receiptItem.unit,
+        sourceStorageLocation: sourceItem.sourceStorageLocation,
+        destinationStorageLocation: receiptItem.storageLocation,
+        notes: transferRequest.notes ?? receipt.notes,
+      };
+      return [
+        {
+          ...common,
+          id: `relocation-out-${receiptItem.id}`,
+          type: "reubicacion_salida" as const,
+          direction: "salida" as const,
+          storageLocation: sourceItem.sourceStorageLocation,
+        },
+        {
+          ...common,
+          id: `relocation-in-${receiptItem.id}`,
+          type: "reubicacion_entrada" as const,
+          direction: "entrada" as const,
+          storageLocation: receiptItem.storageLocation,
+        },
+      ];
+    }
+  );
+
   const movements = [
+    ...internalRelocationMovements,
     ...openingRows.map(({ openingBalance, item, project, warehouse }) => ({
       id: `opening-${item.id}`,
       type: "saldo_inicial" as const,
@@ -22381,22 +22863,35 @@ export async function getInventoryKardex(params: {
         notes: receipt.notes,
       })
     ),
-    ...transferReceiptRows.map(
-      ({ receipt, receiptItem, sourceItem, transfer, project, warehouse }) => ({
-        id: `receipt-transfer-${receiptItem.id}`,
-        type: "recepcion_traslado" as const,
-        direction: "entrada" as const,
-        documentNumber: receipt.receiptNumber,
-        sourceNumber: transfer?.transferNumber ?? null,
-        date: receipt.receiptDate,
-        project,
-        warehouse: warehouse ? mapWarehouseSummary(warehouse) : null,
-        itemName: sourceItem.itemName,
-        quantity: toDecimalString(receiptItem.quantityReceived),
-        unit: sourceItem.unit ?? receiptItem.unit,
-        notes: receipt.notes,
-      })
-    ),
+    ...transferReceiptRows
+      .filter(
+        ({ transferRequest, sourceItem }) =>
+          !transferRequest ||
+          !isInternalRelocationLine(transferRequest, sourceItem)
+      )
+      .map(
+        ({
+          receipt,
+          receiptItem,
+          sourceItem,
+          transfer,
+          project,
+          warehouse,
+        }) => ({
+          id: `receipt-transfer-${receiptItem.id}`,
+          type: "recepcion_traslado" as const,
+          direction: "entrada" as const,
+          documentNumber: receipt.receiptNumber,
+          sourceNumber: transfer?.transferNumber ?? null,
+          date: receipt.receiptDate,
+          project,
+          warehouse: warehouse ? mapWarehouseSummary(warehouse) : null,
+          itemName: sourceItem.itemName,
+          quantity: toDecimalString(receiptItem.quantityReceived),
+          unit: sourceItem.unit ?? receiptItem.unit,
+          notes: receipt.notes,
+        })
+      ),
     ...warehouseExitRows.map(({ warehouseExit, item, project, warehouse }) => ({
       id: `warehouse-exit-${item.id}`,
       type: "despacho_bodega" as const,
@@ -22418,8 +22913,12 @@ export async function getInventoryKardex(params: {
       unit: item.unit,
       notes: item.notes ?? warehouseExit.notes,
     })),
-    ...transferExitRows.map(
-      ({ transfer, transferRequest, item, project, warehouse }) => ({
+    ...transferExitRows
+      .filter(
+        ({ transferRequest, item }) =>
+          !isInternalRelocationLine(transferRequest, item)
+      )
+      .map(({ transfer, transferRequest, item, project, warehouse }) => ({
         id: `transfer-exit-${item.id}`,
         type: "salida_traslado" as const,
         direction: "salida" as const,
@@ -22432,8 +22931,7 @@ export async function getInventoryKardex(params: {
         quantity: toDecimalString(item.quantity),
         unit: item.unit,
         notes: transferRequest.notes,
-      })
-    ),
+      })),
   ].sort((left, right) => {
     const leftTime = left.date ? new Date(left.date).getTime() : 0;
     const rightTime = right.date ? new Date(right.date).getTime() : 0;
@@ -22442,7 +22940,10 @@ export async function getInventoryKardex(params: {
 
   return {
     balances,
-    movements,
+    movements: movements.map(movement => ({
+      ...movement,
+      unit: normalizeInventoryUnitValue(movement.unit),
+    })),
   };
 }
 
@@ -22515,6 +23016,7 @@ export async function createInventoryItem(data: InsertInventoryItem) {
     ...data,
     name: normalizeArticleDescription(data.name),
     description: normalizeOptionalArticleDescription(data.description),
+    unit: normalizeInventoryUnitValue(data.unit),
   };
   const [inventoryItem] = await db
     .insert(inventoryItems)
@@ -22549,6 +23051,9 @@ export async function updateInventoryItem(
 
   const nextData: Partial<InsertInventoryItem> = {
     ...data,
+    ...(data.unit !== undefined
+      ? { unit: normalizeInventoryUnitValue(data.unit) }
+      : {}),
     ...(data.name !== undefined
       ? { name: normalizeArticleDescription(data.name) }
       : {}),
@@ -23589,6 +24094,7 @@ export async function createFinancialGroup(
     | "codN2"
     | "nivel2"
     | "isActive"
+    | "sapAccountCode"
   >
 ) {
   const db = await getDb();
@@ -23621,7 +24127,7 @@ export async function updateFinancialGroup(
   financialGroupCode: string,
   data: Pick<
     InsertFinancialGroup,
-    "financialGroupDescription" | "codN2" | "nivel2" | "isActive"
+    "financialGroupDescription" | "codN2" | "nivel2" | "isActive" | "sapAccountCode"
   >
 ) {
   const db = await getDb();
@@ -23809,8 +24315,8 @@ export async function listArticles(filters?: ArticleListFilters) {
       financialGroupDescription: financialGroups.financialGroupDescription,
       projectCode: projects.code,
       projectName: projects.name,
-      createdBy: articleCreatedByUsers,
-      updatedBy: articleUpdatedByUsers,
+      createdBy: selectPublicUserColumns(articleCreatedByUsers),
+      updatedBy: selectPublicUserColumns(articleUpdatedByUsers),
     })
     .from(sapCatalog)
     .leftJoin(
@@ -23832,6 +24338,10 @@ export async function listArticles(filters?: ArticleListFilters) {
     .offset(offset);
   const items = rows.map(row => ({
     ...row.article,
+    fixedAssetExportDescription:
+      row.article.tipoArticulo === 3
+        ? getFixedAssetExportDescription(row.article)
+        : undefined,
     financialGroupDescription: row.financialGroupDescription,
     projectCode: row.projectCode,
     projectName: row.projectName,
@@ -24913,8 +25423,8 @@ export async function listSupplierCatalog(filters?: SupplierListFilters) {
   const rows = await db
     .select({
       supplier: suppliers,
-      createdBy: supplierCreatedByUsers,
-      updatedBy: supplierUpdatedByUsers,
+      createdBy: selectPublicUserColumns(supplierCreatedByUsers),
+      updatedBy: selectPublicUserColumns(supplierUpdatedByUsers),
     })
     .from(suppliers)
     .leftJoin(
@@ -25021,6 +25531,7 @@ export async function createSupplier(data: InsertSupplier) {
 export async function updateSupplier(
   id: number,
   data: {
+    isLocal?: boolean | null;
     name?: string;
     email?: string | null;
     rtn?: string | null;

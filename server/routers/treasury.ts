@@ -18,7 +18,13 @@ import { adminProcedure, protectedProcedure, router } from "../_core/trpc";
 import { buildTreasuryInvoiceReportPdfBase64 } from "../_core/documents";
 import * as db from "../db";
 import * as treasury from "../treasury";
+import { getInvoiceSettlementMap } from "../invoiceSettlement";
 import { listInvoiceAccountingQueue } from "../invoiceAccounting";
+import {
+  assertInvoicePendingAccounting,
+  assertReversalQualityRecorded,
+  assertRequiredMissingCpcRetention,
+} from "../invoiceAccountingValidation";
 
 type User = treasury.TreasuryActor;
 
@@ -100,6 +106,10 @@ function canExportBankWorkbook(user: User) {
 
 function isAccountant(user: User) {
   return user.role === "admin" || user.buildreqRole === "contable";
+}
+
+function canAccountTreasuryInvoices(user: User) {
+  return isAccountant(user) || user.buildreqRole === "administracion_central";
 }
 
 async function canAccessTreasury(user: User) {
@@ -258,16 +268,31 @@ async function buildTreasuryInvoiceSummaryReport(
   const sourceInvoices = await db.listDmcReportSourceInvoices(
     applyProjectScope(invoiceFilters, user)
   );
+  let settlements: Awaited<ReturnType<typeof getInvoiceSettlementMap>> = new Map();
+  if (sourceInvoices.length) {
+    const database = await db.getDb();
+    if (!database) {
+      throw new TRPCError({
+        code: "INTERNAL_SERVER_ERROR",
+        message: "Base de datos no disponible",
+      });
+    }
+    settlements = await getInvoiceSettlementMap(
+      database,
+      sourceInvoices.map(invoice => invoice.invoiceId)
+    );
+  }
   const paymentsByInvoice = await treasury.getTreasuryInvoiceReportPayments(
     sourceInvoices.map(invoice => invoice.invoiceId)
   );
   const filteredInvoices = sourceInvoices.flatMap(invoice => {
+    const settlement = settlements.get(invoice.invoiceId);
     const payments = paymentsByInvoice.get(invoice.invoiceId) ?? [];
     const paidAmount = roundTreasuryMoney(
       payments.reduce((sum, payment) => sum + payment.amount, 0)
     );
     const treasuryPaymentStatus = getTreasuryPaymentStatus(
-      Number(invoice.netPayable ?? 0),
+      settlement?.amount ?? Number(invoice.netPayable ?? 0),
       paidAmount + Number(invoice.appliedAdvanceAmount ?? 0)
     );
     const paymentStatus =
@@ -284,7 +309,12 @@ async function buildTreasuryInvoiceSummaryReport(
     }
     return [
       {
-        invoice,
+        // This operational summary uses the liquidable amount without changing
+        // the original source that is also used by the fiscal DMC report.
+        invoice:
+          settlement?.policy === "document_cents_v1"
+            ? { ...invoice, netPayable: settlement.amount }
+            : invoice,
         payments,
         paidAmount,
         paymentStatusLabel:
@@ -387,12 +417,14 @@ function rethrowTreasuryError(error: unknown): never {
 export const treasuryRouter = router({
   settings: protectedProcedure.query(async ({ ctx }) => ({
     ...(await treasury.getTreasurySettings()),
+    paymentReversalsEnabled: treasury.treasuryPaymentReversalsEnabled(),
     canAccess: await canAccessTreasury(ctx.user),
     isApprover: ctx.user.buildreqRole === "financiero",
     permissions: {
       canCreate: canManageTreasuryDrafts(ctx.user),
       canDepurate: isCentral(ctx.user),
       canAccount: isAccountant(ctx.user),
+      canAccountInvoices: canAccountTreasuryInvoices(ctx.user),
       canExportBankWorkbook: canExportBankWorkbook(ctx.user),
     },
   })),
@@ -523,6 +555,46 @@ export const treasuryRouter = router({
         currency: input.currency,
         excludeBatchId: input.batchId,
         projectIds: input.projectId ? undefined : getProjectScopeIds(ctx.user),
+      });
+    }),
+
+  accountInvoice: protectedProcedure
+    .input(
+      z.object({
+        id: z.number().int().positive(),
+        accountingComment: z.string().trim().max(2000).optional(),
+      })
+    )
+    .mutation(async ({ ctx, input }) => {
+      await assertTreasuryEnabled();
+      await assertTreasuryAccess(ctx.user);
+      if (!canAccountTreasuryInvoices(ctx.user)) {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message:
+            "Solo Contabilidad, Administración Central o Superusuario puede contabilizar facturas desde Tesorería.",
+        });
+      }
+      const detail = await db.getInvoiceById(input.id);
+      if (!detail) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Factura no encontrada",
+        });
+      }
+      if (!canAccessProject(ctx.user, detail.invoice.projectId)) {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "No tiene acceso a facturas de ese proyecto.",
+        });
+      }
+      assertInvoicePendingAccounting(detail);
+      assertReversalQualityRecorded(detail);
+      assertRequiredMissingCpcRetention(detail);
+      return db.accountInvoice({
+        id: input.id,
+        accountedById: ctx.user.id,
+        accountingComment: input.accountingComment,
       });
     }),
 
@@ -1178,6 +1250,72 @@ export const treasuryRouter = router({
           bankReference: input.bankReference,
           attachment: input.attachment,
           comment: input.comment,
+        });
+      } catch (error) {
+        rethrowTreasuryError(error);
+      }
+    }),
+
+
+  submitPaymentReversal: protectedProcedure
+    .input(
+      z.object({
+        batchId: z.number().int().positive(),
+        clientRequestId: z.string().uuid(),
+        cause: z.enum(["no_disbursement", "bank_return"]),
+        items: z
+          .array(
+            z.object({
+              itemId: z.number().int().positive(),
+              reason: z.string().trim().min(5).max(2000),
+            })
+          )
+          .min(1)
+          .max(500),
+        attachment: bankResponseAttachmentSchema,
+      })
+    )
+    .mutation(async ({ ctx, input }) => {
+      await assertTreasuryEnabled();
+      if (!isCentral(ctx.user)) {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "Solo Administración Central puede solicitar la reversión.",
+        });
+      }
+      await assertBatchAccess(ctx.user, input.batchId);
+      try {
+        return await treasury.submitTreasuryPaymentReversal({
+          ...input,
+          actor: ctx.user,
+        });
+      } catch (error) {
+        rethrowTreasuryError(error);
+      }
+    }),
+
+  decidePaymentReversal: protectedProcedure
+    .input(
+      z.object({
+        batchId: z.number().int().positive(),
+        reversalId: z.number().int().positive(),
+        decision: z.enum(["approve", "reject"]),
+        comment: z.string().trim().max(2000).optional(),
+      })
+    )
+    .mutation(async ({ ctx, input }) => {
+      await assertTreasuryEnabled();
+      if (!isAccountant(ctx.user)) {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "Solo Contabilidad puede decidir la reversión.",
+        });
+      }
+      await assertBatchAccess(ctx.user, input.batchId);
+      try {
+        return await treasury.decideTreasuryPaymentReversal({
+          ...input,
+          actor: ctx.user,
         });
       } catch (error) {
         rethrowTreasuryError(error);
