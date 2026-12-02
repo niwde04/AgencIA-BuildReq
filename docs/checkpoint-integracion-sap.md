@@ -104,13 +104,12 @@ Guardado el 1 de diciembre de 2026 en la rama `feat/sap-erp-sync` (worktree `.co
 - **Modo validación.** No marcar «inicio de envío» cuando las escrituras están apagadas.
 - **Indicadores SAP** en las pantallas de Facturas y Tesorería.
 
-## Entorno de la demo (temporal)
+## Entorno de la demo (cerrado)
 
-La prueba en el navegador usó recursos que **no** forman parte del proyecto:
+La prueba en el navegador del 1 de diciembre de 2026 usó estos recursos fuera del proyecto:
 
-- un PostgreSQL 17 embebido en el puerto 54329, en la carpeta temporal de la sesión;
-- la base `erp_sync_test_6278b215be73`;
+- un PostgreSQL 17 embebido en el puerto 54329;
 - la app local en `localhost:3107`, con un usuario contable de prueba y las escrituras apagadas;
-- un `.claude/launch.json` temporal en la raíz del repositorio principal.
+- un `.claude/launch.json` temporal.
 
-Todo eso se puede borrar sin afectar la rama.
+El 2 de diciembre se cerró y se borró todo. Para repetir la prueba basta con `npm run test:erp-sync:db` y un PostgreSQL local.
