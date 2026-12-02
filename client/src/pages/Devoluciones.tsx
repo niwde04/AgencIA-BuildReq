@@ -213,6 +213,7 @@ export default function Devoluciones() {
   const [creditNoteReturnId, setCreditNoteReturnId] = useState<number | null>(
     null
   );
+  const [rejectLinkedReturn, setRejectLinkedReturn] = useState(false);
 
   const userRole = (user as any)?.buildreqRole || "";
   const isAdmin = user?.role === "admin";
@@ -232,6 +233,7 @@ export default function Devoluciones() {
     );
 
   const selectedReturn = detail?.return;
+  const linkedCreditNote = detail?.linkedCreditNote;
   const sourceProject = detail?.sourceProject;
   const destinationProject = (detail as any)?.destinationProject;
   const destinationWarehouse = (detail as any)?.destinationWarehouse;
@@ -319,11 +321,21 @@ export default function Devoluciones() {
     });
   }, [returns, searchTerm]);
 
+  const rejectLinked = trpc.reverseLogistics.updateStatus.useMutation({
+    onSuccess: async () => {
+      setRejectLinkedReturn(false);
+      await Promise.all([utils.reverseLogistics.invalidate(), utils.financialNotes.invalidate()]);
+      toast.success("Solicitud rechazada. Finanzas puede corregir la selección.");
+    },
+    onError: error => toast.error(error.message),
+  });
   const generateCreditNoteMutation =
     trpc.reverseLogistics.generateCreditNote.useMutation({
       onSuccess: result => {
-        toast.success(`Nota de crédito ${result.sapDocumentNumber} preparada en borrador`);
+        toast.success(`Devolución confirmada para la nota ${result.sapDocumentNumber}`);
         void utils.financialNotes.invalidate();
+        void utils.reverseLogistics.noteReturnOptions.invalidate();
+        void utils.inventory.invalidate();
         setCreditNoteReturnId(null);
         void utils.reverseLogistics.list.invalidate();
         if (selectedReturnId) {
@@ -846,7 +858,7 @@ export default function Devoluciones() {
               </div>
               {selectedReturn?.returnType === "devolucion_proveedor" && selectedReturn.status === "pendiente" && selectedReturn.sourceReceiptId && canCreateReturn && returnItems.some(item => !item.sourceReceiptItemId) ? <ReturnReceiptMapping returnId={selectedReturn.id} receiptId={selectedReturn.sourceReceiptId} items={returnItems} /> : null}
               <div className="flex flex-wrap items-center gap-2">
-                {selectedReturn?.sapDocumentNumber ? <Button variant="outline" size="sm" onClick={() => setLocation(`/notas-credito?search=${encodeURIComponent(selectedReturn.sapDocumentNumber!)}`)}>Ver nota de crédito</Button> : null}
+                {linkedCreditNote || selectedReturn?.sapDocumentNumber ? <Button variant="outline" size="sm" onClick={() => setLocation(linkedCreditNote ? `/notas-credito?id=${linkedCreditNote.id}` : `/notas-credito?search=${encodeURIComponent(selectedReturn!.sapDocumentNumber!)}`)}>Ver nota de crédito</Button> : null}
                 {canGenerateCreditNote ? (
                   <Button
                     size="sm"
@@ -855,9 +867,10 @@ export default function Devoluciones() {
                     className="w-fit"
                   >
                     <CreditCard className="mr-2 h-4 w-4" />
-                    Generar nota de crédito
+                    {linkedCreditNote ? "Confirmar devolución de materiales" : "Generar nota de crédito"}
                   </Button>
                 ) : null}
+                {canGenerateCreditNote && linkedCreditNote && <Button size="sm" variant="outline" onClick={() => setRejectLinkedReturn(true)}>Rechazar solicitud</Button>}
                 {canCreateReturnTransfer && selectedReturn ? (
                   <Button
                     size="sm"
@@ -953,7 +966,7 @@ export default function Devoluciones() {
                     label="Nota de crédito"
                     value={
                       selectedReturn.returnType === "devolucion_proveedor"
-                        ? selectedReturn.sapDocumentNumber ||
+                        ? linkedCreditNote?.documentNumber || selectedReturn.sapDocumentNumber ||
                           "Pendiente de generar"
                         : selectedReturn.sapDocumentNumber || "-"
                     }
@@ -1131,11 +1144,11 @@ export default function Devoluciones() {
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Generar nota de crédito</AlertDialogTitle>
+            <AlertDialogTitle>{linkedCreditNote ? "Confirmar devolución de materiales" : "Generar nota de crédito"}</AlertDialogTitle>
             <AlertDialogDescription>
-              Esta acción descontará del inventario del proyecto los ítems de la
+              {linkedCreditNote ? `Se descontarán del inventario los artículos de ${selectedReturn?.returnNumber} y se confirmará su vínculo con ${linkedCreditNote.documentNumber}. Finanzas continuará con esa misma nota.` : <>Esta acción descontará del inventario del proyecto los ítems de la
               devolución y marcará el documento como aprobado con número de nota
-              de crédito en borrador para completar sus datos fiscales. No se puede repetir para la misma devolución.
+              de crédito en borrador para completar sus datos fiscales.</>}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -1153,9 +1166,24 @@ export default function Devoluciones() {
               }}
             >
               {generateCreditNoteMutation.isPending
-                ? "Generando..."
-                : "Generar nota"}
+                ? "Procesando…"
+                : linkedCreditNote ? "Confirmar devolución" : "Generar nota"}
             </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      <AlertDialog open={rejectLinkedReturn} onOpenChange={setRejectLinkedReturn}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Rechazar solicitud de devolución</AlertDialogTitle>
+            <AlertDialogDescription>Se liberarán los renglones reservados de {selectedReturn?.returnNumber}. Finanzas podrá volver a seleccionarlos en {linkedCreditNote?.documentNumber}.</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={rejectLinked.isPending}>Conservar solicitud</AlertDialogCancel>
+            <AlertDialogAction disabled={rejectLinked.isPending || !selectedReturnId} onClick={event => {
+              event.preventDefault();
+              if (selectedReturnId) rejectLinked.mutate({id: selectedReturnId, status: "rechazada"});
+            }}>Rechazar solicitud</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

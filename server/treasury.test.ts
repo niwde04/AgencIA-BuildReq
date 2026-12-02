@@ -30,6 +30,27 @@ import {
 } from "./treasury";
 
 describe("treasury batch payment registration date", () => {
+  it("keeps a credit settlement separate from bank payments and cash rounding", () => {
+    const covered = buildTreasuryMoneySummary({
+      currency: "HNL", invoiceNetPayable: 100, supplierCreditApplied: 100,
+      cashAfterSupplierCredit: 0, paidAmount: 0
+    });
+    expect(covered).toMatchObject({paymentStatus:"pagada",paidAmount:0,availableAmount:0,supplierCreditApplied:100});
+    const mixed = buildTreasuryMoneySummary({
+      currency:"HNL",invoiceNetPayable:100,supplierCreditApplied:25.0051,
+      cashAfterSupplierCredit:74.99,paidAmount:20,reservedAmount:5
+    });
+    expect(mixed).toMatchObject({paymentStatus:"parcialmente_pagada",paidAmount:20,availableAmount:49.99});
+  });
+
+  it("settles an origin fully covered by its posted fiscal credit", () => {
+    const invoice = { currency: "HNL" as const, invoiceNetPayable: 0, paidAmount: 0 };
+    expect(buildTreasuryMoneySummary({ ...invoice, fiscalCreditTotal: 100 })).toMatchObject({
+      paymentStatus: "pagada", paidAmount: 0, availableAmount: 0,
+    });
+    expect(buildTreasuryMoneySummary(invoice).paymentStatus).toBe("sin_pago");
+  });
+
   it("returns the latest registered payment date in the batch", () => {
     const result = getTreasuryBatchPaymentRegistrationDate([
       { bankPaidDate: "2026-08-02" },

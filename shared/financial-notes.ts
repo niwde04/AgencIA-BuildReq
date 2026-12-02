@@ -96,11 +96,47 @@ export const noteFiscalSchema = z.object({
 });
 export const noteDraftSchema = noteFiscalSchema.extend({
   type: z.enum(NOTE_TYPES),
+  returnCredit: z.boolean().optional(),
   lines: z.array(noteLineInputSchema).min(1).max(200),
   allocations: z.array(noteAllocationInputSchema).min(1).max(100),
 });
 export type NoteDraftInput = z.infer<typeof noteDraftSchema>;
 export type NoteFiscalInput = z.infer<typeof noteFiscalSchema>;
+
+export function canRequestSupplierRefund(user: NoteUser | null | undefined) {
+  return (
+    !!user &&
+    (user.role === "admin" || user.buildreqRole === "administracion_central")
+  );
+}
+
+const bankAmountPattern = /^\d{1,12}(\.\d{1,2})?$/;
+
+/** Bank numeric(14,2) can gain an integer digit when a numeric(14,4) note rounds up. */
+export function supplierRefundUnits(amount: string) {
+  if (!bankAmountPattern.test(amount)) throw new Error("El depósito debe expresarse en centavos");
+  const [whole,fraction=""] = amount.split(".");
+  return BigInt(whole + fraction.padEnd(2, "0")) * BigInt(100);
+}
+
+export const supplierRefundSchema = z.object({
+  noteId: z.number().int().positive(),
+  bankAmount: z
+    .string()
+    .regex(bankAmountPattern, "El depósito debe expresarse en centavos"),
+  receivedDate: z.string().date(),
+  reference: z.string().trim().min(1).max(200),
+  attachmentId: z.number().int().positive(),
+  settleRounding: z.boolean().optional(),
+  requestKey: z.string().uuid(),
+});
+
+export const supplierCreditApplicationSchema = z.object({
+  noteId: z.number().int().positive(),
+  invoiceId: z.number().int().positive(),
+  amount: noteMoneySchema,
+  requestKey: z.string().uuid(),
+});
 
 export function assertNoteAllocationTotals(
   type: FinancialNoteType,

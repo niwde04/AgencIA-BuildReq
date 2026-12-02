@@ -2,6 +2,7 @@ import { canReadRetentionDocuments } from "@shared/retention-documents";
 import { InvoiceAccountingQueue } from "@/components/InvoiceAccountingQueue";
 import { useEffect, useMemo, useState } from "react";
 import { useLocation, useSearch } from "wouter";
+import { SupplierRefundDialog } from "@/components/SupplierCreditActions";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { DataPagination } from "@/components/DataPagination";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
@@ -952,6 +953,7 @@ function BatchFormDialog({
                           <div className="font-medium">
                             {row.invoice.invoiceDocumentNumber}
                           </div>
+                        {Number(row.availableSupplierCredit)>0 && <a href={`/facturas?editar=${row.invoice.id}`} target="_blank" rel="noreferrer" className="text-xs font-medium text-primary underline">Saldo a favor disponible {formatMoney(row.availableSupplierCredit,currency)} · Ver factura</a>}
                         </TableCell>
                         <TableCell className="whitespace-normal">
                           {row.invoice.invoiceNumber || "Sin número fiscal"}
@@ -1002,6 +1004,7 @@ function BatchFormDialog({
                         </TableCell>
                         <TableCell className="text-right font-medium tabular-nums">
                           {formatMoney(row.money.invoiceNetPayable, currency)}
+                          {row.money.supplierCreditApplied > 0 && <div className="text-xs text-muted-foreground">Crédito aplicado {formatMoney(row.money.supplierCreditApplied, currency)}</div>}
                         </TableCell>
                         <TableCell className="text-right tabular-nums">
                           {formatMoney(
@@ -2086,7 +2089,7 @@ function BatchDetailDialog({
 
   function pendingInvoiceBalance(item: any) {
     const invoiceTotal = roundTreasuryMoney(
-      Number(item.invoiceNetPayable ?? 0)
+      Number(item.cashAfterSupplierCredit ?? item.invoiceNetPayable ?? 0)
     );
     const previousPaid = roundTreasuryMoney(
       Number(item.previousPaidAmount ?? 0)
@@ -2805,6 +2808,7 @@ function BatchDetailDialog({
                           item.appliedAdvanceAmount,
                           detail.batch.currency
                         )}
+                      {Number(item.supplierCreditApplied) > 0 && <div className="text-xs text-muted-foreground">Crédito aplicado {formatMoney(item.supplierCreditApplied, detail.batch.currency)}</div>}
                       </TableCell>
                       <TableCell className="text-right tabular-nums">
                         {formatMoney(
@@ -4181,6 +4185,7 @@ export default function Tesoreria() {
               : "Lotes, abonos parciales, banco y contabilización."}
           </p>
         </div>
+        <SupplierRefundDialog />
         {settingsQuery.data.permissions.canCreate && (
           <div className="flex flex-wrap gap-2">
             <Button

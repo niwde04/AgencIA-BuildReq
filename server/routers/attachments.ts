@@ -68,6 +68,7 @@ const attachmentCategorySchema = z.enum([
   "comprobante_entrega",
   "foto_material",
   "documento_proveedor",
+  "supplier_refund",
   "otro",
 ]);
 
@@ -983,7 +984,14 @@ export const attachmentsRouter = router({
         });
       }
 
-      if (input.billingSupport) {
+      if (input.category === "supplier_refund") {
+        if (input.entityType !== "financial_note" || input.billingSupport ||
+          (ctx.user.role !== "admin" && ctx.user.buildreqRole !== "administracion_central"))
+          throw new TRPCError({code:"FORBIDDEN", message:"Solo Administración Central puede adjuntar el soporte del reembolso."});
+        const { note } = await getFinancialNote(input.entityId,ctx.user);
+        if (!note.supplierCreditEnabled || note.status !== "registrada")
+          throw new TRPCError({code:"BAD_REQUEST", message:"Seleccione una nota contabilizada con crédito de proveedor."});
+      } else if (input.billingSupport) {
         if (
           input.entityType !== "purchase_order" ||
           (input.category !== undefined && input.category !== "otro")

@@ -19438,7 +19438,12 @@ export async function getReverseLogisticById(id: number) {
       desc(receipts.createdAt)
     );
 
-  return { ...rows[0], items, linkedTransfers };
+  const noteResult = rows[0].return.returnType === "devolucion_proveedor"
+    ? await db.execute(sql`select n.id,n."documentNumber" from "financialNotes" n
+        where n."sourceReturnId"=${id} or n.id=(select "noteId" from "supplierNoteReturnLinks" where "returnId"=${id}) limit 1`)
+    : undefined;
+  const linkedCreditNote = (noteResult?.rows[0] as {id:number;documentNumber:string} | undefined) ?? null;
+  return { ...rows[0], items, linkedTransfers, linkedCreditNote };
 }
 
 export async function createCentralWarehouseTransferFromReverseLogistic(
@@ -19658,6 +19663,11 @@ export async function updateReverseLogisticStatus(
   const db = await getDb();
   if (!db) throw new Error("DB not available");
 
+  const { setSupplierReturnStatus } = await import("./supplierNoteReturns");
+  if (await db.transaction(tx => setSupplierReturnStatus(tx, id, status, processedById))) {
+    return { success: true };
+  }
+
   const detail =
     status === "recibida" ? await getReverseLogisticById(id) : undefined;
   if (
@@ -19713,6 +19723,7 @@ export async function generateSupplierReturnCreditNote(
       );
       return {
         success: true,
+        alreadyProcessed: true,
         status: source.status,
         sapDocumentNumber: source.sapDocumentNumber,
         noteId: note?.id as number | undefined,
@@ -19734,11 +19745,19 @@ export async function generateSupplierReturnCreditNote(
       throw new Error(
         "Seleccione el renglón de recepción de cada material antes de generar la nota",
       );
-    const note = await createSupplierReturnNote(tx, id, processedById);
-    // The source invoice is locked by createSupplierReturnNote, serializing other returns from this receipt.
+    const { adoptRequestedReturnNote } = await import("./supplierNoteReturns");
+    const note = (await adoptRequestedReturnNote(tx, id, processedById)) ??
+      (await createSupplierReturnNote(tx, id, processedById));
+    // Both paths hold the invoice lock before checking previously processed or reserved quantities.
     const exceeded = await noteRows(
       tx,
-      sql`select r."sourceReceiptItemId" from "reverseLogisticsItems" r join "reverseLogistics" parent on parent.id=r."reverseLogisticId" join "invoiceItems" i on i."receiptItemId"=r."sourceReceiptItemId" where parent."sourceReceiptId"=${source.sourceReceiptId} and parent."returnType"='devolucion_proveedor' and (parent.id=${id} or parent.status='aprobada') group by r."sourceReceiptItemId",i.quantity having sum(r.quantity)>i.quantity`,
+      sql`select r."sourceReceiptItemId" from "reverseLogisticsItems" r
+        join "reverseLogistics" parent on parent.id=r."reverseLogisticId"
+        join "invoiceItems" i on i."receiptItemId"=r."sourceReceiptItemId"
+        where parent."sourceReceiptId"=${source.sourceReceiptId} and parent."returnType"='devolucion_proveedor'
+        and (parent.id=${id} or parent.status='aprobada' or parent."sapDocumentNumber" is not null
+          or (parent.status='pendiente' and exists(select 1 from "supplierNoteReturnLinks" l where l."returnId"=parent.id)))
+        group by r."sourceReceiptItemId",i.quantity having sum(r.quantity)>i.quantity`,
     );
     if (exceeded.length)
       throw new Error(
@@ -19779,9 +19798,14 @@ export async function generateSupplierReturnCreditNote(
         updatedAt: new Date(),
       })
       .where(eq(reverseLogistics.id, id));
+    await tx.execute(sql`insert into notifications ("userId",title,message,type,"relatedEntityType","relatedEntityId")
+      select recipients.id,'Devolución confirmada',${`Bodega confirmó ${source.returnNumber} para la nota ${note.documentNumber}.`},
+        'devolucion','reverse_logistic',${id}
+      from (select ${source.createdById}::int id union select "requestedById" from "supplierNoteReturnLinks" where "returnId"=${id}) recipients`);
     return {
       success: true,
       status: "aprobada" as const,
+      alreadyProcessed: false,
       sapDocumentNumber: note.documentNumber,
       noteId: note.id,
     };

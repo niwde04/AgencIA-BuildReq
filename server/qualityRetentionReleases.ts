@@ -124,7 +124,7 @@ async function getOrdinaryInvoicePaymentMap(
       netPayable,
       settledAmount,
       isPaid:
-        settledAmount + 0.0001 >= netPayable &&
+        settledAmount + 0.0001 >= (settlement?.appliedSupplierCredit ? settlement.cashAfterSupplierCredit : netPayable) &&
         !fundingBlocked.has(invoice.purchaseOrderId) &&
         !incompleteIds.has(invoice.id),
     });

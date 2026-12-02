@@ -1,4 +1,6 @@
 import { sql } from "drizzle-orm";
+import { appliedSupplierCreditSql } from "./invoiceMoney";
+import { decimalToMinorUnits } from "../shared/money";
 import { queryRows } from "./contractualAdvances";
 import {
   assertInvoiceSettlementOriginals,
@@ -15,20 +17,44 @@ export async function getInvoiceSettlementMap(
   invoiceIds: number[]
 ) {
   const ids = Array.from(new Set(invoiceIds));
-  const result = new Map<number, InvoiceSettlement>();
+  const result = new Map<
+    number,
+    InvoiceSettlement & {
+      fiscalCreditTotal: number;
+      appliedSupplierCredit: number;
+      cashAfterSupplierCredit: number;
+    }
+  >();
   if (!ids.length) return result;
   const rows = await queryRows<any>(
     executor,
     sql`
     select i.id,i.total,i."retentionTotal",i."otherRetentionTotal",i."documentDiscountTotal",
-      i."creditNoteTotal",i."debitNoteTotal",i."netPayable",coalesce(p.version,'legacy') as policy
+      i."creditNoteTotal",i."debitNoteTotal",i."netPayable",
+      ${appliedSupplierCreditSql(sql`i.id`)} as "appliedSupplierCredit",coalesce(p.version,'legacy') as policy
     from invoices i left join "invoiceSettlementPolicies" p on p."invoiceId"=i.id
     where i.id in (${sql.join(
       ids.map(id => sql`${id}`),
       sql`, `
     )})`
   );
-  for (const row of rows) result.set(row.id, calculateInvoiceSettlement(row));
+  for (const row of rows) {
+    const settlement = calculateInvoiceSettlement(row);
+    const base =
+      settlement.policy === DOCUMENT_CENTS_POLICY
+        ? settlement.amount
+        : row.netPayable;
+    const remainingUnits =
+      decimalToMinorUnits(base, 4) -
+      decimalToMinorUnits(row.appliedSupplierCredit, 4);
+    result.set(row.id, {
+      ...settlement,
+      fiscalCreditTotal: Number(row.creditNoteTotal ?? 0),
+      appliedSupplierCredit: Number(row.appliedSupplierCredit),
+      cashAfterSupplierCredit:
+        decimalToMinorUnits(remainingUnits / 10000, 2) / 100,
+    });
+  }
   return result;
 }
 
@@ -66,6 +92,7 @@ export async function enrollNewInvoiceSettlement(
 const historySql = sql`(
   exists(select 1 from "treasuryPaymentItems" t where t."invoiceId"=i.id)
   or exists(select 1 from "purchaseOrderAdvanceApplications" a where a."invoiceId"=i.id)
+  or exists(select 1 from "supplierCreditMovements" m where m."invoiceId"=i.id)
 )`;
 
 export async function inspectInvoiceSettlementActivation(executor: any) {

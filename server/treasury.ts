@@ -1,6 +1,7 @@
 import { getInvoiceAdvanceReconciliationMap, getInvoiceContractualAmortizationMap, lockAdvanceOrder } from "./contractualAdvances";
 import { loadTreasuryPaymentCostMatrixEntries } from "./treasuryPaymentCostLevels";
-import { invoiceCommittedMoneySql, invoiceSettlementNetSql } from "./invoiceMoney";
+import { supplierCreditAvailableSql } from "./supplierCredits";
+import { invoiceCommittedMoneySql, invoiceCashAfterSupplierCreditSql } from "./invoiceMoney";
 import { getInvoiceSettlementMap } from "./invoiceSettlement";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -524,6 +525,7 @@ const BANK_EXPORT_HEADERS = {
   invoiceNetPayable: "TOTAL_FACTURA",
   appliedAdvanceAmount: "ANTICIPO_APLICADO",
   previousPaidAmount: "PAGADO_ANTERIOR",
+  supplierCreditApplied: "SALDO_A_FAVOR_APLICADO",
   availableBefore: "SALDO_ANTES_ABONO",
   approvedAmount: "ABONO_APROBADO",
   requestedPaymentDate: "FECHA_SOLICITADA",
@@ -680,7 +682,7 @@ async function assertTreasuryInvoiceBalances(tx: any, ids: number[]) {
   const result = await tx.execute(sql`
     select document, currency, payable, committed from (
       select i."invoiceDocumentNumber" as document, i.currency,
-        ${invoiceSettlementNetSql(sql`i.id`, sql`i."netPayable"`)} as payable,
+        ${invoiceCashAfterSupplierCreditSql(sql`i.id`, sql`i."netPayable"`)} as payable,
         ${invoiceCommittedMoneySql(sql`i.id`)} as committed
       from invoices i where i.id = any(${sql.param(ids)}::int[])
     ) balance where balance.payable < balance.committed limit 1
@@ -777,6 +779,9 @@ async function getInvoiceFinancialMap(
         currency: invoice.currency,
         invoiceNetPayable:
           settlementByInvoice.get(invoice.id)?.amount ?? invoice.netPayable,
+        fiscalCreditTotal: settlementByInvoice.get(invoice.id)?.fiscalCreditTotal,
+        cashAfterSupplierCredit: settlementByInvoice.get(invoice.id)?.cashAfterSupplierCredit,
+        supplierCreditApplied: settlementByInvoice.get(invoice.id)?.appliedSupplierCredit,
         paidAmount,
         reservedAmount,
         appliedAdvanceAmount: appliedAdvanceByInvoice.get(invoice.id) ?? 0,
@@ -930,7 +935,8 @@ export async function listTreasuryInvoiceReportPage(input: {
     const treasuryPaymentStatus = getTreasuryPaymentStatus(
       settlementByInvoice.get(invoice.invoiceId)?.amount ??
         Number(invoice.netPayable ?? 0),
-      paidAmount + (appliedAdvanceByInvoice.get(invoice.invoiceId) ?? 0)
+      paidAmount + (appliedAdvanceByInvoice.get(invoice.invoiceId) ?? 0),
+      settlementByInvoice.get(invoice.invoiceId)
     );
     const paymentStatus =
       treasuryPaymentStatus === "pagada"
@@ -1251,6 +1257,8 @@ export async function listTreasuryApprovers() {
 }
 
 export async function listEligibleTreasuryInvoices(filters?: {
+  suggestSupplierCredits?: boolean;
+  creditProjectIds?: number[];
   projectId?: number;
   projectIds?: number[];
   currency?: PurchaseCurrency;
@@ -1302,8 +1310,25 @@ export async function listEligibleTreasuryInvoices(filters?: {
     rows.map(row => row.purchaseOrder.id)
   );
   const reconciliation = await getInvoiceAdvanceReconciliationMap(db, rows.map(row => row.invoice.id));
+  const suggestions = new Map<number,string>();
+  if (filters?.suggestSupplierCredits && rows.length) {
+    const projectIds = filters.creditProjectIds;
+    const scoped = projectIds === undefined ? sql`true` : sql`n."projectId" = any(${sql.param(projectIds)}::int[])`;
+    const credits = await db.execute(sql`
+      with balances as materialized (
+        select n."supplierId",n.currency,n."sourceInvoiceId",
+          ${supplierCreditAvailableSql(sql`n.id`,sql`n.total`,sql`n."originAppliedAmount"`)} as available
+        from "financialNotes" n where n."supplierCreditEnabled" and n.status='registrada'
+          and n."deletedAt" is null and ${scoped}
+          and n."supplierId" = any(${sql.param(Array.from(new Set(rows.map(r => r.supplier.id))))}::int[])
+      )
+      select i.id,sum(b.available)::text amount from invoices i join balances b
+        on b."supplierId"=i."supplierId" and b.currency=i.currency and b."sourceInvoiceId"<>i.id
+      where i.id = any(${sql.param(rows.map(r => r.invoice.id))}::int[]) and b.available>0 group by i.id`);
+    for (const row of credits.rows) suggestions.set(Number(row.id),String(row.amount));
+  }
   return rows
-    .map(row => ({ ...row, money: financials.get(row.invoice.id)! }))
+    .map(row => ({ ...row, money: financials.get(row.invoice.id)!, availableSupplierCredit: suggestions.get(row.invoice.id) ?? "0" }))
     .filter(
       row =>
         !blockedPurchaseOrders.has(row.purchaseOrder.id) && !reconciliation.has(row.invoice.id) &&
@@ -2260,6 +2285,8 @@ async function getTreasuryDraftSourceSnapshots(
       documentNumber: row.invoice.invoiceDocumentNumber,
       referenceNumber: row.invoice.invoiceNumber,
       targetAmount: row.money.invoiceNetPayable,
+      supplierCreditApplied: row.money.supplierCreditApplied ?? 0,
+      cashAfterSupplierCredit: row.money.cashAfterSupplierCredit,
       previousPaidAmount: row.money.paidAmount,
       appliedAdvanceAmount: row.money.appliedAdvanceAmount,
       contractualAmortizationAmount: row.money.contractualAmortizationAmount ?? 0,
@@ -2345,6 +2372,8 @@ function buildTreasuryItemValues(
     invoiceNumber: row.referenceNumber,
     currency: row.currency,
     invoiceNetPayable: row.targetAmount,
+    supplierCreditApplied: Number(row.supplierCreditApplied ?? 0).toFixed(4),
+    cashAfterSupplierCredit: row.cashAfterSupplierCredit == null ? null : toMoneyString(row.cashAfterSupplierCredit),
     previousPaidAmount: toMoneyString(row.previousPaidAmount),
     appliedAdvanceAmount: toMoneyString(row.appliedAdvanceAmount),
     contractualAmortizationAmount: toMoneyString(row.contractualAmortizationAmount ?? 0),
@@ -2954,6 +2983,8 @@ export async function consolidateTreasuryBatchesForApproval(input: {
           invoiceNetPayable: item.invoiceNetPayable,
           previousPaidAmount: item.previousPaidAmount,
           appliedAdvanceAmount: item.appliedAdvanceAmount,
+          supplierCreditApplied: item.supplierCreditApplied,
+          cashAfterSupplierCredit: item.cashAfterSupplierCredit,
           contractualAmortizationAmount: item.contractualAmortizationAmount,
           requestedAmount: item.requestedAmount,
           approvedAmount: routing.approvalBypassed
@@ -3396,8 +3427,9 @@ function buildBankWorkbook(
       [headers.previousPaidAmount]: roundTreasuryMoney(
         Number(item.previousPaidAmount)
       ),
+      [headers.supplierCreditApplied]: Number(item.supplierCreditApplied ?? 0),
       [headers.availableBefore]: roundTreasuryMoney(
-        Number(item.invoiceNetPayable) -
+        Number(item.cashAfterSupplierCredit ?? item.invoiceNetPayable) -
           Number(item.appliedAdvanceAmount ?? 0) -
           Number(item.previousPaidAmount)
       ),

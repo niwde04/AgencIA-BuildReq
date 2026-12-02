@@ -13,6 +13,20 @@ Implementado el 22 de septiembre de 2026. Las rutas son `/notas-credito`, `/nota
 - Los conceptos sin uso se eliminan; los utilizados se desactivan, incluidos los de retención. Si se elimina un concepto automático sin uso, se recrea por su identificador de retención cuando vuelva a necesitarse. La generación automática respeta la desactivación para selección manual, pero sigue documentando retenciones vigentes de la factura.
 - Los borradores manuales se eliminan lógicamente; documentos contabilizados se anulan con motivo. Ninguna operación reutiliza un consecutivo.
 
+## Devoluciones con saldo a favor
+
+En Finanzas, seleccione la factura de origen y el concepto **NC-C01 — Devolución de materiales**. Use **Seleccionar materiales devueltos** para indicar los renglones de la recepción y las cantidades físicas. Bodega Central confirma la salida en Logística Inversa. Si existe una nota manual en revisión, Contabilidad puede devolverla para completar la misma nota con sus soportes y consecutivo. La comparación conserva el prorrateo de la recepción y las cifras del documento fiscal. Una diferencia requiere motivo, soporte y aceptación de Contabilidad.
+
+Al contabilizar, se confirma el importe disponible en la factura original. El exceso queda disponible en la nota. Una factura pagada deja el total a favor. En otra factura contabilizada, **Aplicar crédito** permite confirmar una aplicación parcial o total del mismo proveedor y moneda, incluso entre proyectos accesibles. Tesorería muestra esa compensación y calcula el pago bancario restante. El filtro **Con saldo a favor** y los movimientos de la nota permiten conciliar el crédito.
+
+En **Tesorería → Reembolsos de proveedores**, Administración Central adjunta el soporte del depósito y registra fecha, referencia e importe. El registro reserva el crédito. Contabilidad confirma el ingreso o rechaza la solicitud con un motivo. Para una liquidación total en centavos, el formulario permite registrar la diferencia frente al saldo exacto de cuatro decimales. Las reversiones se registran con motivo e historial.
+
+### Publicación y comprobación
+
+Antes de servir esta versión, ejecutar `pnpm db:migrate-supplier-credits` con la conexión del entorno de destino, después de las migraciones de notas, Tesorería y liquidación de facturas. La migración es aditiva y repetible. Verificar las consultas de Notas, Facturas y Tesorería y un recorrido con datos de prueba antes de habilitar el uso operativo. Las notas históricas ya contabilizadas conservan sus reglas. El despliegue no convierte automáticamente borradores ni contabiliza movimientos reales.
+
+Si ya existen créditos aplicados, reembolsos o reservas, el código anterior no interpreta esos saldos. Ante una incidencia, detener las nuevas operaciones afectadas y corregir hacia adelante antes de reanudar pagos. Conciliar por nota el total fiscal con lo cubierto en origen, aplicaciones posteriores, reembolsos, reservas y disponible.
+
 ## Integridad financiera
 
 `invoices.netPayable` incorpora `creditNoteTotal` y `debitNoteTotal`: total original menos retenciones y descuentos, menos NC ordinarias contabilizadas, más ND contabilizadas. La base e ISV originales permanecen intactos. Los pagos, reservas activas y anticipos aplicados se descuentan al calcular disponibilidad.

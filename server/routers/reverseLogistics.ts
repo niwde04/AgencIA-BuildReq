@@ -2,6 +2,18 @@ import { z } from "zod";
 import { protectedProcedure, router } from "../_core/trpc";
 import * as db from "../db";
 import { TRPCError } from "@trpc/server";
+import { canAccessProject } from "../projectAccess";
+import { canReadFinancialNotes } from "../../shared/financial-notes";
+import {
+  approveNoteReturnDifference,
+  cancelNoteReturn,
+  documentNoteReturnDifference,
+  noteReturnDifferenceInput,
+  noteReturnOptions,
+  noteReturnOptionsInput,
+  noteReturnRequestInput,
+  requestNoteReturn,
+} from "../supplierNoteReturns";
 
 const returnItemSchema = z.object({
   sourceWarehouseExitItemId: z.number().optional(),
@@ -16,6 +28,25 @@ const returnItemSchema = z.object({
 });
 
 export const reverseLogisticsRouter = router({
+  noteReturnOptions: protectedProcedure
+    .input(noteReturnOptionsInput)
+    .query(({ ctx, input }) => noteReturnOptions(input, ctx.user)),
+  requestNoteReturn: protectedProcedure
+    .input(noteReturnRequestInput)
+    .mutation(({ ctx, input }) => requestNoteReturn(input, ctx.user)),
+  approveNoteReturnDifference: protectedProcedure
+    .input(z.object({ noteId: z.number().int().positive() }))
+    .mutation(({ ctx, input }) =>
+      approveNoteReturnDifference(input.noteId, ctx.user)
+    ),
+  documentNoteReturnDifference: protectedProcedure
+    .input(noteReturnDifferenceInput)
+    .mutation(({ ctx, input }) =>
+      documentNoteReturnDifference(input, ctx.user)
+    ),
+  cancelNoteReturn: protectedProcedure
+    .input(z.object({ noteId: z.number().int().positive() }))
+    .mutation(({ ctx, input }) => cancelNoteReturn(input.noteId, ctx.user)),
   mapReceiptItems: protectedProcedure
     .input(
       z.object({
@@ -53,15 +84,21 @@ export const reverseLogisticsRouter = router({
 
   getById: protectedProcedure
     .input(z.object({ id: z.number() }))
-    .query(async ({ input }) => {
+    .query(async ({ ctx, input }) => {
       const result = await db.getReverseLogisticById(input.id);
-      if (!result) {
+      if (
+        !result ||
+        (!canAccessProject(ctx.user, result.return.sourceProjectId) &&
+          !canAccessProject(ctx.user, result.return.destinationProjectId))
+      ) {
         throw new TRPCError({
           code: "NOT_FOUND",
           message: "Devolución no encontrada",
         });
       }
-      return result;
+      return canReadFinancialNotes(ctx.user)
+        ? result
+        : { ...result, linkedCreditNote: null };
     }),
 
   create: protectedProcedure
@@ -352,25 +389,18 @@ export const reverseLogisticsRouter = router({
       }
 
       try {
-        const result = await db.generateSupplierReturnCreditNote(
-          input.id,
-          ctx.user.id
-        );
-
         const returnRecord = await db.getReverseLogisticById(input.id);
-        if (returnRecord) {
-          await db.createNotification({
-            userId: returnRecord.return.createdById,
-            title: "Nota de crédito generada",
-            message: `Se generó la nota de crédito ${result.sapDocumentNumber} para la devolución ${returnRecord.return.returnNumber}.`,
-            type: "devolucion",
-            relatedEntityType: "reverse_logistic",
-            relatedEntityId: input.id,
+        if (
+          !returnRecord ||
+          !canAccessProject(ctx.user, returnRecord.return.sourceProjectId)
+        )
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "La devolución no pertenece a sus proyectos",
           });
-        }
-
-        return result;
+        return await db.generateSupplierReturnCreditNote(input.id, ctx.user.id);
       } catch (error) {
+        if (error instanceof TRPCError) throw error;
         throw new TRPCError({
           code: "BAD_REQUEST",
           message:
@@ -451,6 +481,15 @@ export const reverseLogisticsRouter = router({
         });
       }
 
+      const returnRecord = await db.getReverseLogisticById(input.id);
+      if (
+        !returnRecord ||
+        !canAccessProject(ctx.user, returnRecord.return.sourceProjectId)
+      )
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "La devolución no pertenece a sus proyectos",
+        });
       const result = await db.updateReverseLogisticStatus(
         input.id,
         input.status,
@@ -458,7 +497,6 @@ export const reverseLogisticsRouter = router({
       );
 
       // Notify the creator
-      const returnRecord = await db.getReverseLogisticById(input.id);
       if (returnRecord) {
         const statusLabels: Record<string, string> = {
           pendiente: "Pendiente",

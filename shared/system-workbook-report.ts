@@ -95,6 +95,7 @@ export const TREASURY_INVOICE_SUMMARY_HEADERS = [
   "Fecha de pago",
   "Referencia de pago",
   "Monto pagado",
+  "Saldo a favor aplicado",
   "Proyecto",
   "Código proveedor",
   "Rtn",
@@ -270,6 +271,7 @@ export function buildTreasuryInvoiceSummaryPayload(
         "Fecha de pago": null,
         "Referencia de pago": "",
         "Monto pagado": 0,
+        "Saldo a favor aplicado": 0,
         Proyecto: [invoice.projectCode, invoice.projectName]
           .filter(Boolean)
           .join(" - "),

@@ -2,12 +2,16 @@ import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { protectedProcedure, router } from "../_core/trpc";
 import * as notes from "../financialNotes";
+import * as credits from "../supplierCredits";
 import {
   NOTE_STATUSES,
   NOTE_TYPES,
   canManageNoteConcepts,
   canReadFinancialNotes,
   noteDraftSchema,
+  noteMoneySchema,
+  supplierCreditApplicationSchema,
+  supplierRefundSchema,
 } from "../../shared/financial-notes";
 
 const idSchema = z.object({ id: z.number().int().positive() });
@@ -49,7 +53,7 @@ async function execute<T>(fn: () => Promise<T>): Promise<T> {
         message:
           "El registro está relacionado con otros documentos; utilice desactivar o anular",
       });
-    if ((cause as any)?.code === "40001" || (cause as any)?.code === "40P01")
+    if (["40001", "40P01", "55P03"].includes((cause as any)?.code))
       throw new TRPCError({
         code: "CONFLICT",
         message:
@@ -121,6 +125,7 @@ export const financialNotesRouter = router({
         projectId: z.number().int().positive().optional(),
         supplierId: z.number().int().positive().optional(),
         invoiceId: z.number().int().positive().optional(),
+        hasSupplierCredit: z.boolean().optional(),
         dateFrom: z
           .string()
           .regex(/^\d{4}-\d{2}-\d{2}$/)
@@ -169,14 +174,20 @@ export const financialNotesRouter = router({
       )
     ),
   account: protectedProcedure
-    .input(idSchema.extend({ comment: z.string().trim().max(2000).optional() }))
+    .input(
+      idSchema.extend({
+        comment: z.string().trim().max(2000).optional(),
+        expectedOriginApplied: noteMoneySchema.optional(),
+      })
+    )
     .mutation(({ ctx, input }) =>
       execute(() =>
         notes.transitionFinancialNote(
           input.id,
           "account",
           input.comment,
-          ctx.user
+          ctx.user,
+          input.expectedOriginApplied
         )
       )
     ),
@@ -205,6 +216,57 @@ export const financialNotesRouter = router({
       execute(() =>
         notes.transitionFinancialNote(input.id, "remove", undefined, ctx.user)
       )
+    ),
+  supplierCreditDetail: protectedProcedure
+    .input(idSchema)
+    .query(({ ctx, input }) =>
+      execute(() => credits.supplierCreditDetail(input.id, ctx.user))
+    ),
+  availableSupplierCredits: protectedProcedure
+    .input(
+      pageSchema.extend({
+        invoiceId: z.number().int().positive().optional(),
+        pendingRefunds: z.boolean().optional(),
+      })
+    )
+    .query(({ ctx, input }) =>
+      execute(() => credits.availableSupplierCredits(input, ctx.user))
+    ),
+  supplierCreditTargets: protectedProcedure
+    .input(pageSchema.extend({ noteId: z.number().int().positive() }))
+    .query(({ ctx, input }) =>
+      execute(() => credits.supplierCreditTargets(input, ctx.user))
+    ),
+  applySupplierCredit: protectedProcedure
+    .input(supplierCreditApplicationSchema)
+    .mutation(({ ctx, input }) =>
+      execute(() => credits.applySupplierCredit(input, ctx.user))
+    ),
+  requestSupplierRefund: protectedProcedure
+    .input(supplierRefundSchema)
+    .mutation(({ ctx, input }) =>
+      execute(() => credits.requestSupplierRefund(input, ctx.user))
+    ),
+  decideSupplierRefund: protectedProcedure
+    .input(
+      z.object({
+        movementId: z.number().int().positive(),
+        decision: z.enum(["confirm", "reject"]),
+        reason: z.string().trim().max(2000).optional(),
+      })
+    )
+    .mutation(({ ctx, input }) =>
+      execute(() => credits.decideSupplierRefund(input, ctx.user))
+    ),
+  reverseSupplierCreditMovement: protectedProcedure
+    .input(
+      z.object({
+        movementId: z.number().int().positive(),
+        reason: z.string().trim().min(5).max(2000),
+      })
+    )
+    .mutation(({ ctx, input }) =>
+      execute(() => credits.reverseSupplierCreditMovement(input, ctx.user))
     ),
   lookupFiscalRange: protectedProcedure
     .input(

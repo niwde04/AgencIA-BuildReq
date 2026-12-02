@@ -8,6 +8,7 @@ import {
   FiscalDocumentDialogContent,
   FiscalDocumentInput,
 } from "@/components/FiscalDocument";
+import { InvoiceSupplierCredits } from "@/components/SupplierCreditActions";
 import { InvoiceFinancialNotes } from "@/components/InvoiceFinancialNotes";
 import { trpc } from "@/lib/trpc";
 import { DataPagination } from "@/components/DataPagination";
@@ -2581,6 +2582,8 @@ export default function Facturas() {
           debitNoteTotal: detail.invoice.debitNoteTotal,
         }).amount
       : rawAdjustedNetPayable;
+  const supplierCreditApplied = detail?.settlement?.appliedSupplierCredit ?? 0;
+  const payableAfterCredit = supplierCreditApplied > 0 ? detail!.settlement.cashAfterSupplierCredit : adjustedNetPayable;
   const appliedAdvanceAmount = Math.max(
     0,
     Number(detail?.appliedAdvanceAmount ?? 0)
@@ -2593,7 +2596,7 @@ export default function Facturas() {
     Number(detail?.purchaseOrderAdvanceSummary?.count ?? 0) > 0;
   const invoiceAdvanceBalance = buildInvoiceAdvanceBalance({
     invoiceStatus: detail?.invoice.status ?? "borrador",
-    netPayable: adjustedNetPayable,
+    netPayable: payableAfterCredit,
     appliedAdvanceAmount,
     availableAccountedAdvanceAmount: detail?.contractualAmortization
       ? 0
@@ -2613,11 +2616,15 @@ export default function Facturas() {
   );
   const treasuryPaymentStatus = getTreasuryPaymentStatus(
     adjustedNetPayable,
-    treasuryPaidAmount + appliedAdvanceAmount
+    treasuryPaidAmount + appliedAdvanceAmount,
+    detail?.settlement
   );
+  const coveredByCredit =
+    treasuryPaidAmount === 0 && appliedAdvanceAmount === 0 &&
+    (supplierCreditApplied > 0 || Number(detail?.invoice.creditNoteTotal) > 0);
   const treasuryPaymentStatusLabel =
     treasuryPaymentStatus === "pagada"
-      ? "Pagada"
+      ? (coveredByCredit ? "Saldada por crédito" : "Pagada")
       : treasuryPaymentStatus === "parcialmente_pagada"
         ? "Parcialmente pagada"
         : "Pendiente de pagar";
@@ -2634,7 +2641,7 @@ export default function Facturas() {
     detail?.invoice.status === "registrada" || treasuryPayments.length > 0;
   const printInvoiceAdvanceBalance = buildInvoiceAdvanceBalance({
     invoiceStatus: detail?.invoice.status ?? "borrador",
-    netPayable: adjustedNetPayable,
+    netPayable: payableAfterCredit,
     appliedAdvanceAmount,
     availableAccountedAdvanceAmount: detail?.contractualAmortization
       ? 0
@@ -2831,6 +2838,7 @@ export default function Facturas() {
         label: `Neto a pagar ${invoiceSummaryCurrency}`,
         value: adjustedNetPayable,
       },
+      ...(supplierCreditApplied > 0 ? [{label: `Saldo a favor aplicado ${invoiceSummaryCurrency}`, value: supplierCreditApplied}] : []),
       ...(hasRegisteredSupplierAdvance
         ? [
             {
@@ -2847,9 +2855,10 @@ export default function Facturas() {
         } ${invoiceSummaryCurrency}`,
         value: printInvoiceAdvanceBalance.displayedAppliedAmount,
       },
+      ...(treasuryPaidAmount > 0 ? [{label: `Pagado en Tesorería ${invoiceSummaryCurrency}`, value: treasuryPaidAmount}] : []),
       {
         label: `Saldo pendiente ${invoiceSummaryCurrency}`,
-        value: printInvoiceAdvanceBalance.balanceAfterAdvance,
+        value: balanceAfterTreasuryPayments,
         emphasized: true,
       },
     ]
@@ -6788,6 +6797,7 @@ export default function Facturas() {
                         ) : null}
                       </>
                     ) : null}
+                    {supplierCreditApplied > 0 && <div className="flex justify-between gap-2 text-sm"><span>Saldo a favor aplicado</span><strong>{formatSelectedInvoiceCurrency(supplierCreditApplied)}</strong></div>}
                     <div className="flex justify-between gap-3 border-t border-border pt-3 text-base font-semibold">
                       <span>Saldo pendiente</span>
                       <span>
@@ -6987,6 +6997,7 @@ export default function Facturas() {
                 </section>
 
                 <section className="rounded-lg border border-border/70 p-4">
+                  {detail.invoice.status === "registrada" && <InvoiceSupplierCredits invoiceId={detail.invoice.id} />}
                   <InvoiceFinancialNotes invoiceId={detail.invoice.id} />
                   <h3 className="mt-4 font-semibold">Historial</h3>
                   {reversalHistory.error && (

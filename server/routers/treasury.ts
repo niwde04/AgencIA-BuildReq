@@ -293,8 +293,12 @@ async function buildTreasuryInvoiceSummaryReport(
     );
     const treasuryPaymentStatus = getTreasuryPaymentStatus(
       settlement?.amount ?? Number(invoice.netPayable ?? 0),
-      paidAmount + Number(invoice.appliedAdvanceAmount ?? 0)
+      paidAmount + Number(invoice.appliedAdvanceAmount ?? 0),
+      settlement
     );
+    const coveredByCredit =
+      paidAmount === 0 && Number(invoice.appliedAdvanceAmount ?? 0) === 0 &&
+      ((settlement?.appliedSupplierCredit ?? 0) > 0 || (settlement?.fiscalCreditTotal ?? 0) > 0);
     const paymentStatus =
       treasuryPaymentStatus === "pagada"
         ? "paid"
@@ -317,9 +321,10 @@ async function buildTreasuryInvoiceSummaryReport(
             : invoice,
         payments,
         paidAmount,
+        supplierCreditApplied: settlement?.appliedSupplierCredit ?? 0,
         paymentStatusLabel:
           paymentStatus === "paid"
-            ? "Pagado"
+            ? (coveredByCredit ? "Saldada por crédito" : "Pagado")
             : paymentStatus === "partial"
               ? "Parcial"
               : "Pendiente",
@@ -352,6 +357,7 @@ async function buildTreasuryInvoiceSummaryReport(
       )
     ).join(", ");
     invoice["Monto pagado"] = reportInvoice.paidAmount;
+    invoice["Saldo a favor aplicado"] = reportInvoice.supplierCreditApplied;
     invoice.navigation.paymentBatches = Array.from(
       new Map(
         reportInvoice.payments.map(payment => [
@@ -483,6 +489,8 @@ export const treasuryRouter = router({
         }
       }
       return treasury.listEligibleTreasuryInvoices({
+        suggestSupplierCredits: isCentral(ctx.user) || isAccountant(ctx.user) || isProjectManager(ctx.user),
+        creditProjectIds: getProjectScopeIds(ctx.user),
         projectId: input.projectId,
         currency: input.currency,
         excludeBatchId: input.batchId,
