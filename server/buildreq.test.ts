@@ -8286,6 +8286,8 @@ describe("BuildReq - Reverse Logistics Validations", () => {
       .mockResolvedValue({
         success: true,
         status: "aprobada",
+        alreadyProcessed: false,
+        noteId: 31,
         sapDocumentNumber: "NC-2026-0088",
       });
     const getReverseLogisticByIdSpy = vi
@@ -8294,37 +8296,39 @@ describe("BuildReq - Reverse Logistics Validations", () => {
         return: {
           id: 88,
           returnNumber: "DEV-2026-0088",
+          sourceProjectId: 1,
           createdById: 3,
         },
         sourceProject: null,
         sourceWarehouseExit: null,
         items: [],
       } as any);
-    const createNotificationSpy = vi
-      .spyOn(db, "createNotification")
-      .mockResolvedValue({ id: 1 } as any);
-
     await expect(
       caller.reverseLogistics.generateCreditNote({ id: 88 })
     ).resolves.toEqual({
       success: true,
       status: "aprobada",
+      alreadyProcessed: false,
+      noteId: 31,
       sapDocumentNumber: "NC-2026-0088",
     });
 
     expect(generateCreditNoteSpy).toHaveBeenCalledWith(88, ctx.user?.id);
-    expect(createNotificationSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        userId: 3,
-        title: "Nota de crédito generada",
-        relatedEntityType: "reverse_logistic",
-        relatedEntityId: 88,
-      })
-    );
-
     generateCreditNoteSpy.mockRestore();
     getReverseLogisticByIdSpy.mockRestore();
-    createNotificationSpy.mockRestore();
+  });
+
+  it("Rejects supplier return confirmation when the source project is outside the actor's scope", async () => {
+    const { ctx } = createUserContext({ role: "admin", buildreqRole: "superintendente_aprobador", assignedProjectIds: [2] });
+    const read = vi.spyOn(db, "getReverseLogisticById").mockResolvedValue({ return: {id:88,sourceProjectId:1} } as any);
+    const confirm = vi.spyOn(db,"generateSupplierReturnCreditNote");
+    try {
+      await expect(appRouter.createCaller(ctx).reverseLogistics.generateCreditNote({id:88})).rejects.toMatchObject({code:"FORBIDDEN"});
+      expect(confirm).not.toHaveBeenCalled();
+    } finally {
+      confirm.mockRestore();
+      read.mockRestore();
+    }
   });
 
   it("Allows bodega users to create central warehouse transfer requests from returns", async () => {

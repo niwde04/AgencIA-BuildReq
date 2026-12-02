@@ -1431,7 +1431,7 @@ export async function applyAvailableAdvancesForPurchaseOrder(input: {
         decimalToMinorUnits(
           contractual
             ? snapshot.amount
-            : (settlementByInvoice.get(invoice.id)?.amount ?? invoice.netPayable)
+            : (settlementByInvoice.get(invoice.id)?.cashAfterSupplierCredit ?? settlementByInvoice.get(invoice.id)?.amount ?? invoice.netPayable)
         ) -
         decimalToMinorUnits(invoiceApplied.get(invoice.id) ?? 0) -
         (contractual

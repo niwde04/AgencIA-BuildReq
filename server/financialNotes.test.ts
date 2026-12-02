@@ -7,6 +7,7 @@ import {
   noteMoneyUnits,
   sumNoteMoney,
   noteDraftSchema,
+  supplierRefundUnits,
 } from "../shared/financial-notes";
 import { calculateInvoiceNetPayable } from "../shared/invoice-document-adjustments";
 import { buildFinancialNotePrintHtml } from "../client/src/lib/financial-note-print";
@@ -62,6 +63,11 @@ describe("financial note invariants", () => {
         ]
       )
     ).toThrow();
+  });
+  it("represents the cent-rounded maximum fiscal refund without overflow", () => {
+    expect(supplierRefundUnits("10000000000.00") - noteMoneyUnits("9999999999.9999")).toBe(BigInt(1));
+    expect(supplierRefundUnits("230.01")).toBe(noteMoneyUnits("230.0100"));
+    expect(() => supplierRefundUnits("230.001")).toThrow();
   });
   it("requires exact applications, distinct invoices and positive lines", () => {
     const lines = [{ baseAmount: "0.1", taxAmount: "0.2" }];

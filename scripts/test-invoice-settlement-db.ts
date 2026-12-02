@@ -1,5 +1,6 @@
 /** Creates a disposable local PostgreSQL database; production URLs are refused. */
 import "dotenv/config";
+import { installSupplierCreditSchema } from "./migrate-supplier-credits";
 import { Client } from "pg";
 import { randomBytes } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
@@ -88,6 +89,8 @@ async function main() {
     );
     await fixture.query(settlementSql);
     await fixture.query(settlementSql);
+    await installSupplierCreditSchema(fixture);
+    await installSupplierCreditSchema(fixture);
     await fixture.end();
     fixture = undefined;
     console.log(

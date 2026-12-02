@@ -9,6 +9,7 @@ export default defineConfig({
   schema: [
     "./drizzle/schema.ts",
     "./drizzle/financial-notes-schema.ts",
+    "./drizzle/supplier-note-returns-schema.ts",
     "./drizzle/retention-documents-schema.ts",
     "./drizzle/cost-matrix-schema.ts",
     "./drizzle/purchase-order-billing-schema.ts",

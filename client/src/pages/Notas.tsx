@@ -26,6 +26,8 @@ import {
   DialogDescription,
 } from "@/components/ui/dialog";
 import { DataPagination } from "@/components/DataPagination";
+import { NoteReturnMaterials, emptyReturnSelection, type MaterialEstimate } from "@/components/NoteReturnMaterials";
+import { NoteCreditBalance } from "@/components/NoteCreditBalance";
 import { DocumentAttachmentsPanel } from "@/components/DocumentAttachmentsPanel";
 import {
   FiscalDocumentDialogContent,
@@ -114,6 +116,18 @@ const eventLabels: Record<string, string> = {
   eliminada: "Eliminada",
   adjunto_agregado: "Adjunto agregado",
   adjunto_eliminado: "Adjunto eliminado",
+  devolucion_solicitada: "Devolución solicitada a Bodega",
+  devolucion_confirmada: "Devolución confirmada por Bodega",
+  devolucion_desvinculada: "Solicitud de devolución cancelada",
+  devolucion_rechazada: "Solicitud rechazada por Bodega",
+  devolucion_historica_vinculada: "Devolución confirmada anteriormente y vinculada",
+  diferencia_confirmada: "Diferencia aceptada por Contabilidad",
+  conciliacion_actualizada: "Conciliación de importes actualizada",
+  credito_aplicado: "Saldo aplicado a factura",
+  reembolso_solicitado: "Reembolso solicitado",
+  reembolso_confirmado: "Reembolso confirmado",
+  reembolso_rechazado: "Reembolso rechazado",
+  credito_revertido: "Movimiento de crédito revertido",
 };
 
 export default function Notas({ type }: { type: FinancialNoteType }) {
@@ -124,12 +138,15 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
   const canPrepare = canPrepareFinancialNotes(user);
   const canAccount = canAccountFinancialNotes(user);
   const canRead = canReadFinancialNotes(user);
+  const canOpenLogistics = ["jefe_bodega_central", "administracion_central"].includes(user?.buildreqRole ?? "");
   const [search, setSearch] = useState(
     () => new URLSearchParams(window.location.search).get("search") ?? ""
   );
   const [term, setTerm] = useState("");
   const [status, setStatus] = useState("all");
   const [origin, setOrigin] = useState("all");
+  const [hasCredit, setHasCredit] = useState(false);
+  const [returnSelection, setReturnSelection] = useState(emptyReturnSelection);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
   const [dateFrom, setDateFrom] = useState("");
@@ -156,6 +173,7 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
     const id = Number(new URLSearchParams(searchParams).get("id"));
     if (id > 0) {
       loadedId.current = null;
+      setReturnSelection(emptyReturnSelection());
       setDirty(false);
       setSelectedId(id);
     }
@@ -182,6 +200,7 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
       page,
       pageSize,
       invoiceId: invoiceFilter,
+      hasSupplierCredit: type === "credit" && hasCredit ? true : undefined,
       dateFrom: dateFrom || undefined,
       dateTo: dateTo || undefined,
     },
@@ -240,7 +259,28 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
   const editing =
     selectedId === 0 ||
     (canPrepare && !!note && note.origin !== "retentions" && ["borrador", "rechazada"].includes(note.status));
-  const financialEditing = editing && note?.origin !== "retentions";
+  const hasMaterialConcept = editType === "credit" && lines.some(line => line.code === "NC-C01");
+  const singleReturn = hasMaterialConcept && lines.every(line => line.code === "NC-C01") &&
+    allocations.length <= 1 && (!note || !["registrada", "anulada"].includes(note.status) || note.supplierCreditEnabled);
+  const returnCredit = !!note?.supplierCreditEnabled || singleReturn;
+  const showMaterialDetail = returnCredit || note?.origin === "supplier_return";
+  const creditPosted = !!note && ["registrada", "anulada"].includes(note.status);
+  const returnStatus = trpc.reverseLogistics.noteReturnOptions.useQuery(
+    { invoiceId: allocations[0]?.invoiceId ?? 0, noteId: selectedId || undefined },
+    { enabled: !!selectedId && !!note && !!allocations[0] && returnCredit && !creditPosted }
+  );
+  const materialLink = returnStatus.data?.link;
+  const hasUnlinkedSelection = returnCredit && editing && !materialLink &&
+    (!!returnSelection.existingId || Object.values(returnSelection.quantities).some(Boolean));
+  const financialEditing = editing && note?.origin !== "retentions" && materialLink?.status !== "pendiente";
+  const materialsConfirmed = materialLink?.status === "aprobada";
+  const returnReadyForReview = !returnCredit || (materialsConfirmed &&
+    (Number(materialLink.fiscalBase) === Number(note?.subtotal) && Number(materialLink.fiscalTax) === Number(note?.taxAmount)) &&
+    (!materialLink.needsApproval || !!materialLink.reason));
+  const returnReadyForAccounting = returnReadyForReview && (!materialLink?.needsApproval || !!materialLink.approvedAt);
+  const preview = trpc.financialNotes.supplierCreditDetail.useQuery(
+    { id: selectedId ?? 0 }, { enabled: !!selectedId && !!note?.supplierCreditEnabled && !creditPosted && (canPrepare || canAccount) }
+  );
   const money = (amount: unknown) =>
     `${noteScope?.currency ?? "HNL"} ${Number(amount ?? 0).toLocaleString("es-HN", { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`;
   const totals = lines.reduce(
@@ -256,6 +296,9 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
     0
   );
   const difference = Math.round((total - applied) * 10000) / 10000;
+  const originApplied = Math.min(total, Math.max(0, Number(allocations[0]?.available ?? 0)));
+  const previewApplied = !dirty && preview.data ? Number(preview.data.previewOriginApplied) : originApplied;
+  const previewIssued = !dirty && preview.data ? Number(preview.data.previewIssued) : total - originApplied;
   function fail(error: { message: string }) {
     setErrors(current => ({ ...current, form: error.message }));
     toast.error(error.message);
@@ -267,6 +310,7 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
       utils.treasury.invalidate(),
       utils.purchaseOrderAdvances.invalidate(),
       utils.qualityRetentionReleases.invalidate(),
+      utils.reverseLogistics.invalidate(),
     ]);
   }
   const create = trpc.financialNotes.create.useMutation({ onError: fail });
@@ -284,7 +328,16 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
   });
   const account = trpc.financialNotes.account.useMutation({
     onSuccess: transitionSuccess,
-    onError: fail,
+    onError: async error => {
+      if (error.data?.code === "CONFLICT" && selectedId) {
+        setConfirm(null);
+        await Promise.all([
+          utils.financialNotes.getById.invalidate({ id: selectedId }),
+          utils.financialNotes.supplierCreditDetail.invalidate({ id: selectedId }),
+        ]);
+      }
+      fail(error);
+    },
   });
   const reject = trpc.financialNotes.reject.useMutation({
     onSuccess: transitionSuccess,
@@ -340,6 +393,7 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
     setErrors({});
   }
   function start(t: FinancialNoteType) {
+    setReturnSelection(emptyReturnSelection());
     setSelectedId(0);
     setEditType(t);
     setFiscal({ ...emptyFiscal });
@@ -353,6 +407,7 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
     loadedId.current = null;
   }
   function openNote(id: number) {
+    setReturnSelection(emptyReturnSelection());
     loadedId.current = null;
     setDirty(false);
     setErrors({});
@@ -361,7 +416,7 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
   }
   function close() {
     if (busy) return;
-    if (dirty) setConfirm("discard");
+    if (dirty || hasUnlinkedSelection) setConfirm("discard");
     else setSelectedId(null);
   }
   async function save() {
@@ -369,6 +424,7 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
     const parsed = noteDraftSchema.safeParse({
       ...fiscal,
       type: editType,
+      returnCredit,
       lines: lines.map(
         ({ conceptId, baseAmount, taxCode, taxAmount, notes }) => ({
           conceptId,
@@ -380,7 +436,7 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
       ),
       allocations: allocations.map(({ invoiceId, amount }) => ({
         invoiceId,
-        amount,
+        amount: returnCredit ? total.toFixed(4) : amount,
       })),
     });
     if (!parsed.success) {
@@ -404,13 +460,13 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
     }
     try {
       if (selectedId === 0) {
-        const result = await create.mutateAsync({ ...parsed.data, requestKey });
+        const result = await create.mutateAsync({ ...parsed.data, returnCredit, requestKey });
         setDirty(false);
         setSelectedId(result.id);
         loadedId.current = null;
         toast.success(`${result.documentNumber} creada`);
       } else if (selectedId) {
-        await update.mutateAsync({ ...parsed.data, id: selectedId });
+        await update.mutateAsync({ ...parsed.data, returnCredit, id: selectedId });
         setDirty(false);
         toast.success("Cambios guardados");
       }
@@ -464,17 +520,37 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
     ]);
     setDirty(true);
   }
-  function print() {
+  function useMaterialEstimate(values: MaterialEstimate[]) {
+    const concept = lines.find(line => line.code === "NC-C01");
+    if (!concept) return;
+    setLines(values.map((value, i) => ({
+      ...concept,
+      ...value,
+      key: lines[i]?.key ?? crypto.randomUUID(),
+      notes: lines[i]?.notes ?? "",
+    })));
+    setDirty(true);
+    setErrors({});
+  }
+  async function print() {
     if (!detail.data) return;
     const target = window.open("", "_blank");
     if (!target) {
       toast.error("Permita ventanas emergentes para imprimir");
       return;
     }
-    target.document.write(buildFinancialNotePrintHtml(detail.data));
-    target.document.close();
-    target.focus();
-    target.print();
+    try {
+      const credit = note?.supplierCreditEnabled && creditPosted && (canPrepare || canAccount)
+        ? await utils.financialNotes.supplierCreditDetail.fetch({ id: note.id })
+        : undefined;
+      target.document.write(buildFinancialNotePrintHtml({ ...detail.data, returnCredit, credit }));
+      target.document.close();
+      target.focus();
+      target.print();
+    } catch (error) {
+      target.close();
+      fail(error as Error);
+    }
   }
   function applyAction() {
     if (confirm === "discard") {
@@ -486,7 +562,10 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
     if (!selectedId) return;
     const input = { id: selectedId };
     if (confirm === "review") review.mutate(input);
-    if (confirm === "account") account.mutate({ ...input, comment });
+    if (confirm === "account") account.mutate({
+      ...input, comment,
+      expectedOriginApplied: returnCredit ? previewApplied.toFixed(4) : undefined,
+    });
     if (confirm === "reject") reject.mutate({ ...input, comment });
     if (confirm === "void") voidNote.mutate({ ...input, comment });
     if (confirm === "remove") remove.mutate(input);
@@ -576,6 +655,10 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
               ))}
             </select>
           ) : null}
+          {type === "credit" && (canPrepare || canAccount) && <label className="inline-flex min-h-10 items-center gap-2 text-sm">
+            <input type="checkbox" checked={hasCredit} onChange={e => { setHasCredit(e.target.checked); setPage(1); }} />
+            Con saldo a favor
+          </label>}
           <div>
             <Label htmlFor="notes-from" className="text-xs">
               Desde
@@ -727,7 +810,7 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
       >
         <FiscalDocumentDialogContent
           onInteractOutside={e => {
-            if (dirty || busy) e.preventDefault();
+            if (dirty || hasUnlinkedSelection || busy) e.preventDefault();
           }}
         >
           <DialogHeader className="min-w-0 border-b border-border/70 px-4 py-4 pr-16 sm:px-6 sm:pr-20">
@@ -763,7 +846,7 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
                 {note && editing ? (
                   <Button
                     variant="outline"
-                    disabled={busy || dirty || attachedCount === 0}
+                    disabled={busy || dirty || attachedCount === 0 || !returnReadyForReview}
                     onClick={() => setConfirm("review")}
                   >
                     <Send className="mr-2 h-4 w-4" />
@@ -773,7 +856,7 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
                 {note?.status === "revisada" && canAccount ? (
                   <>
                     <Button
-                      disabled={busy}
+                      disabled={busy || !returnReadyForAccounting || (returnCredit && !preview.data)}
                       onClick={() => setConfirm("account")}
                     >
                       <CheckCircle2 className="mr-2 h-4 w-4" />
@@ -784,7 +867,7 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
                       variant="outline"
                       onClick={() => setConfirm("reject")}
                     >
-                      Rechazar
+                      {returnCredit ? "Devolver para completar" : "Rechazar"}
                     </Button>
                   </>
                 ) : null}
@@ -797,7 +880,7 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
                     Anular
                   </Button>
                 ) : null}
-                {note && editing && note.origin === "manual" ? (
+                {note && editing && note.origin === "manual" && !note.sourceReturnId && !materialLink ? (
                   <Button
                     variant="ghost"
                     disabled={busy}
@@ -847,13 +930,13 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
                 <section className="rounded-lg border border-border/70 p-4">
                   <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                     <h3 className="font-semibold">
-                      {editType === "credit"
+                      {returnCredit ? "Factura de origen" : editType === "credit"
                         ? "Facturas aplicadas"
                         : "Factura aplicada"}
                     </h3>
                     {financialEditing &&
                     note?.origin !== "supplier_return" &&
-                    (editType === "credit" || allocations.length === 0) ? (
+                    (editType === "credit" && !returnCredit || allocations.length === 0) ? (
                       <Button
                         variant="outline"
                         size="sm"
@@ -905,7 +988,7 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
                             : ""}
                         </p>
                       </div>
-                      <div>
+                      {!returnCredit && <div>
                         <Label htmlFor={`applied-${a.invoiceId}`}>
                           Monto aplicado
                         </Label>
@@ -934,13 +1017,14 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
                             {errors[`allocations.${i}.amount`]}
                           </p>
                         ) : null}
-                      </div>
+                      </div>}
                       {financialEditing &&
                       note?.origin !== "supplier_return" ? (
                         <Button
                           variant="ghost"
                           aria-label={`Quitar ${a.invoiceDocumentNumber}`}
                           onClick={() => {
+                            setReturnSelection(emptyReturnSelection());
                             setAllocations(current =>
                               current.filter((_, index) => index !== i)
                             );
@@ -1112,7 +1196,7 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
                               min="0"
                               step="0.0001"
                               disabled={
-                                !financialEditing || !line.allowsTaxOnly
+                                !financialEditing || (!line.allowsTaxOnly && !returnCredit)
                               }
                               value={line.taxAmount}
                               aria-invalid={!!errors[`lines.${i}.taxAmount`]}
@@ -1162,6 +1246,26 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
                     </p>
                   ) : null}
                 </section>
+                {showMaterialDetail && allocations.length === 1 && <NoteReturnMaterials
+                  key={allocations[0].invoiceId}
+                  invoiceId={allocations[0].invoiceId}
+                  noteId={selectedId || undefined}
+                  status={note?.status}
+                  editing={editing}
+                  dirty={dirty}
+                  canAccount={canAccount}
+                  canOpenLogistics={canOpenLogistics}
+                  currency={noteScope?.currency ?? "HNL"}
+                  fiscalBase={totals.base}
+                  fiscalTax={totals.tax}
+                  selection={returnSelection}
+                  onSelect={setReturnSelection}
+                  onUseEstimate={useMaterialEstimate}
+                />}
+                {hasMaterialConcept && !returnCredit && !creditPosted && <p role="status" className="rounded-lg border p-3 text-sm">
+                  Para vincular artículos, use sólo el concepto NC-C01 y una factura de origen.
+                </p>}
+                {note?.supplierCreditEnabled && creditPosted && (canPrepare || canAccount) && <NoteCreditBalance key={note.id} noteId={note.id} currency={noteScope?.currency ?? "HNL"} canReverse={canAccount && note.status === "registrada"} />}
                 <section className="rounded-lg border border-border/70 p-4">
                   <Label htmlFor="note-observations" className="font-semibold">
                     Observaciones
@@ -1208,7 +1312,10 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
                       <dt>Total</dt>
                       <dd>{money(total)}</dd>
                     </div>
-                    <div className="flex justify-between gap-2">
+                    {returnCredit ? !creditPosted && <>
+                      <div className="flex justify-between gap-2"><dt>A aplicar a la factura de origen</dt><dd>{money(previewApplied)}</dd></div>
+                      <div className="flex justify-between gap-2 font-medium"><dt>Saldo a favor al contabilizar</dt><dd>{money(previewIssued)}</dd></div>
+                    </> : <><div className="flex justify-between gap-2">
                       <dt>Aplicado a facturas</dt>
                       <dd>{money(applied)}</dd>
                     </div>
@@ -1217,9 +1324,9 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
                     >
                       <dt>Por distribuir</dt>
                       <dd>{money(difference)}</dd>
-                    </div>
+                    </div></>}
                   </dl>
-                  {allocations.length === 1 && financialEditing ? (
+                  {!returnCredit && allocations.length === 1 && financialEditing ? (
                     <Button
                       variant="outline"
                       size="sm"
@@ -1235,7 +1342,7 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
                     </Button>
                   ) : null}
                   <p className="mt-4 text-xs text-muted-foreground">
-                    {note?.origin === "retentions"
+                    {returnCredit ? (creditPosted ? "Consulte las aplicaciones y reembolsos en los movimientos de la nota." : "Al contabilizar se aplica primero al saldo disponible de la factura de origen. El remanente queda a favor con el proveedor.") : note?.origin === "retentions"
                       ? "Efecto adicional en saldo: cero."
                       : `El saldo se ${editType === "credit" ? "reduce" : "incrementa"} cuando la nota se contabiliza.`}
                   </p>
@@ -1245,7 +1352,7 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
                     <h3 className="font-semibold">Documento de origen</h3>
                     <a
                       className="mt-2 inline-flex min-h-11 items-center gap-1 text-primary underline"
-                      href={`/devoluciones?returnId=${note.sourceReturnId}`}
+                      href={canOpenLogistics ? `/devoluciones?returnId=${note.sourceReturnId}` : "#note-return-materials"}
                     >
                       {note.sourceReturnNumber || "Ver devolución"}
                       <ExternalLink className="h-3 w-3" />
@@ -1291,6 +1398,7 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
         open={pickerOpen}
         onOpenChange={setPickerOpen}
         type={editType}
+        allowPaidOrigin={editType === "credit" && (returnCredit || !lines.some(line => line.conceptId))}
         projectId={noteScope?.projectId}
         supplierId={noteScope?.supplierId}
         currency={noteScope?.currency}
@@ -1314,7 +1422,7 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
                 : confirm === "account"
                   ? "Contabilizar nota"
                   : confirm === "reject"
-                    ? "Rechazar nota"
+                    ? (returnCredit ? "Devolver nota para completar" : "Rechazar nota")
                     : confirm === "void"
                       ? "Anular nota"
                       : confirm === "discard"
@@ -1329,11 +1437,13 @@ export default function Notas({ type }: { type: FinancialNoteType }) {
           </DialogHeader>
           {confirm === "account" ? (
             <p className="text-sm">
-              {note?.origin === "retentions"
+              {returnCredit ? `Se aplicarán ${money(previewApplied)} a la factura de origen. Quedarán ${money(previewIssued)} a favor con el proveedor.` : note?.origin === "retentions"
                 ? "La retención ya está reflejada en el saldo de la factura."
                 : "Se aplicarán los importes a las facturas y se actualizará el saldo disponible."}{" "}
               Los importes quedarán bloqueados.
             </p>
+          ) : confirm === "reject" && returnCredit ? (
+            <p className="text-sm">Finanzas podrá completar los artículos y vincular su devolución de Bodega. Se conservarán el consecutivo, el documento fiscal, los adjuntos y el historial.</p>
           ) : confirm === "void" ? (
             <p className="text-sm">
               Se conservará el historial y se revertirá el efecto financiero de

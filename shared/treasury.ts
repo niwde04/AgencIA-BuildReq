@@ -176,6 +176,8 @@ export type TreasuryPaymentStatus =
 export type TreasuryMoneySummary = {
   currency: PurchaseCurrency;
   invoiceNetPayable: number;
+  supplierCreditApplied?: number;
+  cashAfterSupplierCredit?: number;
   appliedAdvanceAmount: number;
   contractualAmortizationAmount?: number;
   qualityRetentionAmount?: number;
@@ -249,10 +251,21 @@ export function buildInvoiceAdvanceBalance(input: {
 
 export function getTreasuryPaymentStatus(
   invoiceNetPayable: number,
-  paidAmount: number
+  paidAmount: number,
+  settlement?: {
+    fiscalCreditTotal?: number;
+    appliedSupplierCredit: number;
+    cashAfterSupplierCredit: number;
+  }
 ): TreasuryPaymentStatus {
   const total = roundTreasuryMoney(Math.max(0, invoiceNetPayable));
   const paid = roundTreasuryMoney(Math.max(0, paidAmount));
+  if (total === 0 && (settlement?.fiscalCreditTotal ?? 0) > 0) return "pagada";
+  if (settlement && settlement.appliedSupplierCredit > 0) {
+    return paid >= settlement.cashAfterSupplierCredit
+      ? "pagada"
+      : "parcialmente_pagada";
+  }
   if (paid <= 0) return "sin_pago";
   if (paid >= total) return "pagada";
   return "parcialmente_pagada";
@@ -261,7 +274,10 @@ export function getTreasuryPaymentStatus(
 export function buildTreasuryMoneySummary(input: {
   currency: PurchaseCurrency;
   invoiceNetPayable: string | number;
+  fiscalCreditTotal?: number;
   appliedAdvanceAmount?: string | number | null;
+  cashAfterSupplierCredit?: number;
+  supplierCreditApplied?: number;
   contractualAmortizationAmount?: string | number | null;
   qualityRetentionAmount?: string | number | null;
   paidAmount?: string | number | null;
@@ -272,7 +288,11 @@ export function buildTreasuryMoneySummary(input: {
     Number(input.appliedAdvanceAmount ?? 0)
   );
   const payableAfterAdvance = roundTreasuryMoney(
-    Math.max(0, invoiceNetPayable - appliedAdvanceAmount)
+    Math.max(
+      0,
+      (input.cashAfterSupplierCredit ?? invoiceNetPayable) -
+        appliedAdvanceAmount
+    )
   );
   const paidAmount = roundTreasuryMoney(Number(input.paidAmount ?? 0));
   const reservedAmount = roundTreasuryMoney(Number(input.reservedAmount ?? 0));
@@ -285,6 +305,12 @@ export function buildTreasuryMoneySummary(input: {
       Number(input.contractualAmortizationAmount ?? 0)
     ),
     invoiceNetPayable,
+    ...(input.supplierCreditApplied
+      ? {
+          supplierCreditApplied: input.supplierCreditApplied,
+          cashAfterSupplierCredit: input.cashAfterSupplierCredit,
+        }
+      : {}),
     appliedAdvanceAmount,
     payableAfterAdvance,
     paidAmount,
@@ -294,7 +320,13 @@ export function buildTreasuryMoneySummary(input: {
     ),
     paymentStatus: getTreasuryPaymentStatus(
       invoiceNetPayable,
-      paidAmount + appliedAdvanceAmount
+      paidAmount + appliedAdvanceAmount,
+      {
+        fiscalCreditTotal: input.fiscalCreditTotal,
+        appliedSupplierCredit: input.supplierCreditApplied ?? 0,
+        cashAfterSupplierCredit:
+          input.cashAfterSupplierCredit ?? invoiceNetPayable,
+      }
     ),
   };
 }

@@ -1,5 +1,6 @@
 /** Disposable PostgreSQL database; never executes fixtures against DATABASE_URL. */
 import "dotenv/config";
+import { installSupplierCreditSchema } from "./migrate-supplier-credits";
 import { Client } from "pg";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -28,6 +29,7 @@ async function main() {
   let fixture: Client | undefined;
   try {
     await admin.connect();
+    await admin.query("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='anon') THEN CREATE ROLE anon NOLOGIN; END IF; IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='authenticated') THEN CREATE ROLE authenticated NOLOGIN; END IF; END $$");
     await admin.query(`CREATE DATABASE "${name}"`);
     created = true;
     url.pathname = `/${name}`;
@@ -65,6 +67,10 @@ async function main() {
     await fixture.query(queueMigration);
     // Schema needed by current accounting; closure and archival triggers are tested with the full migration in test-retention-documents-db.
     await fixture.query(readFileSync(new URL("../drizzle/20260930120000_retention_documents.sql",import.meta.url),"utf8").split("CREATE OR REPLACE FUNCTION private.retention_immutable")[0]);
+    for (const path of ["../drizzle/20260930_contractual_advances.sql","../drizzle/20261005223104_legacy_manual_advances.sql","../supabase/migrations/20261030015425_invoice_settlement_document_cents.sql"])
+      await fixture.query(readFileSync(new URL(path,import.meta.url),"utf8"));
+    await installSupplierCreditSchema(fixture);
+    await installSupplierCreditSchema(fixture);
     await fixture.end();
     fixture = undefined;
     console.log(

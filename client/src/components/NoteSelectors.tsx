@@ -165,6 +165,7 @@ export function NoteInvoicePicker({
   projectId,
   supplierId,
   currency,
+  allowPaidOrigin = false,
   selectedIds,
   onSelect,
 }: {
@@ -174,6 +175,7 @@ export function NoteInvoicePicker({
   projectId?: number;
   supplierId?: number;
   currency?: "HNL" | "USD";
+  allowPaidOrigin?: boolean;
   selectedIds: number[];
   onSelect: (invoice: NoteInvoiceOption) => void;
 }) {
@@ -197,7 +199,9 @@ export function NoteInvoicePicker({
         <DialogHeader>
           <DialogTitle>Agregar factura</DialogTitle>
           <DialogDescription>
-            {type === "credit"
+            {allowPaidOrigin
+              ? "La factura de origen de una devolución puede estar pagada."
+              : type === "credit"
               ? "Seleccione facturas contabilizadas del mismo proveedor, proyecto y moneda."
               : "La nota de débito aplica a una sola factura contabilizada."}
           </DialogDescription>
@@ -257,7 +261,7 @@ export function NoteInvoicePicker({
                         size="sm"
                         disabled={
                           selectedIds.includes(invoice.id) ||
-                          (type === "credit" && Number(invoice.available) <= 0)
+                          (type === "credit" && !allowPaidOrigin && Number(invoice.available) <= 0)
                         }
                         onClick={() => {
                           onSelect(invoice);

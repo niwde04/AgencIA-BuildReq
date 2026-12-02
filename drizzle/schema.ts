@@ -319,6 +319,7 @@ export const attachmentCategoryEnum = pgEnum("attachment_category", [
   "archivo_bancario",
   "comprobante_pago",
   "comprobante_reversion_pago",
+  "supplier_refund",
   "otro",
 ]);
 export const notificationTypeEnum = pgEnum("notification_type", [
@@ -1874,6 +1875,8 @@ export const treasuryPaymentItems = pgTable(
     currency: varchar("currency", { length: 3 })
       .$type<PurchaseCurrency>()
       .notNull(),
+    supplierCreditApplied: decimal("supplierCreditApplied", { precision: 14, scale: 4 }).notNull().default("0"),
+    cashAfterSupplierCredit: decimal("cashAfterSupplierCredit", { precision: 14, scale: 2 }),
     invoiceNetPayable: decimal("invoiceNetPayable", {
       precision: 14,
       scale: 4,

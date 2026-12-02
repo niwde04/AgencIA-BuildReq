@@ -837,6 +837,395 @@ describeDb(
         [stock]
       );
     }
+    it("retains a reviewed manual note, fiscal evidence and paid invoice when Warehouse links the real materials", async () => {
+      const returns = await import("./supplierNoteReturns");
+      await setupReturn();
+      await client.query(`update receipts set status='completa' where id=1`);
+      const input = draft("credit", "199");
+      const note = await create(input);
+      await prepare(note.id, input);
+      const batch = await reserve(1000);
+      await client.query(
+        `update "treasuryPaymentItems" set status='contabilizada',"bankPaidAmount"=1000,"activeReservation"=false where "batchId"=$1`,
+        [batch.id]
+      );
+      const support = (
+        await client.query(`select id from attachments where "entityId"=$1`, [
+          note.id,
+        ])
+      ).rows[0].id;
+      const request = {
+        noteId: note.id,
+        invoiceId: 1,
+        existingReturnId: 1,
+        items: [{ receiptItemId: 1, quantity: "2.00" }],
+      };
+      await expect(returns.requestNoteReturn(request, admin)).rejects.toThrow(
+        /rechazadas/
+      );
+      await service.transitionFinancialNote(
+        note.id,
+        "reject",
+        "Completar con los materiales realmente devueltos",
+        accountant
+      );
+      await expect(returns.requestNoteReturn(request, admin)).rejects.toThrow(
+        /soporte/
+      );
+      const complete = {
+        ...request,
+        reason: "La base y el ISV reflejan el comprobante emitido",
+        supportAttachmentId: support,
+      };
+      const [first, second] = await Promise.all([
+        returns.requestNoteReturn(complete, admin),
+        returns.requestNoteReturn(complete, admin),
+      ]);
+      expect(first).toEqual(second);
+      expect(
+        (await returns.noteReturnOptions({ noteId: note.id, invoiceId: 1 }, admin))
+          .link
+      ).toMatchObject({
+        estimatedBase: "200.0000",
+        estimatedTax: "30.0000",
+        fiscalBase: "199.0000",
+        fiscalTax: "0.0000",
+        needsApproval: true,
+      });
+      await expect(
+        service.transitionFinancialNote(note.id, "review", undefined, admin)
+      ).rejects.toThrow(/Bodega/);
+      expect(
+        (await client.query(`select "currentStock" from "inventoryItems"`)).rows[0]
+          .currentStock
+      ).toBe("10.00");
+      const countNotifications = async () => (await client.query(
+        `select count(*)::int n from notifications where "userId"=1 and "relatedEntityType"='reverse_logistic'
+          and "relatedEntityId"=1 and title='Devolución confirmada'`
+      )).rows[0].n as number;
+      const previousNotifications = await countNotifications();
+      const approvals = await Promise.all([
+        database.generateSupplierReturnCreditNote(1, 1),
+        database.generateSupplierReturnCreditNote(1, 1),
+      ]);
+      expect(approvals.map(row => row.noteId)).toEqual([note.id, note.id]);
+      expect(await countNotifications()).toBe(previousNotifications + 1);
+      expect(
+        (await client.query(`select "currentStock" from "inventoryItems"`)).rows[0]
+          .currentStock
+      ).toBe("8.00");
+      expect(
+        (await client.query(`select count(*)::int n from "financialNotes"`)).rows[0]
+          .n
+      ).toBe(1);
+      expect((await service.getFinancialNote(note.id, admin)).note).toMatchObject({
+        origin: "supplier_return",
+        documentNumber: note.documentNumber,
+        total: "199.0000",
+        sourceReturnId: 1,
+        sourceInvoiceId: 1,
+        fiscalNumber: "001-001-01-00000001",
+      });
+      await service.transitionFinancialNote(note.id, "review", undefined, admin);
+      await expect(
+        service.transitionFinancialNote(
+          note.id,
+          "account",
+          undefined,
+          accountant,
+          "0.0000"
+        )
+      ).rejects.toThrow(/Contabilidad/);
+      await expect(
+        returns.approveNoteReturnDifference(note.id, {
+          id: 1,
+          role: "user",
+          buildreqRole: "administracion_central",
+        })
+      ).rejects.toThrow(/permiso/);
+      await returns.approveNoteReturnDifference(note.id, accountant);
+      await returns.approveNoteReturnDifference(note.id, accountant);
+      await service.transitionFinancialNote(
+        note.id,
+        "account",
+        undefined,
+        accountant,
+        "0.0000"
+      );
+      expect(await balance()).toBe("0.0000");
+      expect(
+        (await client.query(`select "bankPaidAmount" from "treasuryPaymentItems"`))
+          .rows[0].bankPaidAmount
+      ).toBe("1000.0000");
+      expect(
+        (
+          await client.query(`select id from attachments where "entityId"=$1`, [
+            note.id,
+          ])
+        ).rows.map(row => row.id)
+      ).toEqual([support]);
+      expect(
+        (
+          await client.query(
+            `select count(*)::int n from "financialNoteEvents" where "noteId"=$1 and action='diferencia_confirmada'`,
+            [note.id]
+          )
+        ).rows[0].n
+      ).toBe(1);
+    });
+    it("serializes creation from the note, releases its pending quantities on cancellation, and rejects a wrong receipt or project", async () => {
+      const returns = await import("./supplierNoteReturns");
+      await setupReturn();
+      await client.query(
+        `delete from "reverseLogisticsItems"; delete from "reverseLogistics"; update receipts set status='completa' where id=1`
+      );
+      const input = draft("credit", "200");
+      input.lines[0].taxAmount = "30";
+      input.lines[0].taxCode = "ISV15";
+      input.allocations[0].amount = "230";
+      const note = await create(input);
+      const request = {
+        noteId: note.id,
+        invoiceId: 1,
+        items: [{ receiptItemId: 1, quantity: "2.00" }],
+      };
+      await expect(
+        returns.requestNoteReturn(
+          { ...request, items: [{ receiptItemId: 2, quantity: "1.00" }] },
+          admin
+        )
+      ).rejects.toThrow(/pertenecer/);
+      await expect(
+        returns.requestNoteReturn(
+          { ...request, items: [{ receiptItemId: 1, quantity: "11.00" }] },
+          admin
+        )
+      ).rejects.toThrow(/disponible/);
+      await expect(
+        returns.noteReturnOptions(
+          { invoiceId: 1 },
+          {
+            id: 1,
+            role: "admin",
+            buildreqRole: "superintendente_aprobador",
+            assignedProjectId: 2,
+          }
+        )
+      ).rejects.toThrow(/permisos/);
+      const [a, b] = await Promise.all([
+        returns.requestNoteReturn(request, admin),
+        returns.requestNoteReturn(request, admin),
+      ]);
+      expect(a.id).toBe(b.id);
+      expect(
+        (await returns.noteReturnOptions({ invoiceId: 1 }, admin)).items[0]
+          .availableQuantity
+      ).toBe("8.00");
+      await expect(
+        database.updateReverseLogisticStatus(a.id, "aprobada", 1)
+      ).rejects.toThrow(/Bodega/);
+      await returns.cancelNoteReturn(note.id, admin);
+      expect(
+        (await returns.noteReturnOptions({ invoiceId: 1 }, admin)).items[0]
+          .availableQuantity
+      ).toBe("10.00");
+      const next = await returns.requestNoteReturn(request, admin);
+      expect(next.id).not.toBe(a.id);
+      await service.transitionFinancialNote(note.id, "remove", undefined, admin);
+      expect(
+        (
+          await client.query(`select status from "reverseLogistics" order by id`)
+        ).rows.map(row => row.status)
+      ).toEqual(["rechazada", "rechazada"]);
+      expect(
+        (await client.query(`select "currentStock" from "inventoryItems"`)).rows[0]
+          .currentStock
+      ).toBe("10.00");
+    });
+    it("keeps the independent DEV pending on unlink, prevents double adoption and rolls back on insufficient stock", async () => {
+      const returns = await import("./supplierNoteReturns");
+      await setupReturn(true, 1);
+      await client.query(`update receipts set status='completa' where id=1`);
+      const input = draft("credit", "200");
+      input.lines[0].taxAmount = "30";
+      input.lines[0].taxCode = "ISV15";
+      input.allocations[0].amount = "230";
+      const a = await create(input),
+        b = await create(input);
+      const req = {
+        noteId: a.id,
+        invoiceId: 1,
+        existingReturnId: 1,
+        items: [{ receiptItemId: 1, quantity: "2" }],
+      };
+      await returns.requestNoteReturn(req, admin);
+      await expect(
+        returns.requestNoteReturn({ ...req, noteId: b.id }, admin)
+      ).rejects.toThrow(/otra nota/);
+      await expect(
+        database.generateSupplierReturnCreditNote(1, 1)
+      ).rejects.toThrow();
+      expect((await service.getFinancialNote(a.id, admin)).note.origin).toBe(
+        "manual"
+      );
+      await returns.cancelNoteReturn(a.id, admin);
+      expect(
+        (await client.query(`select status from "reverseLogistics" where id=1`))
+          .rows[0].status
+      ).toBe("pendiente");
+      await returns.requestNoteReturn({ ...req, noteId: b.id }, admin);
+      await database.updateReverseLogisticStatus(1, "rechazada", 1);
+      expect(
+        (await returns.noteReturnOptions({ noteId: b.id, invoiceId: 1 }, admin))
+          .link
+      ).toBeNull();
+      expect(
+        (await client.query(`select "currentStock" from "inventoryItems"`)).rows[0]
+          .currentStock
+      ).toBe("1.00");
+    });
+    it("shows the conflicting historical reference and reuses a matching proven warehouse movement without touching stock", async () => {
+      const returns = await import("./supplierNoteReturns");
+      await setupReturn(true, 8);
+      await client.query(`update receipts set status='completa' where id=1`);
+      const input = draft("credit", "200");
+      input.lines[0].taxAmount = "30";
+      input.lines[0].taxCode = "ISV15";
+      input.allocations[0].amount = "230";
+      const note = await create(input);
+      const request = {
+        noteId: note.id,
+        invoiceId: 1,
+        existingReturnId: 1,
+        items: [{ receiptItemId: 1, quantity: "2.00" }],
+      };
+      await client.query(
+        `update "reverseLogistics" set status='aprobada' where id=1`
+      );
+      let options = await returns.noteReturnOptions(
+        { noteId: note.id, invoiceId: 1 },
+        admin
+      );
+      expect(options.occupiedReturns[0].reason).toMatch(/no acredita/);
+      await expect(returns.requestNoteReturn(request, admin)).rejects.toThrow(
+        /evidencia/
+      );
+      await client.query(
+        `update "reverseLogistics" set "sapDocumentNumber"='NC-P1-00000088',"sapDocumentType"='nota_credito',"processedAt"=now(),"processedById"=1 where id=1`
+      );
+      options = await returns.noteReturnOptions(
+        { noteId: note.id, invoiceId: 1 },
+        admin
+      );
+      expect(options.occupiedReturns[0]).toMatchObject({
+        returnNumber: "DEV-P1-00000001",
+        documentNumber: "NC-P1-00000088",
+      });
+      await expect(returns.requestNoteReturn(request, admin)).rejects.toThrow(
+        /NC-P1-00000088/
+      );
+      await client.query(
+        `update "reverseLogistics" set "sapDocumentNumber"=$1 where id=1`,
+        [note.documentNumber]
+      );
+      options = await returns.noteReturnOptions(
+        { noteId: note.id, invoiceId: 1 },
+        admin
+      );
+      expect(options.returns[0]).toMatchObject({ id: 1, confirmed: true });
+      await expect(
+        returns.requestNoteReturn(
+          { ...request, existingReturnId: undefined },
+          admin
+        )
+      ).rejects.toThrow(/Ya existe/);
+      await returns.requestNoteReturn(request, admin);
+      await returns.requestNoteReturn(request, admin);
+      expect((await database.generateSupplierReturnCreditNote(1, 1)).noteId).toBe(
+        note.id
+      );
+      expect(
+        (await client.query(`select "currentStock" from "inventoryItems"`)).rows[0]
+          .currentStock
+      ).toBe("8.00");
+      expect(
+        (await client.query(`select count(*)::int n from "financialNotes"`)).rows[0]
+          .n
+      ).toBe(1);
+      const second = await create(input);
+      const other = await returns.noteReturnOptions(
+        { noteId: second.id, invoiceId: 1 },
+        admin
+      );
+      expect(other.occupiedReturns[0]).toMatchObject({
+        noteId: note.id,
+        documentNumber: note.documentNumber,
+      });
+    });
+    it("requires documented fiscal differences on a return started in Logistics and resets acceptance after a new rejection", async () => {
+      const returns = await import("./supplierNoteReturns");
+      await setupReturn();
+      const result = await database.generateSupplierReturnCreditNote(1, 1);
+      const noteId = result.noteId!;
+      const input = draft("credit", "210");
+      const source = await returns.noteReturnOptions(
+        { noteId, invoiceId: 1 },
+        admin
+      );
+      expect(source.link).toMatchObject({
+        id: 1,
+        estimatedBase: "200.0000",
+        estimatedTax: "30.0000",
+        items: [{ receiptItemId: 1, quantity: "2.00" }],
+      });
+      await service.updateFinancialNote(noteId, { ...input, ...fiscal }, admin);
+      const support = await service.createFinancialNoteAttachment(
+        {
+          entityId: noteId,
+          fileName: "Original.pdf",
+          fileKey: "test/original",
+          fileUrl: "/original",
+          mimeType: "application/pdf",
+          fileSize: 10,
+          uploadedById: 1,
+        },
+        admin
+      );
+      await expect(
+        service.transitionFinancialNote(noteId, "review", undefined, admin)
+      ).rejects.toThrow(/diferencia/);
+      await expect(
+        returns.documentNoteReturnDifference(
+          { noteId, reason: "Reconocimiento parcial del proveedor" },
+          admin
+        )
+      ).rejects.toThrow(/soporte/);
+      await returns.documentNoteReturnDifference(
+        {
+          noteId,
+          reason: "Reconocimiento parcial del proveedor",
+          supportAttachmentId: support.id,
+        },
+        admin
+      );
+      await service.transitionFinancialNote(noteId, "review", undefined, admin);
+      await returns.approveNoteReturnDifference(noteId, accountant);
+      await service.transitionFinancialNote(
+        noteId,
+        "reject",
+        "Solicitar corrección de la documentación",
+        accountant
+      );
+      const rejected = await returns.noteReturnOptions(
+        { noteId, invoiceId: 1 },
+        admin
+      );
+      expect(rejected.link?.approvedAt).toBeNull();
+      expect(
+        (await client.query(`select "currentStock" from "inventoryItems"`)).rows[0]
+          .currentStock
+      ).toBe("8.00");
+    });
     it("creates one proportional return draft and one stock movement despite retries; void does not restore stock", async () => {
       await setupReturn();
       await client.query(`update invoices set status='borrador' where id=1`);
@@ -908,6 +1297,349 @@ describeDb(
       ).toBe("1.00");
     });
 
+    async function postReturnWithPayment(bankAmount: number, fractional = false) {
+      await setupReturn();
+      if (fractional) {
+        // Two units out of ten give a fiscal credit of 230.0025.
+        await client.query(
+          `update "invoiceItems" set "taxAmount"=150.0125,total=1150.0125 where "invoiceId"=1`
+        );
+      }
+      const batch = await reserve(bankAmount);
+      await client.query(
+        `update "treasuryPaymentItems" set status='contabilizada',"bankPaidAmount"=$1,"activeReservation"=false where "batchId"=$2`,
+        [bankAmount, batch.id]
+      );
+      const { noteId } = await database.generateSupplierReturnCreditNote(1, 1);
+      const id = noteId!;
+      await client.query(
+        `update "financialNotes" set cai=$2,"fiscalNumber"=$3,"documentRangeStart"=$4,"documentRangeEnd"=$5,
+            "documentDate"=$6,"documentDueDate"=$7,"emissionDeadline"=$8 where id=$1`,
+        [
+          id,
+          fiscal.cai,
+          fiscal.fiscalNumber,
+          fiscal.documentRangeStart,
+          fiscal.documentRangeEnd,
+          fiscal.documentDate,
+          fiscal.documentDueDate,
+          fiscal.emissionDeadline,
+        ]
+      );
+      await service.createFinancialNoteAttachment(
+        {
+          entityId: id,
+          fileName: "nc.pdf",
+          fileKey: "test/nc",
+          fileUrl: "/nc",
+          mimeType: "application/pdf",
+          fileSize: 42,
+          uploadedById: 1,
+        },
+        admin
+      );
+      await service.transitionFinancialNote(id, "review", undefined, admin);
+      const credit = await import("./supplierCredits");
+      const preview = await credit.supplierCreditDetail(id, accountant);
+      await service.transitionFinancialNote(
+        id,
+        "account",
+        undefined,
+        accountant,
+        preview.previewOriginApplied
+      );
+      return { credit, id };
+    }
+    it("settles the origin first and applies a reusable credit across projects without recording another bank payment", async () => {
+      const { credit, id } = await postReturnWithPayment(900);
+      expect(await credit.supplierCreditDetail(id, accountant)).toMatchObject({
+        originApplied: "100.0000",
+        issued: "130.0000",
+        available: "130.0000",
+      });
+      expect(await balance()).toBe("0.0000");
+      await client.query(`update invoices set "projectId"=2 where id=2`);
+      const scoped = {
+        id: 1,
+        role: "user",
+        buildreqRole: "administrador_proyecto",
+        assignedProjectId: 2,
+      };
+      expect(
+        (await credit.availableSupplierCredits({ invoiceId: 2 }, scoped)).total
+      ).toBe(0);
+      await expect(
+        credit.applySupplierCredit(
+          { noteId: id, invoiceId: 2, amount: "30", requestKey: randomUUID() },
+          scoped
+        )
+      ).rejects.toThrow();
+      const apply = {
+        noteId: id,
+        invoiceId: 2,
+        amount: "30",
+        requestKey: randomUUID(),
+      };
+      const [a, b] = await Promise.all([
+        credit.applySupplierCredit(apply, accountant),
+        credit.applySupplierCredit(apply, accountant),
+      ]);
+      expect(b.id).toBe(a.id);
+      expect(await balance(2)).toBe("970.0000");
+      await client.query(`insert into "invoiceSettlementSettings" (id,enabled,"activatedAt","activatedById") values (1,true,now(),1)
+        on conflict (id) do update set enabled=true,"activatedAt"=now(),"activatedById"=1`);
+      await expect(client.query(`insert into "invoiceSettlementPolicies" ("invoiceId",version,source,"activatedById") values (2,'document_cents_v1','new_invoice',1)`))
+        .rejects.toThrow(/historial de saldo a favor/);
+      await client.query(`update "invoiceSettlementSettings" set enabled=false,"activatedAt"=null,"activatedById"=null where id=1`);
+      const list = await treasury.listEligibleTreasuryInvoices({
+        projectId: 2,
+        suggestSupplierCredits: true,
+      });
+      expect(list.find((r) => r.invoice.id === 2)?.money).toMatchObject({
+        supplierCreditApplied: 30,
+        availableAmount: 970,
+        paidAmount: 0,
+      });
+      expect(Number(list[0].availableSupplierCredit)).toBe(100);
+      await expect(
+        service.transitionFinancialNote(id, "void", "Crédito en uso", accountant)
+      ).rejects.toThrow();
+      await credit.reverseSupplierCreditMovement(
+        { movementId: a.id, reason: "Aplicación en factura equivocada" },
+        accountant
+      );
+      expect(await balance(2)).toBe("1000.0000");
+      expect((await credit.supplierCreditDetail(id, accountant)).available).toBe(
+        "130.0000"
+      );
+    });
+    it("retains the fractional credit on a fully paid origin and reserves and reconciles the cent-rounded bank refund", async () => {
+      const { credit, id } = await postReturnWithPayment(1000, true);
+      expect(await credit.supplierCreditDetail(id, admin)).toMatchObject({
+        issued: "230.0025",
+        originApplied: "0.0000",
+      });
+      const proof = await service.createFinancialNoteAttachment(
+        {
+          entityId: id,
+          fileName: "deposito.pdf",
+          fileKey: "test/deposito",
+          fileUrl: "/deposito",
+          mimeType: "application/pdf",
+          fileSize: 42,
+          uploadedById: 1,
+          category: "supplier_refund",
+        },
+        admin
+      );
+      const uploadedAgain = await service.createFinancialNoteAttachment(
+        {
+          entityId: id,
+          fileName: "copia.pdf",
+          fileKey: "test/copia",
+          fileUrl: "/copia",
+          mimeType: "application/pdf",
+          fileSize: 42,
+          uploadedById: 1,
+          category: "supplier_refund",
+        },
+        admin
+      );
+      const refund = {
+        noteId: id,
+        bankAmount: "230.00",
+        receivedDate: "2026-12-01",
+        reference: "BANCO-123",
+        attachmentId: proof.id,
+        settleRounding: true,
+        requestKey: randomUUID(),
+      };
+      const m = await credit.requestSupplierRefund(refund, admin);
+      const duplicate = {
+        ...refund,
+        attachmentId: uploadedAgain.id,
+        reference: "  banco-123 ",
+        requestKey: randomUUID(),
+      };
+      await expect(credit.requestSupplierRefund(duplicate, admin)).rejects.toThrow(
+        /depósito bancario ya/
+      );
+      expect((await credit.requestSupplierRefund(refund, admin)).id).toBe(m.id);
+      expect(
+        (await credit.availableSupplierCredits({ pendingRefunds: true }, admin))
+          .total
+      ).toBe(1);
+      expect(await credit.supplierCreditDetail(id, admin)).toMatchObject({
+        reserved: "230.0025",
+        available: "0.0000",
+      });
+      await expect(
+        credit.applySupplierCredit(
+          { noteId: id, invoiceId: 2, amount: "1", requestKey: randomUUID() },
+          accountant
+        )
+      ).rejects.toThrow();
+      await credit.decideSupplierRefund(
+        { movementId: m.id, decision: "confirm" },
+        accountant
+      );
+      const result = await credit.supplierCreditDetail(id, admin);
+      expect(result).toMatchObject({
+        refunded: "230.0025",
+        reserved: "0.0000",
+        available: "0.0000",
+      });
+      expect(result.movements[0]).toMatchObject({
+        bankAmount: "230.00",
+        roundingAdjustment: "0.0025",
+        status: "confirmed",
+      });
+      await expect(credit.requestSupplierRefund(duplicate, admin)).rejects.toThrow(
+        /depósito bancario ya/
+      );
+      const otherProject = {
+        id: 1,
+        role: "user",
+        buildreqRole: "administrador_proyecto",
+        assignedProjectId: 2,
+      };
+      await expect(credit.supplierCreditDetail(id, otherProject)).rejects.toThrow(
+        /permisos/
+      );
+      expect(await balance()).toBe("0.0000");
+      expect(
+        (await client.query('select count(*)::int n from "treasuryPaymentItems"'))
+          .rows[0].n
+      ).toBe(1);
+      await credit.reverseSupplierCreditMovement(
+        { movementId: m.id, reason: "Rectificar soporte bancario" },
+        accountant
+      );
+      const corrected = await credit.requestSupplierRefund(duplicate, admin);
+      await credit.decideSupplierRefund(
+        {
+          movementId: corrected.id,
+          decision: "reject",
+          reason: "Revisar depósito",
+        },
+        accountant
+      );
+      expect((await credit.supplierCreditDetail(id, admin)).available).toBe(
+        "230.0025"
+      );
+    });
+    it("uses one credit for a partial refund and for the full document-cent balance of a different project", async () => {
+      const { credit, id } = await postReturnWithPayment(1000);
+      const proof = await service.createFinancialNoteAttachment(
+        {
+          entityId: id,
+          fileName: "partial.pdf",
+          fileKey: "test/partial",
+          fileUrl: "/partial",
+          mimeType: "application/pdf",
+          fileSize: 42,
+          uploadedById: 1,
+          category: "supplier_refund",
+        },
+        admin,
+      );
+      const refund = await credit.requestSupplierRefund(
+        {
+          noteId: id,
+          bankAmount: "30.00",
+          receivedDate: "2026-12-01",
+          reference: "PARTIAL",
+          attachmentId: proof.id,
+          requestKey: randomUUID(),
+          settleRounding: false,
+        },
+        admin,
+      );
+      await credit.decideSupplierRefund(
+        { movementId: refund.id, decision: "confirm" },
+        accountant,
+      );
+      await client.query(
+        `update invoices set total=199.9951,"netPayable"=199.9951,"projectId"=2 where id=2`,
+      );
+      await client.query(`insert into "invoiceSettlementSettings" (id,enabled,"activatedAt","activatedById")
+            values (1,true,now(),1) on conflict (id) do update set enabled=excluded.enabled,
+            "activatedAt"=excluded."activatedAt","activatedById"=excluded."activatedById";
+            insert into "invoiceSettlementPolicies" ("invoiceId",version,source,"activatedById") values (2,'document_cents_v1','new_invoice',1);
+            update "invoiceSettlementSettings" set enabled=false,"activatedAt"=null,"activatedById"=null where id=1`);
+      await credit.applySupplierCredit(
+        { noteId: id, invoiceId: 2, amount: "200", requestKey: randomUUID() },
+        accountant,
+      );
+      expect(await balance(2)).toBe("0.0000");
+      expect(await credit.supplierCreditDetail(id, accountant)).toMatchObject({
+        applied: "200.0000",
+        refunded: "30.0000",
+        available: "0.0000",
+      });
+      expect(
+        (await credit.availableSupplierCredits({ invoiceId: 2 }, accountant))
+          .appliedHere,
+      ).toEqual([expect.objectContaining({ noteId: id, amount: "200.0000" })]);
+      expect(
+        (await treasury.listEligibleTreasuryInvoices({ projectId: 2 })).map(
+          (r) => r.invoice.id,
+        ),
+      ).not.toContain(2);
+      const { getInvoiceSettlementMap } = await import("./invoiceSettlement");
+      const snapshot = (
+        await getInvoiceSettlementMap((await database.getDb())!, [2])
+      ).get(2);
+      expect(snapshot).toMatchObject({
+        cashAfterSupplierCredit: 0,
+        appliedSupplierCredit: 200,
+      });
+      expect(
+        (
+          await client.query(
+            'select id from "treasuryPaymentItems" where "invoiceId"=2',
+          )
+        ).rows,
+      ).toHaveLength(0);
+    });
+    it("serializes credit usage among invoices and with Treasury reservations on the same invoice", async () => {
+      const { credit, id } = await postReturnWithPayment(1000);
+      const results = await Promise.allSettled(
+        [2, 3].map((invoiceId) =>
+          credit.applySupplierCredit(
+            { noteId: id, invoiceId, amount: "180", requestKey: randomUUID() },
+            accountant
+          )
+        )
+      );
+      expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      expect((await credit.supplierCreditDetail(id, admin)).available).toBe(
+        "50.0000"
+      );
+      const race = await Promise.allSettled([
+        credit.applySupplierCredit(
+          { noteId: id, invoiceId: 4, amount: "50", requestKey: randomUUID() },
+          accountant
+        ),
+        treasury.createTreasuryBatch({
+          actor: admin,
+          projectId: 1,
+          currency: "HNL",
+          requestedPaymentDate: new Date("2026-12-01"),
+          items: [{ invoiceId: 4, requestedAmount: 1000 }],
+        }),
+      ]);
+      expect(race.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      await client.query(
+        `update invoices set currency='USD', "exchangeRate"=26, "exchangeRateDate"='2026-12-01' where id=5`
+      );
+      await expect(
+        credit.applySupplierCredit(
+          { noteId: id, invoiceId: 5, amount: "1", requestKey: randomUUID() },
+          accountant
+        )
+      ).rejects.toThrow(/moneda/);
+    });
     it("blocks reopening or restoring reservations consumed by a posted credit", async () => {
       const batch = await reserve(600);
       await client.query(

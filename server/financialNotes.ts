@@ -1,8 +1,9 @@
 import { canReadRetentionDocuments } from "../shared/retention-documents";
 import {
   invoiceCommittedMoneySql,
+  invoiceCashAfterSupplierCreditSql,
   invoiceNoteBalanceSql,
-  invoiceSettlementNetSql,
+  invoiceReturnOriginCapacitySql,
   invoiceSettlementPolicyExistsSql,
 } from "./invoiceMoney";
 import { TRPCError } from "@trpc/server";
@@ -23,6 +24,7 @@ import {
   canAccountFinancialNotes,
   canPrepareFinancialNotes,
   canReadFinancialNotes,
+  canRequestSupplierRefund,
   noteMoneyString,
   noteMoneyUnits,
   sumNoteMoney,
@@ -372,6 +374,7 @@ export async function listFinancialNotes(
     projectId?: number;
     supplierId?: number;
     invoiceId?: number;
+    hasSupplierCredit?: boolean;
     dateFrom?: string;
     dateTo?: string;
   },
@@ -387,6 +390,8 @@ export async function listFinancialNotes(
   const restricted =
     !canPrepareFinancialNotes(user) && !canAccountFinancialNotes(user);
   const filter = sql`n.origin <> 'retentions' and n.type=${input.type} and n."deletedAt" is null and ${scope(user, sql`n."projectId"`)}
+    and (${!input.hasSupplierCredit} or (n."supplierCreditEnabled" and n.status='registrada' and n.total-n."originAppliedAmount" >
+      (select coalesce(sum(m.amount),0) from "supplierCreditMovements" m where m."noteId"=n.id and m.status in ('pending','confirmed'))))
     and (${input.projectId ?? null}::int is null or n."projectId"=${input.projectId ?? null})
     and (${input.supplierId ?? null}::int is null or n."supplierId"=${input.supplierId ?? null})
     and (${input.status ?? null}::text is null or n.status=${input.status ?? null})
@@ -406,7 +411,7 @@ export async function listFinancialNotes(
     FinancialNote & { supplierName: string; projectName: string }
   >(
     db,
-    sql`select n.id,n.type,n.origin,n."documentNumber",n."fiscalNumber",n.status,n."projectId",n."supplierId",n.currency,n.total,n."createdAt",s.name "supplierName",p.name "projectName" from "financialNotes" n join suppliers s on s.id=n."supplierId" join projects p on p.id=n."projectId" where ${filter} order by n."createdAt" desc,n.id desc limit ${pageSize} offset ${(page - 1) * pageSize}`
+    sql`select n.id,n.type,n.origin,n."supplierCreditEnabled",n."originAppliedAmount",n."documentNumber",n."fiscalNumber",n.status,n."projectId",n."supplierId",n.currency,n.total,n."createdAt",s.name "supplierName",p.name "projectName" from "financialNotes" n join suppliers s on s.id=n."supplierId" join projects p on p.id=n."projectId" where ${filter} order by n."createdAt" desc,n.id desc limit ${pageSize} offset ${(page - 1) * pageSize}`
   );
   return { items, total: total as number, page, pageSize, totalPages };
 }
@@ -570,7 +575,8 @@ async function prepareLines(
   tx: Executor,
   type: FinancialNoteType,
   lines: NoteDraftInput["lines"],
-  previous: NoteLine[] = []
+  previous: NoteLine[] = [],
+  returnCredit = false
 ) {
   const concepts = await noteRows<NoteConcept>(
     tx,
@@ -607,7 +613,10 @@ async function prepareLines(
       bad("Los conceptos de retención no admiten ISV adicional");
     if (noteMoneyUnits(line.baseAmount) === BigInt(0) && !concept.allowsTaxOnly)
       bad("Solo los conceptos de corrección de impuesto admiten base cero");
-    if (!concept.allowsTaxOnly) {
+    const supplierReturnLine = returnCredit && concept.code === "NC-C01";
+    if (supplierReturnLine && !line.taxCode && noteMoneyUnits(line.taxAmount) > BigInt(0))
+      bad("Seleccione el impuesto que corresponde al ISV del documento de devolución");
+    if (!concept.allowsTaxOnly && !supplierReturnLine) {
       const calculated = calculatePurchaseOrderLineAmounts({
         quantity: 1,
         unitPrice: Number(line.baseAmount),
@@ -672,6 +681,11 @@ async function replaceAllocations(
     );
 }
 
+function assertReturnCreditLines(type: FinancialNoteType, lines: Array<{code: string}>, allocations: Array<{invoiceId: number}>) {
+  if (type !== "credit" || allocations.length !== 1 || !lines.length || lines.some(line => line.code !== "NC-C01"))
+    bad("La devolución requiere una factura de origen y conceptos NC-C01");
+}
+
 export async function createFinancialNote(
   input: NoteDraftInput & { requestKey: string },
   user: NoteActor
@@ -706,14 +720,15 @@ export async function createFinancialNote(
       input.allocations.map(a => a.invoiceId),
       user
     );
-    const lines = await prepareLines(tx, input.type, input.lines);
-    if (input.type === "credit")
+    const lines = await prepareLines(tx, input.type, input.lines, [], !!input.returnCredit);
+    if (input.returnCredit) assertReturnCreditLines(input.type, lines, input.allocations);
+    else if (input.type === "credit")
       for (const allocation of input.allocations)
         await assertAvailable(tx, allocation.invoiceId, allocation.amount);
     const number = await allocateNumber(tx, first.projectId, input.type);
     const [note] = await noteRows<FinancialNote>(
       tx,
-      sql`insert into "financialNotes" (type,origin,"documentNumber","requestKey","projectId","supplierId",currency,"createdById") values (${input.type},'manual',${number},${key},${first.projectId},${first.supplierId},${first.currency},${user.id}) returning *`
+      sql`insert into "financialNotes" (type,origin,"supplierCreditEnabled","documentNumber","requestKey","projectId","supplierId",currency,"createdById") values (${input.type},'manual',${!!input.returnCredit},${number},${key},${first.projectId},${first.supplierId},${first.currency},${user.id}) returning *`
     );
     await saveFiscal(tx, note.id, input);
     await replaceLines(tx, note.id, lines);
@@ -776,7 +791,7 @@ export async function updateFinancialNote(
   const db = await database();
   return db.transaction(async tx => {
     await enabled(tx);
-    const { note } = await lockNote(
+    const { note, allocations: originalAllocations } = await lockNote(
       tx,
       id,
       user,
@@ -858,14 +873,23 @@ export async function updateFinancialNote(
           input.allocations[0].invoiceId !== note.sourceInvoiceId)
       )
         bad("La devolución debe conservar su factura de origen");
-      if (note.origin === "manual" && note.type === "credit")
+      const returnCredit = note.supplierCreditEnabled || !!input.returnCredit;
+      if (returnCredit && (originalAllocations.length !== 1 || input.allocations.length !== 1 ||
+        originalAllocations[0].invoiceId !== input.allocations[0].invoiceId))
+        bad("La devolución debe conservar su única factura de origen");
+      if (!returnCredit && note.origin === "manual" && note.type === "credit")
         for (const allocation of input.allocations)
           await assertAvailable(tx, allocation.invoiceId, allocation.amount);
       const previous = await noteRows<NoteLine>(
         tx,
         sql`select * from "financialNoteLines" where "noteId"=${id} order by id`
       );
-      const lines = await prepareLines(tx, note.type, input.lines, previous);
+      const lines = await prepareLines(tx, note.type, input.lines, previous, returnCredit);
+      if (returnCredit) {
+        assertReturnCreditLines(note.type, lines, input.allocations);
+        if (!note.supplierCreditEnabled)
+          await tx.execute(sql`update "financialNotes" set "supplierCreditEnabled"=true where id=${id}`);
+      }
       await replaceLines(tx, id, lines);
       await replaceAllocations(tx, id, input.allocations);
     }
@@ -881,14 +905,14 @@ export async function recalculateInvoiceNotes(
 ) {
   for (const id of Array.from(new Set(invoiceIds)).sort((a, b) => a - b)) {
     await tx.execute(
-      sql`with totals as (select coalesce(sum(a.amount) filter(where n.type='credit' and n.origin<>'retentions'),0) credit,coalesce(sum(a.amount) filter(where n.type='debit'),0) debit from "financialNoteInvoices" a join "financialNotes" n on n.id=a."noteId" where a."invoiceId"=${id} and n.status='registrada' and n."deletedAt" is null) update invoices i set "creditNoteTotal"=t.credit,"debitNoteTotal"=t.debit,"netPayable"=i.total-i."retentionTotal"-i."otherRetentionTotal"-i."documentDiscountTotal"-t.credit+t.debit,"updatedAt"=now() from totals t where i.id=${id}`
+      sql`with totals as (select coalesce(sum(case when n."supplierCreditEnabled" then n."originAppliedAmount" else a.amount end) filter(where n.type='credit' and n.origin<>'retentions'),0) credit,coalesce(sum(a.amount) filter(where n.type='debit'),0) debit from "financialNoteInvoices" a join "financialNotes" n on n.id=a."noteId" where a."invoiceId"=${id} and n.status='registrada' and n."deletedAt" is null) update invoices i set "creditNoteTotal"=t.credit,"debitNoteTotal"=t.debit,"netPayable"=i.total-i."retentionTotal"-i."otherRetentionTotal"-i."documentDiscountTotal"-t.credit+t.debit,"updatedAt"=now() from totals t where i.id=${id}`
     );
     // A four-decimal source can still be valid while its document-cent target
     // drops below an existing reservation. Verify the actual cash obligation in
     // this transaction rather than allowing an extra cent through a raw balance.
     const [settlement] = await noteRows<{ exceeded: boolean }>(
       tx,
-      sql`select (i."netPayable"<0 or ${invoiceSettlementNetSql(sql`i.id`, sql`i."netPayable"`)}
+      sql`select (i."netPayable"<0 or ${invoiceCashAfterSupplierCreditSql(sql`i.id`, sql`i."netPayable"`)}
           < ${invoiceCommittedMoneySql(sql`i.id`)}) as exceeded
         from invoices i where i.id=${id}
           and ${invoiceSettlementPolicyExistsSql(sql`i.id`)}`
@@ -899,11 +923,19 @@ export async function recalculateInvoiceNotes(
       );
   }
 }
+export async function previewOriginApplication(tx: Executor, invoiceId: number, total: string) {
+  const [result] = await noteRows<{amount: string}>(tx, sql`
+    select least(${total}::numeric, ${invoiceReturnOriginCapacitySql(sql`i.id`, sql`i."netPayable"`)})::numeric(14,4)::text amount
+    from invoices i where i.id=${invoiceId}`);
+  if (!result) bad("Factura de origen no encontrada");
+  return result.amount;
+}
 export async function transitionFinancialNote(
   id: number,
   action: "review" | "account" | "reject" | "void" | "remove",
   comment: string | undefined,
-  user: NoteActor
+  user: NoteActor,
+  expectedOriginApplied?: string
 ) {
   const db = await database();
   return db.transaction(async tx => {
@@ -914,6 +946,13 @@ export async function transitionFinancialNote(
       user,
       ["account", "reject", "void"].includes(action) ? "account" : "prepare"
     );
+    let originApplied = note.originAppliedAmount;
+    if (action === "account" && note.supplierCreditEnabled) {
+      if (expectedOriginApplied === undefined)
+        throw new TRPCError({code:"CONFLICT", message:"Revise y confirme la distribución entre la factura de origen y el saldo a favor."});
+      if (note.status === "registrada" && originApplied !== null && noteMoneyUnits(expectedOriginApplied) === noteMoneyUnits(originApplied))
+        return {id};
+    }
     if (action === "review" || action === "account") {
       if (
         action === "review" &&
@@ -947,7 +986,18 @@ export async function transitionFinancialNote(
       );
       if (!attached)
         bad("Adjunte al menos un archivo antes de enviar la nota a revisión");
-      if (note.type === "credit" && note.origin !== "retentions")
+      const { assertNoteReturnReady } = await import("./supplierNoteReturns");
+      await assertNoteReturnReady(tx, note.id, action);
+      if (note.supplierCreditEnabled) {
+        assertReturnCreditLines(note.type, lines, allocations);
+        if (note.origin !== "supplier_return" || note.sourceInvoiceId !== first.id)
+          bad("Bodega debe confirmar la devolución de la factura de origen");
+        if (action === "account") {
+          originApplied = await previewOriginApplication(tx, first.id, note.total);
+          if (expectedOriginApplied !== undefined && noteMoneyUnits(expectedOriginApplied) !== noteMoneyUnits(originApplied))
+            throw new TRPCError({ code: "CONFLICT", message: "Cambió el saldo de origen. Actualice y confirme la nueva distribución." });
+        }
+      } else if (note.type === "credit" && note.origin !== "retentions")
         for (const a of allocations)
           await assertAvailable(tx, a.invoiceId, a.amount);
     }
@@ -959,12 +1009,23 @@ export async function transitionFinancialNote(
     )
       bad("Ingrese un motivo de al menos cinco caracteres");
     if (action === "void" && note.status === "anulada") return { id };
+    if (action === "void" && note.supplierCreditEnabled) {
+      const [active] = await noteRows(tx, sql`select id from "supplierCreditMovements" where "noteId"=${id} and status in ('pending','confirmed') limit 1`);
+      if (active) bad("Resuelva los reembolsos pendientes y revierta los movimientos confirmados antes de anular esta nota");
+    }
     if (
       action === "remove" &&
       (!["borrador", "rechazada"].includes(note.status) ||
         note.origin !== "manual")
     )
       bad("Solo puede eliminar borradores manuales o rechazados");
+    if (action === "remove" || action === "void") {
+      const {cancelPendingNoteReturn} = await import("./supplierNoteReturns");
+      await cancelPendingNoteReturn(tx,id,user.id);
+    } else if (action === "reject") {
+      const {resetNoteReturnApproval} = await import("./supplierNoteReturns");
+      await resetNoteReturnApproval(tx,id);
+    }
     const next =
       action === "review"
         ? "revisada"
@@ -976,7 +1037,7 @@ export async function transitionFinancialNote(
               ? "anulada"
               : note.status;
     await tx.execute(
-      sql`update "financialNotes" set status=${next},"updatedAt"=now(),"deletedAt"=${action === "remove" ? new Date() : null} where id=${id}`
+      sql`update "financialNotes" set status=${next},"originAppliedAmount"=${originApplied},"updatedAt"=now(),"deletedAt"=${action === "remove" ? new Date() : null} where id=${id}`
     );
     if (
       action === "account" ||
@@ -1107,7 +1168,7 @@ export async function createSupplierReturnNote(
   const number = await allocateNumber(tx, invoice.projectId, "credit");
   const [note] = await noteRows<FinancialNote>(
     tx,
-    sql`insert into "financialNotes" (type,origin,"documentNumber","projectId","supplierId",currency,"sourceInvoiceId","sourceReturnId","createdById",notes) values ('credit','supplier_return',${number},${invoice.projectId},${invoice.supplierId},${invoice.currency},${invoice.id},${returnId},${actorId},${source.justification}) returning *`
+    sql`insert into "financialNotes" (type,origin,"supplierCreditEnabled","documentNumber","projectId","supplierId",currency,"sourceInvoiceId","sourceReturnId","createdById",notes) values ('credit','supplier_return',true,${number},${invoice.projectId},${invoice.supplierId},${invoice.currency},${invoice.id},${returnId},${actorId},${source.justification}) returning *`
   );
   await replaceLines(tx, note.id, lines);
   await replaceAllocations(tx, note.id, [
@@ -1139,9 +1200,17 @@ export async function createFinancialNoteAttachment(
   const db = await database();
   return db.transaction(async tx => {
     const { note } = await lockNote(tx, data.entityId, user);
-    assertFinancialNoteAccess(note, user, "prepare");
-    if (!["borrador", "rechazada"].includes(note.status))
-      bad("Solo puede modificar adjuntos de notas en borrador o rechazadas");
+    if (data.category === "supplier_refund") {
+      if (!canRequestSupplierRefund(user) || note.status !== "registrada" || !note.supplierCreditEnabled)
+        bad("Solo Tesorería puede adjuntar evidencia de reembolso a una nota contabilizada con saldo a favor");
+      const [free] = await noteRows(tx, sql`select ${note.total}::numeric-${note.originAppliedAmount}::numeric > coalesce(sum(amount),0) ok
+        from "supplierCreditMovements" where "noteId"=${note.id} and status in ('pending','confirmed')`);
+      if (!free.ok) bad("La nota ya no tiene saldo a favor disponible");
+    } else {
+      assertFinancialNoteAccess(note, user, "prepare");
+      if (!["borrador", "rechazada"].includes(note.status))
+        bad("Solo puede modificar adjuntos de notas en borrador o rechazadas");
+    }
     const [attachment] = await noteRows<{ id: number }>(
       tx,
       sql`insert into attachments ("entityType","entityId","fileName","fileKey","fileUrl","mimeType","fileSize",category,"uploadedById") values ('financial_note',${data.entityId},${data.fileName},${data.fileKey},${data.fileUrl},${data.mimeType},${data.fileSize},${data.category ?? "otro"},${data.uploadedById}) returning id`
@@ -1165,6 +1234,9 @@ export async function deleteFinancialNoteAttachment(
     assertFinancialNoteAccess(note, user, "prepare");
     if (!["borrador", "rechazada"].includes(note.status))
       bad("Solo puede modificar adjuntos de notas en borrador o rechazadas");
+    const [difference] = await noteRows(tx, sql`select 1 from "supplierNoteReturnLinks"
+      where "noteId"=${note.id} and "supportAttachmentId"=${attachmentId} limit 1`);
+    if (difference) bad("Este archivo respalda la diferencia de una devolución");
     await tx.execute(sql`delete from attachments where id=${attachmentId}`);
     await event(tx, note.id, user.id, "adjunto_eliminado", attachment.fileName);
     return { fileKey: attachment.fileKey as string };
