@@ -3,46 +3,14 @@ import { z } from "zod";
 import { protectedProcedure, router } from "../_core/trpc";
 import * as db from "../db";
 import { listWarehouseExitsPage } from "../paginatedLists";
-import { applyProjectScope, canAccessProject } from "../projectAccess";
-
-function canManageWarehouseExits(user: {
-  role: string;
-  buildreqRole?: string | null;
-}) {
-  return (
-    user.role === "admin" ||
-    user.buildreqRole === "jefe_bodega_central" ||
-    user.buildreqRole === "administracion_central" ||
-    user.buildreqRole === "bodeguero_proyecto"
-  );
-}
-
-function assertProjectScopedAccess(
-  user: {
-    role: string;
-    buildreqRole?: string | null;
-    assignedProjectId?: number | null;
-    assignedProjectIds?: number[] | null;
-  },
-  projectId: number
-) {
-  if (user.role === "admin") return;
-  if (user.buildreqRole !== "bodeguero_proyecto") return;
-  if (!canAccessProject(user, projectId)) {
-    throw new TRPCError({
-      code: "FORBIDDEN",
-      message: "No tiene acceso a salidas de bodega de otro proyecto",
-    });
-  }
-}
+import { applyProjectScope, type ProjectScopedUser } from "../projectAccess";
+import {
+  assertWarehouseExitProjectAccess,
+  canManageWarehouseExits,
+} from "../warehouseExitAccess";
 
 async function assertWarehouseExitAccessForMutation(
-  user: {
-    role: string;
-    buildreqRole?: string | null;
-    assignedProjectId?: number | null;
-    assignedProjectIds?: number[] | null;
-  },
+  user: ProjectScopedUser,
   id: number
 ) {
   if (user.buildreqRole !== "bodeguero_proyecto") return;
@@ -54,7 +22,7 @@ async function assertWarehouseExitAccessForMutation(
       message: "Salida de bodega no encontrada",
     });
   }
-  assertProjectScopedAccess(user, detail.warehouseExit.projectId);
+  assertWarehouseExitProjectAccess(user, detail.warehouseExit.projectId);
 }
 
 export const warehouseExitsRouter = router({
@@ -141,7 +109,10 @@ export const warehouseExitsRouter = router({
           message: "Salida de bodega no encontrada",
         });
       }
-      assertProjectScopedAccess(ctx.user, detail.warehouseExit.projectId);
+      assertWarehouseExitProjectAccess(
+        ctx.user,
+        detail.warehouseExit.projectId
+      );
 
       return detail;
     }),
@@ -162,7 +133,10 @@ export const warehouseExitsRouter = router({
           message: "Salida de bodega no encontrada",
         });
       }
-      assertProjectScopedAccess(ctx.user, detail.warehouseExit.projectId);
+      assertWarehouseExitProjectAccess(
+        ctx.user,
+        detail.warehouseExit.projectId
+      );
       return {
         id: detail.warehouseExit.id,
         content: detail.warehouseExit.printedDocumentContent,

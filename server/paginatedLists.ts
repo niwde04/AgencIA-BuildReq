@@ -296,6 +296,7 @@ export type PurchaseRequestPageFilters = PageInput & {
   approvalsEnabled?: boolean;
   pendingApprovalOnly?: boolean;
   includePrintedDocumentContent?: boolean;
+  includeExportItems?: boolean;
 };
 
 export async function listPurchaseRequestsPage(
@@ -444,6 +445,7 @@ export async function listPurchaseRequestsPage(
     projectId: filters.projectId,
     projectIds: filters.projectIds,
     includePrintedDocumentContent: filters.includePrintedDocumentContent,
+    includeExportItems: filters.includeExportItems,
   });
   return pageResult(items, total, filters);
 }

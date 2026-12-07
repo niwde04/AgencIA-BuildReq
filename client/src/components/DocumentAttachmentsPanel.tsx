@@ -15,6 +15,7 @@ type DocumentAttachmentEntityType =
   | "purchase_order_advance"
   | "quality_retention_release"
   | "receipt"
+  | "warehouse_exit"
   | "purchase_request"
   | "transfer_request"
   | "material_request";
