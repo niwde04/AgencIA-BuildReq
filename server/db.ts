@@ -59,6 +59,7 @@ import {
   ConfirmedTransferCancellationError,
 } from "./confirmedTransferCancellation";
 import { canCancelConfirmedTransfer } from "../shared/confirmed-transfer-cancellation";
+import { assertWarehouseExitAttachmentsMutable } from "./warehouseExitAccess";
 import {
   InsertUser,
   User,
@@ -734,21 +735,7 @@ function toAuditUser(
   };
 }
 
-type AttachmentEntityType =
-  | "financial_note"
-  | "material_request"
-  | "supply_flow"
-  | "reverse_logistic"
-  | "purchase_request"
-  | "purchase_order"
-  | "purchase_order_advance"
-  | "quality_retention_release"
-  | "transfer_request"
-  | "transfer"
-  | "receipt"
-  | "invoice"
-  | "supplier"
-  | "treasury_payment_batch";
+type AttachmentEntityType = InsertAttachment["entityType"];
 
 function parseDecimal(value: string | number | null | undefined) {
   if (value === null || value === undefined) return 0;
@@ -7015,6 +7002,7 @@ export async function listPurchaseRequests(filters?: {
   projectIds?: number[];
   status?: string;
   includePrintedDocumentContent?: boolean;
+  includeExportItems?: boolean;
 }) {
   const db = await getDb();
   if (!db) return [];
@@ -7078,7 +7066,7 @@ export async function listPurchaseRequests(filters?: {
     .filter((value): value is number => typeof value === "number");
 
   if (purchaseRequestIds.length === 0) {
-    return rows;
+    return [];
   }
 
   const approvalHistoryRows = await listProcurementApprovalHistoryForDocuments(
@@ -7112,6 +7100,17 @@ export async function listPurchaseRequests(filters?: {
       projectId: materialRequests.projectId,
       projectCode: projects.code,
       projectName: projects.name,
+      ...(filters?.includeExportItems
+        ? {
+            currentSapItemCode: purchaseRequestItems.currentSapItemCode,
+            originalSapItemCode: purchaseRequestItems.originalSapItemCode,
+            fixedAssetSapItemCode: purchaseRequestItems.fixedAssetSapItemCode,
+            sourceSapItemCode: requestItems.sapItemCode,
+            itemName: purchaseRequestItems.itemName,
+            sourceDescription: requestItems.sapItemDescription,
+            unit: purchaseRequestItems.unit,
+          }
+        : {}),
     })
     .from(purchaseRequestItems)
     .leftJoin(
@@ -7122,6 +7121,19 @@ export async function listPurchaseRequests(filters?: {
     .leftJoin(projects, eq(materialRequests.projectId, projects.id))
     .where(inArray(purchaseRequestItems.purchaseRequestId, purchaseRequestIds));
 
+  const exportItemsByPurchaseRequestId = new Map<
+    number,
+    Array<{
+      id: number;
+      requestNumber: string | null;
+      projectCode: string | null;
+      projectName: string | null;
+      itemCode: string | null;
+      description: string | null;
+      quantity: string;
+      unit: string | null;
+    }>
+  >();
   const sourceProjectsByPurchaseRequestId = new Map<
     number,
     Array<{ id: number; code: string | null; name: string | null }>
@@ -7155,6 +7167,28 @@ export async function listPurchaseRequests(filters?: {
 
   for (const row of sourceRows) {
     if (!row.purchaseRequestId) continue;
+
+    if (filters?.includeExportItems) {
+      const items =
+        exportItemsByPurchaseRequestId.get(row.purchaseRequestId) ?? [];
+      items.push({
+        id: row.purchaseRequestItemId,
+        requestNumber: row.requestNumber,
+        projectCode: row.projectCode,
+        projectName: row.projectName,
+        itemCode:
+          row.currentSapItemCode?.trim() ||
+          row.originalSapItemCode?.trim() ||
+          row.sourceSapItemCode?.trim() ||
+          row.fixedAssetSapItemCode?.trim() ||
+          null,
+        description:
+          row.itemName?.trim() || row.sourceDescription?.trim() || null,
+        quantity: row.requestedQuantity,
+        unit: row.unit?.trim() || null,
+      });
+      exportItemsByPurchaseRequestId.set(row.purchaseRequestId, items);
+    }
 
     itemCountByPurchaseRequestId.set(
       row.purchaseRequestId,
@@ -7335,6 +7369,13 @@ export async function listPurchaseRequests(filters?: {
       projectSummary,
       sourceProjects,
       itemCount: itemCountByPurchaseRequestId.get(row.purchaseRequest.id) ?? 0,
+      ...(filters?.includeExportItems
+        ? {
+            exportItems: (
+              exportItemsByPurchaseRequestId.get(row.purchaseRequest.id) ?? []
+            ).sort((left, right) => left.id - right.id),
+          }
+        : {}),
       pendingConversionItemCount:
         pendingConversionByPurchaseRequestId.get(row.purchaseRequest.id)
           ?.itemCount ?? 0,
@@ -19915,6 +19956,92 @@ export async function createAttachment(data: InsertAttachment) {
     .values(data)
     .returning({ id: attachments.id });
   return { id: attachment.id };
+}
+
+type WarehouseExitAttachmentQuery = Pick<
+  NonNullable<Awaited<ReturnType<typeof getDb>>>,
+  "select"
+>;
+
+function selectWarehouseExitAttachmentTarget(
+  database: WarehouseExitAttachmentQuery,
+  id: number
+) {
+  return database
+    .select({
+      projectId: warehouseExits.projectId,
+      status: warehouseExits.status,
+    })
+    .from(warehouseExits)
+    .where(eq(warehouseExits.id, id));
+}
+
+export async function getWarehouseExitAttachmentTarget(id: number) {
+  const database = await getDb();
+  if (!database) return undefined;
+  const [warehouseExit] = await selectWarehouseExitAttachmentTarget(
+    database,
+    id
+  );
+  return warehouseExit;
+}
+
+async function lockWarehouseExitForAttachments(
+  tx: WarehouseExitAttachmentQuery,
+  id: number
+) {
+  const [warehouseExit] = await selectWarehouseExitAttachmentTarget(tx, id).for(
+    "update"
+  );
+  if (!warehouseExit) {
+    throw new TRPCError({
+      code: "NOT_FOUND",
+      message: "Salida de bodega no encontrada",
+    });
+  }
+  assertWarehouseExitAttachmentsMutable(warehouseExit.status);
+}
+
+export async function createWarehouseExitAttachmentIfMutable(
+  data: InsertAttachment & { entityType: "warehouse_exit" }
+) {
+  const database = await getDb();
+  if (!database) throw new Error("DB not available");
+  return database.transaction(async tx => {
+    await lockWarehouseExitForAttachments(tx, data.entityId);
+    const [attachment] = await tx
+      .insert(attachments)
+      .values(data)
+      .returning({ id: attachments.id });
+    if (!attachment) throw new Error("No se pudo registrar el adjunto");
+    return attachment;
+  });
+}
+
+export async function deleteWarehouseExitAttachmentIfMutable(
+  id: number,
+  warehouseExitId: number
+) {
+  const database = await getDb();
+  if (!database) throw new Error("DB not available");
+  return database.transaction(async tx => {
+    await lockWarehouseExitForAttachments(tx, warehouseExitId);
+    const [attachment] = await tx
+      .delete(attachments)
+      .where(
+        and(
+          eq(attachments.id, id),
+          eq(attachments.entityType, "warehouse_exit"),
+          eq(attachments.entityId, warehouseExitId)
+        )
+      )
+      .returning({ fileKey: attachments.fileKey });
+
+    if (!attachment) {
+      throw new TRPCError({ code: "NOT_FOUND", message: "Adjunto no encontrado" });
+    }
+    return attachment;
+  });
 }
 
 export async function replaceInvoiceAttachments(

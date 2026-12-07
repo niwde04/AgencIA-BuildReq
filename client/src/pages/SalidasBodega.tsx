@@ -2,6 +2,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { DataPagination } from "@/components/DataPagination";
+import { DocumentAttachmentsPanel } from "@/components/DocumentAttachmentsPanel";
 import { ProjectFilterSelect } from "@/components/ProjectFilterSelect";
 import { Input } from "@/components/ui/input";
 import {
@@ -2820,7 +2821,7 @@ export default function SalidasBodega() {
           </DialogHeader>
 
           {detail ? (
-            <div className="space-y-5 pt-2">
+            <div className="min-w-0 space-y-5 pt-2">
               <div className="grid gap-3 md:grid-cols-3 xl:grid-cols-6">
                 <div className="rounded-xl border bg-muted/20 p-4">
                   <Label className="text-xs uppercase tracking-wider text-muted-foreground">
@@ -3142,6 +3143,13 @@ export default function SalidasBodega() {
                   </tbody>
                 </table>
               </div>
+
+              <DocumentAttachmentsPanel
+                entityType="warehouse_exit"
+                entityId={detail.warehouseExit.id}
+                category="comprobante_entrega"
+                canManage={detail.warehouseExit.status !== "anulada"}
+              />
 
               {canCreateReturns && returnPanelOpen ? (
                 <div className="space-y-4 rounded-xl border border-primary/20 bg-primary/5 p-4">

@@ -13,6 +13,7 @@ export const RESET_DEMO_ATTACHMENT_ENTITY_TYPES = [
   "transfer_request",
   "transfer",
   "receipt",
+  "warehouse_exit",
   "invoice",
   "quality_retention_release",
   "treasury_payment_batch",

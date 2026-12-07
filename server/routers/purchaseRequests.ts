@@ -525,6 +525,7 @@ export const purchaseRequestsRouter = router({
         page: z.number().int().min(1).optional(),
         pageSize: z.number().int().min(10).max(200).optional(),
         includePrintedDocumentContent: z.boolean().optional(),
+        includeExportItems: z.boolean().optional(),
       })
     )
     .query(async ({ ctx, input }) => {

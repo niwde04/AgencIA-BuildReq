@@ -68,7 +68,12 @@ import {
 } from "lucide-react";
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
-import { buildDatedExcelFileName, downloadExcel } from "@/lib/excel-export";
+import {
+  buildDatedExcelFileName,
+  downloadWorkbook,
+  type ExcelColumn,
+} from "@/lib/excel-export";
+import { buildPurchaseRequestItemsWorksheet } from "@/lib/purchase-request-export";
 import { getPrintLogoMarkup, printWindowWhenReady } from "@/lib/print-logo";
 import { getReadablePrintStyles } from "@/lib/readable-print-styles";
 import { useProcurementApprovalSettings } from "@/hooks/useProcurementApprovalSettings";
@@ -1979,83 +1984,81 @@ export default function PurchaseRequests() {
           page: exportPage,
           pageSize,
           includePrintedDocumentContent: false,
+          includeExportItems: true,
         })
       );
       if (exportRows.length === 0) {
         toast.error("No hay solicitudes de compra para exportar");
         return;
       }
+      if (exportRows.some(row => row.exportItems === undefined)) {
+        throw new Error("El detalle de artículos no está disponible");
+      }
 
-      type ExportRow = (typeof exportRows)[number] & {
-        projectSummary?: { label?: string | null } | null;
-        approvalSummary?: { isPartiallyApproved?: boolean } | null;
-      };
-      await downloadExcel<ExportRow>(
-        buildDatedExcelFileName("solicitudes-compra"),
-        "Solicitudes de Compra",
-        [
-          {
-            header: "No. Solicitud",
-            value: row => row.purchaseRequest.requestNumber,
-          },
-          {
-            header: "No. Req.",
-            value: formatPurchaseRequestRequestNumbers,
-          },
-          {
-            header: "Proyecto",
-            value: row =>
-              row.projectSummary?.label ||
-              (row.project ? `${row.project.code} — ${row.project.name}` : "—"),
-          },
-          {
-            header: "Requiriente",
-            value: formatPurchaseRequestRequestedBy,
-          },
-          {
-            header: "Aprobado por",
-            value: formatPurchaseRequestApprovedBy,
-          },
-          {
-            header: "Tipo de Compra",
-            value: row =>
-              getPurchaseTypeLabel(row.purchaseRequest.purchaseType),
-          },
-          {
-            header: "Fecha creación",
-            value: row =>
-              getPurchaseRequestExportDate(row.purchaseRequest.createdAt),
-            numFmt: "dd/mm/yyyy",
-          },
-          {
-            header: "Doc SAP",
-            value: row => row.purchaseRequest.sapDocumentNumber || "—",
-          },
-          {
-            header: "Estatus",
-            value: row =>
-              STATUS_LABELS[
-                getEffectivePurchaseRequestStatus(
-                  row.purchaseRequest.status,
-                  row.purchaseRequest.approvalStatus,
-                  row.approvalSummary
-                )
-              ] || row.purchaseRequest.status,
-          },
-          {
-            header: "Fecha necesaria",
-            value: row =>
-              getPurchaseRequestExportDate(row.purchaseRequest.neededBy),
-            numFmt: "dd/mm/yyyy",
-          },
-          {
-            header: "Documento",
-            value: row =>
-              row.purchaseRequest.hasPrintedDocument ? "Listo" : "Pendiente",
-          },
-        ],
-        exportRows
-      );
+      const columns: ExcelColumn<(typeof exportRows)[number]>[] = [
+        {
+          header: "No. Solicitud",
+          value: row => row.purchaseRequest.requestNumber,
+        },
+        {
+          header: "No. Req.",
+          value: formatPurchaseRequestRequestNumbers,
+        },
+        {
+          header: "Proyecto",
+          value: row =>
+            row.projectSummary?.label ||
+            (row.project ? `${row.project.code} — ${row.project.name}` : "—"),
+        },
+        {
+          header: "Requiriente",
+          value: formatPurchaseRequestRequestedBy,
+        },
+        {
+          header: "Aprobado por",
+          value: formatPurchaseRequestApprovedBy,
+        },
+        {
+          header: "Tipo de Compra",
+          value: row => getPurchaseTypeLabel(row.purchaseRequest.purchaseType),
+        },
+        {
+          header: "Fecha creación",
+          value: row =>
+            getPurchaseRequestExportDate(row.purchaseRequest.createdAt),
+          numFmt: "dd/mm/yyyy",
+        },
+        {
+          header: "Doc SAP",
+          value: row => row.purchaseRequest.sapDocumentNumber || "—",
+        },
+        {
+          header: "Estatus",
+          value: row =>
+            STATUS_LABELS[
+              getEffectivePurchaseRequestStatus(
+                row.purchaseRequest.status,
+                row.purchaseRequest.approvalStatus,
+                row.approvalSummary
+              )
+            ] || row.purchaseRequest.status,
+        },
+        {
+          header: "Fecha necesaria",
+          value: row =>
+            getPurchaseRequestExportDate(row.purchaseRequest.neededBy),
+          numFmt: "dd/mm/yyyy",
+        },
+        {
+          header: "Documento",
+          value: row =>
+            row.purchaseRequest.hasPrintedDocument ? "Listo" : "Pendiente",
+        },
+      ];
+      await downloadWorkbook(buildDatedExcelFileName("solicitudes-compra"), [
+        { sheetName: "Solicitudes de Compra", columns, rows: exportRows },
+        buildPurchaseRequestItemsWorksheet(exportRows),
+      ]);
     } catch {
       toast.error("No se pudo exportar el archivo Excel");
     } finally {

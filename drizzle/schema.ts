@@ -309,6 +309,7 @@ export const attachmentEntityTypeEnum = pgEnum("attachment_entity_type", [
   "quality_retention_release",
   "supplier",
   "treasury_payment_batch",
+  "warehouse_exit",
 ]);
 export const attachmentCategoryEnum = pgEnum("attachment_category", [
   "factura",

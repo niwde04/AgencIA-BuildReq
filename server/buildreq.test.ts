@@ -18948,6 +18948,200 @@ describe("BuildReq - Document attachments", () => {
   const pdfBuffer = Buffer.from("%PDF-1.4\n% BuildReq test\n");
   const jpegBuffer = Buffer.from([0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43]);
 
+  describe("warehouse exits", () => {
+    const entity = { entityType: "warehouse_exit" as const, entityId: 33 };
+    const attachment = {
+      ...entity,
+      id: 701,
+      fileName: "respaldo.pdf",
+      fileKey: "buildreq/warehouse_exit/33/respaldo.pdf",
+      fileUrl: "https://storage.local/previous-url",
+      fileSize: pdfBuffer.byteLength,
+      mimeType: "application/pdf",
+      category: "otro" as const,
+      uploadedById: 6,
+      createdAt: new Date(),
+    };
+    const uploadInput = {
+      ...entity,
+      fileName: attachment.fileName,
+      fileData: pdfBuffer.toString("base64"),
+      mimeType: attachment.mimeType,
+      fileSize: attachment.fileSize,
+      category: attachment.category,
+    };
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it.each(["borrador", "emitida"] as const)(
+      "lets the assigned warehouse user manage an exit in status %s",
+      async status => {
+        const { ctx } = createProjectBodegueroContext();
+        const caller = appRouter.createCaller(ctx);
+        vi.spyOn(db, "getWarehouseExitAttachmentTarget").mockResolvedValue({
+          projectId: 1,
+          status,
+        });
+        const createAttachment = vi
+          .spyOn(db, "createWarehouseExitAttachmentIfMutable")
+          .mockResolvedValue({ id: attachment.id });
+        const readAttachments = vi
+          .spyOn(db, "getAttachmentsByEntity")
+          .mockResolvedValue([attachment]);
+        vi.spyOn(db, "getAttachmentById").mockResolvedValue(attachment);
+        const deleteAttachment = vi
+          .spyOn(db, "deleteWarehouseExitAttachmentIfMutable")
+          .mockResolvedValue({ fileKey: attachment.fileKey });
+        const putFile = vi
+          .spyOn(storage, "storagePut")
+          .mockResolvedValue({
+            key: attachment.fileKey,
+            url: attachment.fileUrl,
+          });
+        const signedUrl = "https://storage.local/signed-url";
+        vi.spyOn(storage, "storageGet").mockResolvedValue({
+          key: attachment.fileKey,
+          url: signedUrl,
+        });
+        const deleteFile = vi
+          .spyOn(storage, "storageDelete")
+          .mockResolvedValue({ key: attachment.fileKey });
+
+        await expect(
+          caller.attachments.upload(uploadInput)
+        ).resolves.toMatchObject({ id: attachment.id });
+        expect(putFile).toHaveBeenCalledWith(
+          expect.stringMatching(
+            /^buildreq\/warehouse_exit\/33\/.+-respaldo\.pdf$/
+          ),
+          pdfBuffer,
+          "application/pdf"
+        );
+        expect(createAttachment).toHaveBeenCalledWith(
+          expect.objectContaining({
+            ...entity,
+            uploadedById: ctx.user?.id,
+            fileSize: pdfBuffer.byteLength,
+          })
+        );
+        await expect(caller.attachments.getByEntity(entity)).resolves.toEqual([
+          { ...attachment, fileUrl: signedUrl },
+        ]);
+        expect(readAttachments).toHaveBeenCalledWith("warehouse_exit", 33);
+        await expect(
+          caller.attachments.getDownloadUrl({ id: attachment.id })
+        ).resolves.toEqual({ url: signedUrl });
+        await expect(
+          caller.attachments.delete({ id: attachment.id })
+        ).resolves.toEqual({ success: true });
+        expect(deleteAttachment).toHaveBeenCalledWith(
+          attachment.id,
+          entity.entityId
+        );
+        expect(deleteFile).toHaveBeenCalledWith(attachment.fileKey);
+      }
+    );
+
+    it("rejects every attachment operation for a warehouse user from another project", async () => {
+      const { ctx } = createProjectBodegueroContext();
+      const caller = appRouter.createCaller(ctx);
+      vi.spyOn(db, "getWarehouseExitAttachmentTarget").mockResolvedValue({
+        projectId: 2,
+        status: "emitida",
+      });
+      vi.spyOn(db, "getAttachmentById").mockResolvedValue(attachment);
+      const readAttachments = vi.spyOn(db, "getAttachmentsByEntity");
+      const putFile = vi.spyOn(storage, "storagePut");
+      const signFile = vi.spyOn(storage, "storageGet");
+      const deleteFile = vi.spyOn(storage, "storageDelete");
+
+      await Promise.all(
+        [
+          caller.attachments.getByEntity(entity),
+          caller.attachments.getDownloadUrl({ id: attachment.id }),
+          caller.attachments.upload(uploadInput),
+          caller.attachments.delete({ id: attachment.id }),
+        ].map(operation =>
+          expect(operation).rejects.toMatchObject({ code: "FORBIDDEN" })
+        )
+      );
+      expect(readAttachments).not.toHaveBeenCalled();
+      expect(putFile).not.toHaveBeenCalled();
+      expect(signFile).not.toHaveBeenCalled();
+      expect(deleteFile).not.toHaveBeenCalled();
+    });
+
+    it("rejects a same-project role that cannot access warehouse exits", async () => {
+      const { ctx } = createProjectAdminContext();
+      const caller = appRouter.createCaller(ctx);
+      const target = vi.spyOn(db, "getWarehouseExitAttachmentTarget");
+
+      await expect(caller.attachments.getByEntity(entity)).rejects.toMatchObject({
+        code: "FORBIDDEN",
+      });
+      expect(target).not.toHaveBeenCalled();
+    });
+
+    it("preserves readable evidence when the exit was cancelled", async () => {
+      const { ctx } = createProjectBodegueroContext();
+      const caller = appRouter.createCaller(ctx);
+      vi.spyOn(db, "getWarehouseExitAttachmentTarget").mockResolvedValue({
+        projectId: 1,
+        status: "anulada",
+      });
+      vi.spyOn(db, "getAttachmentById").mockResolvedValue(attachment);
+      const putFile = vi.spyOn(storage, "storagePut");
+      const deleteAttachment = vi.spyOn(
+        db,
+        "deleteWarehouseExitAttachmentIfMutable"
+      );
+      vi.spyOn(storage, "storageGet").mockResolvedValue({
+        key: attachment.fileKey,
+        url: attachment.fileUrl,
+      });
+
+      await expect(
+        caller.attachments.getDownloadUrl({ id: attachment.id })
+      ).resolves.toEqual({ url: attachment.fileUrl });
+      await expect(caller.attachments.upload(uploadInput)).rejects.toMatchObject({
+        code: "BAD_REQUEST",
+      });
+      await expect(
+        caller.attachments.delete({ id: attachment.id })
+      ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+      expect(putFile).not.toHaveBeenCalled();
+      expect(deleteAttachment).not.toHaveBeenCalled();
+    });
+
+    it("removes the stored object if the attachment record cannot be created", async () => {
+      const { ctx } = createProjectBodegueroContext();
+      const caller = appRouter.createCaller(ctx);
+      vi.spyOn(db, "getWarehouseExitAttachmentTarget").mockResolvedValue({
+        projectId: 1,
+        status: "borrador",
+      });
+      vi.spyOn(db, "createWarehouseExitAttachmentIfMutable").mockRejectedValue(
+        new Error("Registro rechazado")
+      );
+      const deleteFile = vi
+        .spyOn(storage, "storageDelete")
+        .mockResolvedValue({ key: attachment.fileKey });
+      vi.spyOn(storage, "storagePut").mockImplementation(async key => ({
+        key,
+        url: attachment.fileUrl,
+      }));
+
+      await expect(caller.attachments.upload(uploadInput)).rejects.toThrow(
+        "Registro rechazado"
+      );
+      expect(deleteFile).toHaveBeenCalledWith(
+        expect.stringMatching(/^buildreq\/warehouse_exit\/33\/.+-respaldo\.pdf$/)
+      );
+    });
+  });
+
   function oversizedPdfBuffer() {
     const buffer = Buffer.alloc(10 * 1024 * 1024 + 1);
     buffer.write("%PDF-", 0, "ascii");

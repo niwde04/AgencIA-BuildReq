@@ -10,6 +10,11 @@ import { assertUnrestrictedInvoiceEdit } from "../invoiceAccountingValidation";
 import { storageDelete, storageGet, storagePut } from "../storage";
 import { canAccessProject } from "../projectAccess";
 import {
+  assertWarehouseExitAttachmentsMutable,
+  assertWarehouseExitProjectAccess,
+  canManageWarehouseExits,
+} from "../warehouseExitAccess";
+import {
   isProcurementApproverRole,
   isProjectScopedRole,
   isSuperintendentFamilyRole,
@@ -44,6 +49,7 @@ const attachmentEntityTypeSchema = z.enum([
   "transfer_request",
   "transfer",
   "receipt",
+  "warehouse_exit",
   "invoice",
   "financial_note",
   "supplier",
@@ -57,6 +63,7 @@ const documentAttachmentEntityTypeSchema = z.enum([
   "quality_retention_release",
   "transfer_request",
   "receipt",
+  "warehouse_exit",
   "invoice",
   "financial_note",
   "supplier",
@@ -567,6 +574,37 @@ async function assertReceiptAttachmentAccess(
   }
 }
 
+async function assertWarehouseExitAttachmentAccess(
+  id: number,
+  user: BuildReqUser,
+  action: "view" | "manage"
+) {
+  if (!canManageWarehouseExits(user)) {
+    throw new TRPCError({
+      code: "FORBIDDEN",
+      message: "No tiene acceso a salidas de bodega",
+    });
+  }
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: "Identificador de salida de bodega inválido",
+    });
+  }
+
+  const warehouseExit = await db.getWarehouseExitAttachmentTarget(id);
+  if (!warehouseExit) {
+    throw new TRPCError({
+      code: "NOT_FOUND",
+      message: "Salida de bodega no encontrada",
+    });
+  }
+  assertWarehouseExitProjectAccess(user, warehouseExit.projectId);
+  if (action === "manage") {
+    assertWarehouseExitAttachmentsMutable(warehouseExit.status);
+  }
+}
+
 async function mirrorReceiptAttachmentToInvoice(params: {
   receiptId: number;
   fileName: string;
@@ -852,6 +890,8 @@ async function assertDocumentAttachmentAccess(
     }
     case "receipt":
       return assertReceiptAttachmentAccess(entityId, user, action);
+    case "warehouse_exit":
+      return assertWarehouseExitAttachmentAccess(entityId, user, action);
     case "purchase_request":
       return assertPurchaseRequestAttachmentAccess(entityId, user, action);
     case "material_request":
@@ -1074,6 +1114,11 @@ export const attachmentsRouter = router({
           });
           result = replacement;
           replacedInvoiceAttachments = replacement.replacedAttachments;
+        } else if (input.entityType === "warehouse_exit") {
+          result = await db.createWarehouseExitAttachmentIfMutable({
+            ...attachmentData,
+            entityType: input.entityType,
+          });
         } else if (
           isProcurementDocumentAttachmentEntityType(input.entityType)
         ) {
@@ -1142,6 +1187,14 @@ export const attachmentsRouter = router({
       }
       if (attachment.entityType === "financial_note") {
         const deleted = await deleteFinancialNoteAttachment(input.id, ctx.user);
+        await storageDelete(deleted.fileKey);
+        return { success: true };
+      }
+      if (attachment.entityType === "warehouse_exit") {
+        const deleted = await db.deleteWarehouseExitAttachmentIfMutable(
+          attachment.id,
+          attachment.entityId
+        );
         await storageDelete(deleted.fileKey);
         return { success: true };
       }
