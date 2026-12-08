@@ -19115,7 +19115,24 @@ describe("BuildReq - Document attachments", () => {
       expect(deleteAttachment).not.toHaveBeenCalled();
     });
 
-    it("removes the stored object if the attachment record cannot be created", async () => {
+    it("keeps database query details out of the list error", async () => {
+      const { ctx } = createProjectBodegueroContext();
+      const caller = appRouter.createCaller(ctx);
+      vi.spyOn(db, "getWarehouseExitAttachmentTarget").mockResolvedValue({
+        projectId: 1,
+        status: "emitida",
+      });
+      vi.spyOn(db, "getAttachmentsByEntity").mockRejectedValue(
+        new Error("Failed query: select * from attachments")
+      );
+
+      await expect(caller.attachments.getByEntity(entity)).rejects.toMatchObject({
+        code: "INTERNAL_SERVER_ERROR",
+        message: "No se pudieron cargar los documentos adjuntos. Vuelva a intentarlo.",
+      });
+    });
+
+    it("removes the stored object and conceals the signed URL if registration fails", async () => {
       const { ctx } = createProjectBodegueroContext();
       const caller = appRouter.createCaller(ctx);
       vi.spyOn(db, "getWarehouseExitAttachmentTarget").mockResolvedValue({
@@ -19123,7 +19140,7 @@ describe("BuildReq - Document attachments", () => {
         status: "borrador",
       });
       vi.spyOn(db, "createWarehouseExitAttachmentIfMutable").mockRejectedValue(
-        new Error("Registro rechazado")
+        new Error("Failed query: insert into attachments; params: ?token=test-token")
       );
       const deleteFile = vi
         .spyOn(storage, "storageDelete")
@@ -19133,9 +19150,10 @@ describe("BuildReq - Document attachments", () => {
         url: attachment.fileUrl,
       }));
 
-      await expect(caller.attachments.upload(uploadInput)).rejects.toThrow(
-        "Registro rechazado"
-      );
+      await expect(caller.attachments.upload(uploadInput)).rejects.toMatchObject({
+        code: "INTERNAL_SERVER_ERROR",
+        message: "No se pudo guardar el documento adjunto. Vuelva a intentarlo.",
+      });
       expect(deleteFile).toHaveBeenCalledWith(
         expect.stringMatching(/^buildreq\/warehouse_exit\/33\/.+-respaldo\.pdf$/)
       );
