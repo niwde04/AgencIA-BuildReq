@@ -1,3 +1,4 @@
+import { TRPCError } from "@trpc/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { appRouter } from "./routers";
 import * as db from "./db";
@@ -151,11 +152,15 @@ describe("Respaldo específico de autorización contractual", () => {
 
   it("elimina solo el objeto recién subido si la revalidación transaccional rechaza el registro", async () => {
     vi.mocked(db.createPurchaseOrderBillingSupportAttachment).mockRejectedValue(
-      new Error("La OC cambió de estado")
+      new TRPCError({
+        code: "BAD_REQUEST",
+        message: "La autorización requiere una OC contractual emitida",
+      })
     );
-    await expect(caller().attachments.upload(upload)).rejects.toThrow(
-      "La OC cambió de estado"
-    );
+    await expect(caller().attachments.upload(upload)).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+      message: "La autorización requiere una OC contractual emitida",
+    });
     expect(storage.storageDelete).toHaveBeenCalledTimes(1);
     expect(storage.storageDelete).toHaveBeenCalledWith(
       expect.stringContaining("buildreq/purchase_order/44/")

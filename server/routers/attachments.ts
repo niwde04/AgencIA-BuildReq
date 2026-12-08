@@ -2,7 +2,8 @@ import { TRPCError } from "@trpc/server";
 import { nanoid } from "nanoid";
 import { z } from "zod";
 import {
-  procurementProcedure as protectedProcedure,
+  procurementProcedure,
+  publicProcedure,
   router,
 } from "../_core/trpc";
 import * as db from "../db";
@@ -954,8 +955,34 @@ async function assertAttachmentRecordAccess(
   return attachment;
 }
 
+function attachmentProcedure(message: string) {
+  return publicProcedure
+    .use(async ({ next, path }) => {
+      const result = await next();
+      if (result.ok || result.error.code !== "INTERNAL_SERVER_ERROR") {
+        return result;
+      }
+
+      const cause = result.error.cause as
+        | { code?: unknown; cause?: { code?: unknown } }
+        | undefined;
+      const code = cause?.cause?.code ?? cause?.code;
+      console.error("[Attachments] Operation failed", {
+        path,
+        sqlState:
+          typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)
+            ? code
+            : undefined,
+      });
+      throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message });
+    })
+    .concat(procurementProcedure);
+}
+
 export const attachmentsRouter = router({
-  getByEntity: protectedProcedure
+  getByEntity: attachmentProcedure(
+    "No se pudieron cargar los documentos adjuntos. Vuelva a intentarlo."
+  )
     .input(
       z.object({
         entityType: attachmentEntityTypeSchema,
@@ -983,7 +1010,7 @@ export const attachmentsRouter = router({
       );
     }),
 
-  getDownloadUrl: protectedProcedure
+  getDownloadUrl: attachmentProcedure("No se pudo abrir el documento adjunto.")
     .input(z.object({ id: z.number() }))
     .query(async ({ ctx, input }) => {
       const attachment = await assertAttachmentRecordAccess(
@@ -995,7 +1022,9 @@ export const attachmentsRouter = router({
       return { url: result.url };
     }),
 
-  upload: protectedProcedure
+  upload: attachmentProcedure(
+    "No se pudo guardar el documento adjunto. Vuelva a intentarlo."
+  )
     .input(
       z.object({
         entityType: attachmentEntityTypeSchema,
@@ -1162,7 +1191,7 @@ export const attachmentsRouter = router({
       return { id: result.id, url, fileKey };
     }),
 
-  delete: protectedProcedure
+  delete: attachmentProcedure("No se pudo eliminar el documento adjunto.")
     .input(z.object({ id: z.number() }))
     .mutation(async ({ ctx, input }) => {
       const attachment = await assertAttachmentRecordAccess(
