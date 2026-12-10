@@ -1,9 +1,16 @@
+import { createHash } from "node:crypto";
 import { TRPCError } from "@trpc/server";
 import { sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
-import { calculateForeignPurchaseCost } from "../shared/foreign-purchase-cost";
+import {
+  calculateConsumptionDistribution,
+  calculateForeignPurchaseCost,
+  type ConsumptionDistribution,
+  type ConsumptionMode,
+} from "../shared/foreign-purchase-cost";
 import {
   allocationInput,
+  consumptionInput,
   costTagInput,
   decimalUnits,
   foreignPurchaseCapabilities,
@@ -112,11 +119,24 @@ type Snapshot = {
     exchangeRate: string;
   }[];
   totals: { baseHnl: string; chargesHnl: string; totalHnl: string };
-  lines: Costed[];
+  lines: (Costed & { consumption?: ConsumptionDistribution })[];
   charges: Charge[];
   receipts: Receipt[];
 };
 type HeadRow = Header & { snapshot: Snapshot | null };
+type ConsumptionChange = {
+  lineId: number;
+  itemName: string;
+  before: ConsumptionDistribution;
+  after: ConsumptionDistribution;
+};
+type StoredConsumption = {
+  lineId: number;
+  projectId: number;
+  mode: ConsumptionMode;
+  value: string;
+  sourceHash: string;
+};
 
 function fail(message: string): never {
   throw new TRPCError({ code: "BAD_REQUEST", message });
@@ -232,10 +252,13 @@ function assignedWarehouse(project: SQL, warehouse: SQL) {
   return sql`(${project}."warehouseId"=${warehouse} OR EXISTS(SELECT 1 FROM public."projectWarehouseAssignments" a WHERE a."projectId"=${project}.id AND a."warehouseId"=${warehouse}))`;
 }
 function canSeeShipment(user: Actor, id: SQL) {
+  if (getProjectScopeIds(user) === undefined) return sql`true`;
   return sql`NOT EXISTS(SELECT 1 FROM public."foreignShipmentReceipts" sr JOIN public.receipts r ON r.id=sr."receiptId"
    JOIN public."purchaseOrders" o ON o.id=r."sourceId" WHERE sr."shipmentId"=${id} AND (NOT (${scope(user, sql`o."projectId"`)})
     OR NOT (${scope(user, sql`coalesce(r."projectId",o."projectId")`)}) OR EXISTS(SELECT 1 FROM public."receiptItems" ri JOIN public."foreignReceiptAllocations" ra
-    ON ra."receiptItemId"=ri.id WHERE ri."receiptId"=r.id AND NOT (${scope(user, sql`ra."projectId"`)}))))`;
+    ON ra."receiptItemId"=ri.id WHERE ri."receiptId"=r.id AND NOT (${scope(user, sql`ra."projectId"`)}))))
+    AND NOT EXISTS(SELECT 1 FROM public."foreignConsumptionAllocations" ca
+      WHERE ca."shipmentId"=${id} AND NOT (${scope(user, sql`ca."projectId"`)}))`;
 }
 export async function getOrder(user: Actor, orderId: number) {
   requireCap(user, "read");
@@ -272,6 +295,8 @@ export async function getOrder(user: Actor, orderId: number) {
   const serviceAllocations = await rows<{
     invoiceItemId: number;
     invoiceId: number;
+    invoiceNumber: string;
+    currency: string;
     itemName: string;
     projectId: number;
     percentage: string;
@@ -279,9 +304,9 @@ export async function getOrder(user: Actor, orderId: number) {
   }>(
     q,
     sql`
-    SELECT a."invoiceItemId",i.id AS "invoiceId",ii."itemName",a."projectId",a.percentage::text,a.subtotal::text FROM public."foreignServiceAllocations" a
+    SELECT a."invoiceItemId",i.id AS "invoiceId",i."invoiceDocumentNumber" AS "invoiceNumber",i.currency,ii."itemName",a."projectId",a.percentage::text,a.subtotal::text FROM public."foreignServiceAllocations" a
     JOIN public."invoiceItems" ii ON ii.id=a."invoiceItemId" JOIN public.invoices i ON i.id=ii."invoiceId" WHERE i."purchaseOrderId"=${orderId}
-    AND i.status<>'anulada' AND ${scope(user, sql`a."projectId"`)} ORDER BY i.id,ii.id,a."projectId"`
+    AND i.status<>'anulada' AND ${scope(user, sql`i."projectId"`)} AND ${scope(user, sql`a."projectId"`)} ORDER BY i.id,ii.id,a."projectId"`
   );
   return {
     ...base,
@@ -471,6 +496,14 @@ async function lockReceipts(q: Executor, ids: number[]) {
     sql`SELECT id FROM public.invoices WHERE "receiptId"=ANY(${sql.param(ids)}::int[]) ORDER BY id FOR UPDATE`
   );
 }
+async function shipmentReceiptIds(q: Executor, id: number) {
+  const links = await rows<{ id: number }>(
+    q,
+    sql`
+    SELECT "receiptId" AS id FROM public."foreignShipmentReceipts" WHERE "shipmentId"=${id} ORDER BY "receiptId"`
+  );
+  return links.map(link => link.id);
+}
 async function readSources(
   q: Executor,
   user: Actor,
@@ -573,12 +606,74 @@ function calculate(
     }),
   };
 }
+function receivedDistribution(line: Costed): ConsumptionDistribution {
+  return {
+    mode: "quantity",
+    allocations: line.allocations.map(p => ({
+      projectId: p.projectId,
+      value: p.quantity,
+      totalHnl: p.totalHnl,
+    })),
+  };
+}
+
+function consumptionSourceHash(data: Snapshot) {
+  const basis = [
+    data.rates.map(r => [r.receiptId, r.currency, r.exchangeRate]),
+    data.charges.map(c => [
+      c.tagId,
+      c.orderId,
+      c.document,
+      c.amount,
+      c.recoverableTax,
+    ]),
+    data.lines.map(l => [
+      l.lineId,
+      l.orderId,
+      l.warehouseId,
+      l.sapItemCode,
+      l.quantity,
+      l.baseHnl,
+      l.chargesHnl,
+      l.allocations.map(a => [a.projectId, a.quantity, a.totalHnl]),
+    ]),
+  ];
+  return createHash("sha256").update(JSON.stringify(basis)).digest("hex");
+}
+
+function withConsumption(data: Snapshot, stored: StoredConsumption[] = []) {
+  const sourceHash = consumptionSourceHash(data);
+  const consumptionOutdated = stored.some(p => p.sourceHash !== sourceHash);
+  const byLine = new Map<number, StoredConsumption[]>();
+  for (const row of stored) {
+    const parts = byLine.get(row.lineId) ?? [];
+    parts.push(row);
+    byLine.set(row.lineId, parts);
+  }
+  return {
+    ...data,
+    consumptionOutdated,
+    lines: data.lines.map(line => {
+      const parts = byLine.get(line.lineId);
+      const consumption =
+        parts && !consumptionOutdated
+          ? checked(() =>
+              calculateConsumptionDistribution(
+                line.totalHnl,
+                line.quantity,
+                parts[0].mode,
+                parts
+              )
+            )
+          : (line.consumption ?? receivedDistribution(line));
+      return { ...line, consumption };
+    }),
+  };
+}
+
 async function shipmentData(q: Executor, user: Actor, s: HeadRow) {
-  if (s.snapshot) return s.snapshot;
-  const linked = await rows<{ id: number }>(
-    q,
-    sql`SELECT "receiptId" AS id FROM public."foreignShipmentReceipts" WHERE "shipmentId"=${s.id} ORDER BY "receiptId"`
-  );
+  if (s.snapshot) return withConsumption(s.snapshot);
+  const linked = await shipmentReceiptIds(q, s.id);
   const charges = await rows<Charge>(
     q,
     sql`SELECT c."tagId",c.document,c.amount::text,c."recoverableTax"::text,c."orderId",t.name AS "tagName",t.account,t."sapCode",t.active
@@ -587,10 +682,16 @@ async function shipmentData(q: Executor, user: Actor, s: HeadRow) {
   const { receipts, sources } = await readSources(
     q,
     user,
-    linked.map(r => r.id),
+    linked,
     s.rateSource
   );
-  return calculate(sources, charges, receipts);
+  const stored = await rows<StoredConsumption>(
+    q,
+    sql`
+    SELECT "receiptItemId" AS "lineId","projectId",mode,value::text,"sourceHash"
+    FROM public."foreignConsumptionAllocations" WHERE "shipmentId"=${s.id} ORDER BY "receiptItemId","projectId"`
+  );
+  return withConsumption(calculate(sources, charges, receipts), stored);
 }
 export async function getShipment(user: Actor, id: number) {
   requireCap(user, "read");
@@ -599,30 +700,66 @@ export async function getShipment(user: Actor, id: number) {
     async tx => {
       const { snapshot, ...head } = await header(tx, user, id);
       const data = await shipmentData(tx, user, { ...head, snapshot });
-      const events = await rows<{
+      const history = await rows<{
         action: string;
         note: string;
         revision: number;
         actorId: number;
+        actorName: string | null;
         createdAt: string;
+        changes: ConsumptionChange[] | null;
       }>(
         tx,
-        sql`SELECT action,note,revision,"actorId","createdAt"::text FROM public."foreignShipmentEvents" WHERE "shipmentId"=${id} ORDER BY revision`
+        sql`SELECT e.action,e.note,e.revision,e."actorId",u.name AS "actorName",e."createdAt"::text,e."distributionChange" AS changes
+          FROM public."foreignShipmentEvents" e JOIN public.users u ON u.id=e."actorId" WHERE e."shipmentId"=${id} ORDER BY e.revision`
+      );
+      // A returned distribution may refer to a project outside the viewer's current scope.
+      const events = history.filter(
+        event =>
+          !event.changes ||
+          event.changes.every(change =>
+            [...change.before.allocations, ...change.after.allocations].every(
+              a => canAccessProject(user, a.projectId)
+            )
+          )
       );
       const projectIds = Array.from(
-        new Set(data.lines.flatMap(l => l.allocations.map(a => a.projectId)))
+        new Set([
+          ...data.lines.flatMap(l =>
+            [...l.allocations, ...l.consumption.allocations].map(
+              a => a.projectId
+            )
+          ),
+          ...events.flatMap(e =>
+            (e.changes ?? []).flatMap(c =>
+              [...c.before.allocations, ...c.after.allocations].map(
+                a => a.projectId
+              )
+            )
+          ),
+        ])
       );
       const projects = await rows<{ id: number; name: string }>(
         tx,
         sql`SELECT id,name FROM public.projects WHERE id=ANY(${sql.param(projectIds)}::int[]) ORDER BY name`
       );
+      const capabilities = foreignPurchaseCapabilities(user);
+      const availableProjects =
+        head.status === "review" && capabilities.review
+          ? await rows<{ id: number; name: string }>(
+              tx,
+              sql`SELECT p.id,p.name FROM public.projects p
+          WHERE p.status='activo' AND ${scope(user, sql`p.id`)} ORDER BY p.name,p.id`
+            )
+          : [];
       return {
         ...head,
         ...data,
         events,
         projects,
+        availableProjects,
         receiptIds: data.receipts.map(r => r.id),
-        capabilities: foreignPurchaseCapabilities(user),
+        capabilities,
       };
     },
     { isolationLevel: "repeatable read", accessMode: "read only" }
@@ -634,12 +771,158 @@ async function event(
   revision: number,
   action: string,
   actorId: number,
-  note = ""
+  note = "",
+  changes: ConsumptionChange[] | null = null
 ) {
   await q.execute(
-    sql`INSERT INTO public."foreignShipmentEvents"("shipmentId",revision,action,"actorId",note) VALUES(${id},${revision},${action},${actorId},${note})`
+    sql`INSERT INTO public."foreignShipmentEvents"("shipmentId",revision,action,"actorId",note,"distributionChange")
+        VALUES(${id},${revision},${action},${actorId},${note},${changes ? JSON.stringify(changes) : null}::jsonb)`
   );
 }
+function sameDistribution(
+  a: ConsumptionDistribution,
+  b: ConsumptionDistribution
+) {
+  return (
+    a.mode === b.mode &&
+    a.allocations.length === b.allocations.length &&
+    a.allocations.every(
+      (p, i) =>
+        p.projectId === b.allocations[i].projectId &&
+        p.value === b.allocations[i].value
+    )
+  );
+}
+
+async function requireActiveConsumptionProjects(
+  q: Executor,
+  user: Actor,
+  ids: number[]
+) {
+  const projectIds = Array.from(new Set(ids));
+  checkProjects(user, projectIds);
+  if (!projectIds.length) return;
+  const active = await rows<{ id: number }>(
+    q,
+    sql`SELECT id FROM public.projects
+    WHERE id=ANY(${sql.param(projectIds)}::int[]) AND status='activo' ORDER BY id FOR SHARE`
+  );
+  if (active.length !== projectIds.length)
+    fail("Seleccione proyectos de consumo activos.");
+}
+
+function checkValidReceipts(receipts: Receipt[]) {
+  if (
+    receipts.some(
+      r =>
+        !["parcial", "completa", "cierre_incompleto"].includes(r.status) ||
+        !r.invoiceStatus ||
+        r.invoiceStatus === "anulada"
+    )
+  )
+    fail("Una recepción o factura fue anulada o dejó de ser válida.");
+}
+
+export async function saveConsumption(
+  user: Actor,
+  input: z.infer<typeof consumptionInput>
+) {
+  requireCap(user, "review");
+  const note = input.note.trim();
+  if (!note) fail("Indique el motivo del ajuste de consumo.");
+  const lineIds = input.lines.map(l => l.lineId);
+  if (!lineIds.length || new Set(lineIds).size !== lineIds.length)
+    fail("Indique cada línea de recepción una sola vez.");
+  const q = await db();
+  return q.transaction(async tx => {
+    const s = await header(tx, user, input.id, true);
+    if (s.status !== "review")
+      conflict("El embarque debe estar en revisión de Costos.");
+    const retry = s.revision === input.revision + 1;
+    if (s.revision !== input.revision && !retry)
+      conflict(
+        "La revisión cambió. Actualice el embarque antes de ajustar el consumo."
+      );
+    await lockReceipts(tx, await shipmentReceiptIds(tx, s.id));
+    const data = await shipmentData(tx, user, s);
+    checkValidReceipts(data.receipts);
+    if (data.consumptionOutdated)
+      conflict(
+        "La base del consumo cambió. Devuelva el embarque a borrador y recalcule el reparto."
+      );
+    const lines = new Map(data.lines.map(l => [l.lineId, l]));
+    const changes: ConsumptionChange[] = [];
+    const sourceHash = consumptionSourceHash(data);
+    const values: SQL[] = [];
+    for (const edit of input.lines) {
+      const line = lines.get(edit.lineId);
+      if (!line) fail("Una línea indicada no pertenece al embarque.");
+      const after = checked(() =>
+        calculateConsumptionDistribution(
+          line.totalHnl,
+          line.quantity,
+          edit.mode,
+          edit.allocations
+        )
+      );
+      if (sameDistribution(after, line.consumption)) continue;
+      changes.push({
+        lineId: line.lineId,
+        itemName: line.itemName,
+        before: line.consumption,
+        after,
+      });
+      if (!sameDistribution(after, receivedDistribution(line))) {
+        for (const part of after.allocations)
+          values.push(
+            sql`(${s.id},${line.lineId},${part.projectId},${after.mode},${part.value},${sourceHash})`
+          );
+      }
+    }
+    if (retry) {
+      const [previous] = await rows<{ changes: ConsumptionChange[] }>(
+        tx,
+        sql`SELECT "distributionChange" AS changes
+        FROM public."foreignShipmentEvents" WHERE "shipmentId"=${s.id} AND revision=${s.revision}
+          AND action='redistribute' AND "actorId"=${user.id} AND note=${note}`
+      );
+      if (
+        !changes.length &&
+        previous?.changes.every(c => lineIds.includes(c.lineId))
+      )
+        return { id: s.id, revision: s.revision };
+      conflict(
+        "La revisión cambió. Actualice el embarque antes de ajustar el consumo."
+      );
+    }
+    if (!changes.length)
+      fail("El reparto de consumo ya coincide con el indicado.");
+    await requireActiveConsumptionProjects(
+      tx,
+      user,
+      changes.flatMap(c => c.after.allocations.map(p => p.projectId))
+    );
+    await tx.execute(sql`DELETE FROM public."foreignConsumptionAllocations"
+      WHERE "shipmentId"=${s.id} AND "receiptItemId"=ANY(${sql.param(changes.map(c => c.lineId))}::int[])`);
+    if (values.length)
+      await tx.execute(sql`INSERT INTO public."foreignConsumptionAllocations"
+      ("shipmentId","receiptItemId","projectId",mode,value,"sourceHash") VALUES ${sql.join(values, sql`,`)}`);
+    await tx.execute(
+      sql`UPDATE public."foreignShipments" SET revision=revision+1,"updatedAt"=now() WHERE id=${s.id}`
+    );
+    await event(
+      tx,
+      s.id,
+      s.revision + 1,
+      "redistribute",
+      user.id,
+      note,
+      changes
+    );
+    return { id: s.id, revision: s.revision + 1 };
+  });
+}
+
 async function persistCharges(
   q: Executor,
   id: number,
@@ -711,6 +994,9 @@ export async function saveShipment(
     );
     if (existing) {
       await tx.execute(
+        sql`DELETE FROM public."foreignConsumptionAllocations" WHERE "shipmentId"=${s.id}`
+      );
+      await tx.execute(
         sql`DELETE FROM public."foreignShipmentCharges" WHERE "shipmentId"=${s.id}`
       );
       await tx.execute(
@@ -769,18 +1055,12 @@ export async function transition(
       conflict("El estado o la revisión del embarque ha cambiado.");
     if (input.action === "return" && !input.note)
       fail("Indique el motivo de la devolución.");
-    const links = await rows<{ id: number }>(
-      tx,
-      sql`SELECT "receiptId" AS id FROM public."foreignShipmentReceipts" WHERE "shipmentId"=${s.id} ORDER BY "receiptId"`
-    );
-    await lockReceipts(
-      tx,
-      links.map(r => r.id)
-    );
+    const links = await shipmentReceiptIds(tx, s.id);
+    await lockReceipts(tx, links);
     if (accountingReturn) {
       const processed = await rows<{ id: number }>(
         tx,
-        sql`SELECT id FROM public.invoices WHERE "receiptId"=ANY(${sql.param(links.map(r => r.id))}::int[]) AND status IN ('pendiente_contabilizar','registrada') LIMIT 1`
+        sql`SELECT id FROM public.invoices WHERE "receiptId"=ANY(${sql.param(links)}::int[]) AND status IN ('pendiente_contabilizar','registrada') LIMIT 1`
       );
       if (processed.length)
         fail(
@@ -794,15 +1074,23 @@ export async function transition(
         tx,
         sql`${receiptSelect} WHERE sr."shipmentId"=${s.id} ORDER BY r.id`
       );
-      if (
-        actual.some(
-          r =>
-            !["parcial", "completa", "cierre_incompleto"].includes(r.status) ||
-            !r.invoiceStatus ||
-            r.invoiceStatus === "anulada"
-        )
-      )
-        fail("Una recepción o factura fue anulada o dejó de ser válida.");
+      checkValidReceipts(actual);
+      if (input.action === "approve") {
+        if (data.consumptionOutdated)
+          conflict(
+            "La base del consumo cambió. Devuelva el embarque a borrador y recalcule el reparto."
+          );
+        const destinations = await rows<{ projectId: number }>(
+          tx,
+          sql`SELECT DISTINCT "projectId"
+          FROM public."foreignConsumptionAllocations" WHERE "shipmentId"=${s.id}`
+        );
+        await requireActiveConsumptionProjects(
+          tx,
+          user,
+          destinations.map(p => p.projectId)
+        );
+      }
       if (
         input.action === "approve" &&
         data.charges.some(
@@ -813,7 +1101,13 @@ export async function transition(
           "Para aprobar, cada cargo capitalizable necesita una etiqueta activa con cuenta transitoria indicada por Contabilidad."
         );
     }
+    if (input.action === "return") {
+      await tx.execute(
+        sql`DELETE FROM public."foreignConsumptionAllocations" WHERE "shipmentId"=${s.id}`
+      );
+    }
     if (input.action === "post" && data) {
+      // Landed stock follows the physical receipt. Accounting's distribution is in the approved snapshot.
       const parts = data.lines.flatMap(l =>
         l.allocations.map(
           a =>

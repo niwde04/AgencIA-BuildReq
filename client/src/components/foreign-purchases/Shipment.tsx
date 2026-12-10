@@ -14,7 +14,12 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  DistributionList,
+  ProjectConsumptionTotals,
+} from "./ConsumptionEditor";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import { ConsumptionReview, consumptionOf } from "./ConsumptionReview";
 import {
   Back,
   base,
@@ -516,21 +521,27 @@ function CostDetails({ s }: { s: Shipment }) {
                   </div>
                 ))}
               </dl>
-              <ul className="mt-3 divide-y border-t">
-                {line.allocations.map(a => (
-                  <li
-                    key={a.projectId}
-                    className="flex flex-wrap justify-between gap-2 py-2"
-                  >
-                    <span>
+              <h3 className="mt-3 border-t pt-2 font-medium">
+                Costo por proyecto de consumo
+              </h3>
+              <DistributionList
+                distribution={consumptionOf(line)}
+                names={projectNames}
+              />
+              <details className="mt-1 text-muted-foreground">
+                <summary className="cursor-pointer">
+                  Cantidades de la recepción
+                </summary>
+                <ul className="mt-1 space-y-1">
+                  {line.allocations.map(a => (
+                    <li key={a.projectId}>
                       {projectNames.get(a.projectId) ??
                         "Proyecto " + a.projectId}{" "}
                       · {numberValue(a.quantity)} unidades
-                    </span>
-                    <strong>{money(a.totalHnl)}</strong>
-                  </li>
-                ))}
-              </ul>
+                    </li>
+                  ))}
+                </ul>
+              </details>
             </details>
           ))}
         </div>
@@ -590,6 +601,7 @@ function CostDetails({ s }: { s: Shipment }) {
                 {{
                   create: "Borrador creado",
                   edit: "Borrador actualizado",
+                  redistribute: "Distribución por consumo modificada",
                   submit: "Enviada a Costos",
                   approve: "Aprobada por Costos",
                   post: "Contabilizada",
@@ -597,7 +609,42 @@ function CostDetails({ s }: { s: Shipment }) {
                 }[ev.action] ?? ev.action}
               </strong>{" "}
               · {new Date(ev.createdAt).toLocaleString("es-HN")}
+              {ev.actorName && <span> · {ev.actorName}</span>}
               {ev.note && <p className="mt-1 whitespace-pre-wrap">{ev.note}</p>}
+              {!!ev.changes?.length && (
+                <details className="mt-2 rounded-md border p-2">
+                  <summary className="cursor-pointer font-medium">
+                    Ver distribución anterior y nueva
+                  </summary>
+                  {ev.changes.map(change => (
+                    <div key={change.lineId} className="mt-3 space-y-2">
+                      <h3 className="font-medium">
+                        {change.itemName} · Línea {change.lineId}
+                      </h3>
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <div>
+                          <p className="text-xs font-semibold text-muted-foreground">
+                            Anterior
+                          </p>
+                          <DistributionList
+                            distribution={change.before}
+                            names={projectNames}
+                          />
+                        </div>
+                        <div>
+                          <p className="text-xs font-semibold text-muted-foreground">
+                            Nueva
+                          </p>
+                          <DistributionList
+                            distribution={change.after}
+                            names={projectNames}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </details>
+              )}
             </li>
           ))}
         </ol>
@@ -608,6 +655,7 @@ function CostDetails({ s }: { s: Shipment }) {
 
 function StateActions({ s, onEdit }: { s: Shipment; onEdit: () => void }) {
   const [action, setAction] = useState<Action | null>(null);
+  const [reviewingConsumption, setReviewingConsumption] = useState(false);
   const [note, setNote] = useState("");
   const [confirmed, setConfirmed] = useState(false);
   const [actionRevision, setActionRevision] = useState(s.revision);
@@ -633,7 +681,28 @@ function StateActions({ s, onEdit }: { s: Shipment; onEdit: () => void }) {
     choices.push("post", "return");
   return (
     <>
+      {s.consumptionOutdated && s.status === "review" && (
+        <p
+          role="alert"
+          className="rounded-md border border-destructive/40 p-3 text-sm"
+        >
+          Las recepciones cambiaron después del ajuste de Costos. Devuelva el
+          embarque a borrador y recalcule el reparto antes de aprobar.
+        </p>
+      )}
       <div className="flex flex-wrap gap-2">
+        {s.status === "review" &&
+          s.capabilities.review &&
+          s.lines.length > 0 &&
+          s.availableProjects && (
+            <Button
+              variant="outline"
+              disabled={s.consumptionOutdated}
+              onClick={() => setReviewingConsumption(true)}
+            >
+              Redistribuir costo por consumo
+            </Button>
+          )}
         {s.status === "draft" && s.capabilities.prepare && (
           <Button variant="outline" onClick={onEdit}>
             Editar borrador
@@ -642,6 +711,7 @@ function StateActions({ s, onEdit }: { s: Shipment; onEdit: () => void }) {
         {choices.map(a => (
           <Button
             key={a}
+            disabled={a === "approve" && s.consumptionOutdated}
             variant={a === "return" ? "outline" : "default"}
             onClick={() => {
               setAction(a);
@@ -655,13 +725,16 @@ function StateActions({ s, onEdit }: { s: Shipment; onEdit: () => void }) {
           </Button>
         ))}
       </div>
+      {reviewingConsumption && (
+        <ConsumptionReview s={s} close={() => setReviewingConsumption(false)} />
+      )}
       <Dialog
         open={!!action}
         onOpenChange={open => {
           if (!open && !mutation.isPending) setAction(null);
         }}
       >
-        <DialogContent>
+        <DialogContent className="max-h-[90dvh] overflow-y-auto">
           {action && (
             <form
               className="space-y-4"
@@ -684,6 +757,12 @@ function StateActions({ s, onEdit }: { s: Shipment; onEdit: () => void }) {
                   {actions[action].description}
                 </DialogDescription>
               </DialogHeader>
+              {action === "approve" && (
+                <ProjectConsumptionTotals
+                  distributions={s.lines.map(consumptionOf)}
+                  names={new Map(s.projects.map(p => [p.id, p.name]))}
+                />
+              )}
               {action === "post" && (
                 <div className="max-h-[38vh] space-y-3 overflow-y-auto rounded-md border p-3 text-sm">
                   <p className="font-semibold">
@@ -725,6 +804,10 @@ function StateActions({ s, onEdit }: { s: Shipment; onEdit: () => void }) {
                       <span>{money(s.totals.totalHnl)}</span>
                     </div>
                   </div>
+                  <ProjectConsumptionTotals
+                    distributions={s.lines.map(consumptionOf)}
+                    names={new Map(s.projects.map(p => [p.id, p.name]))}
+                  />
                   <label className="flex items-start gap-2">
                     <input
                       type="checkbox"
@@ -733,8 +816,9 @@ function StateActions({ s, onEdit }: { s: Shipment; onEdit: () => void }) {
                       onChange={e => setConfirmed(e.target.checked)}
                       className="mt-1"
                     />
-                    Confirmo la tasa, los cargos, el impuesto recuperable y el
-                    costo total de este embarque.
+                    Confirmo la tasa, los cargos, el impuesto recuperable, el
+                    costo total y los importes por proyecto de consumo de este
+                    embarque.
                   </label>
                 </div>
               )}

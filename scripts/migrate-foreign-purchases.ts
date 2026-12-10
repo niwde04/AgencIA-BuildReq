@@ -15,6 +15,8 @@ async function main() {
     "20261210000400_foreign_purchases.sql",
     "20261210000500_foreign_transfer_costs.sql",
     "20261210000600_foreign_return_allocations.sql",
+    "20261210000700_foreign_consumption_allocations.sql",
+    "20261210000800_virtual_invoice_consumption.sql",
   ];
   const client = new Client({ connectionString: url });
   await client.connect();

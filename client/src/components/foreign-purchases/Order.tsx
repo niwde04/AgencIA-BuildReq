@@ -420,6 +420,61 @@ function Transit({ data }: { data: OrderDetail }) {
   );
 }
 
+function ServiceDistributionLink({
+  rows,
+}: {
+  rows: OrderDetail["serviceAllocations"];
+}) {
+  const invoices = new Map(
+    rows.map(r => [r.invoiceId, r.invoiceNumber ?? String(r.invoiceId)])
+  );
+  const [selected, setSelected] = useState(rows[0].invoiceId);
+  const id = invoices.has(selected) ? selected : rows[0].invoiceId;
+  const review = trpc.virtualConsumption.availability.useQuery(
+    { id },
+    { staleTime: 30000 }
+  );
+  return (
+    <div className="mt-3 space-y-2 border-t pt-3">
+      {invoices.size > 1 && (
+        <Field label="Factura para consultar el consumo">
+          <select
+            className={selectClass}
+            value={id}
+            onChange={e => setSelected(Number(e.target.value))}
+          >
+            {Array.from(invoices, ([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </Field>
+      )}
+      {review.isLoading ? (
+        <p className="text-sm" role="status">
+          Consultando la distribución de Costos…
+        </p>
+      ) : review.error ? (
+        <LoadError message={review.error.message} retry={review.refetch} />
+      ) : review.data?.available ? (
+        <Button asChild variant="outline" size="sm">
+          <Link href={base + "?facturaConsumo=" + id}>
+            {review.data.reviewStatus === "approved"
+              ? "Ver distribución aprobada por Costos"
+              : "Ver distribución en revisión de Costos"}
+          </Link>
+        </Button>
+      ) : (
+        <p className="text-sm text-muted-foreground">
+          Esta factura no tiene una revisión de consumo disponible para su
+          usuario.
+        </p>
+      )}
+    </div>
+  );
+}
+
 export function ForeignOrder({ id }: { id: number }) {
   const { user } = useAuth();
   const q = trpc.foreignPurchases.order.useQuery({ orderId: id });
@@ -462,6 +517,10 @@ export function ForeignOrder({ id }: { id: number }) {
       {material && <Transit data={d} />}
       {!!d.serviceAllocations.length && (
         <Contents title="Servicios facturados por proyecto">
+          <p className="text-sm text-muted-foreground">
+            Reparto inicial facturado según la orden. Consulte el reparto por
+            consumo en la revisión de Costos de cada factura.
+          </p>
           <ul className="divide-y">
             {d.serviceAllocations.map(a => (
               <li
@@ -469,7 +528,8 @@ export function ForeignOrder({ id }: { id: number }) {
                 className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm"
               >
                 <span>
-                  <strong>{a.itemName}</strong> · Factura #{a.invoiceId}
+                  <strong>{a.itemName}</strong> · Factura{" "}
+                  {a.invoiceNumber ?? "#" + a.invoiceId}
                   <span className="block text-muted-foreground">
                     {d.projects.find(p => p.id === a.projectId)?.name ??
                       "Proyecto " + a.projectId}{" "}
@@ -477,7 +537,7 @@ export function ForeignOrder({ id }: { id: number }) {
                   </span>
                 </span>
                 <span>
-                  {d.order.currency}{" "}
+                  {a.currency ?? d.order.currency}{" "}
                   {Number(a.subtotal).toLocaleString("es-HN", {
                     minimumFractionDigits: 2,
                     maximumFractionDigits: 2,
@@ -486,6 +546,7 @@ export function ForeignOrder({ id }: { id: number }) {
               </li>
             ))}
           </ul>
+          <ServiceDistributionLink rows={d.serviceAllocations} />
         </Contents>
       )}
       <Contents title="Recepciones y nacionalizaciones">

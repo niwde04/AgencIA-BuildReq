@@ -6,8 +6,9 @@ export function foreignPurchaseCapabilities(user?: Role | null) {
   const valid = Boolean(user) && !isProcurementApproverRole(user?.buildreqRole);
   const admin = valid && user?.role === "admin";
   const role = valid ? user?.buildreqRole : undefined;
-  const review = admin || role === "administracion_central";
-  const prepare = review || role === "administrador_proyecto";
+  const review = admin;
+  const central = role === "administracion_central";
+  const prepare = admin || central || role === "administrador_proyecto";
   const post = role === "contable";
   return {
     read:
@@ -19,7 +20,7 @@ export function foreignPurchaseCapabilities(user?: Role | null) {
     prepare,
     review,
     post,
-    manageTags: review || post,
+    manageTags: admin || central || post,
   };
 }
 export const foreignId = z.number().int().positive().max(2147483647);
@@ -87,6 +88,38 @@ export const shipmentAction = z.object({
   confirmAmounts: z.boolean().optional(),
   note: z.string().trim().max(1000),
 });
+export const consumptionInput = z
+  .object({
+    id: foreignId,
+    revision: foreignId,
+    note: z.string().trim().min(1, "Indique el motivo del ajuste.").max(1000),
+    lines: z
+      .array(
+        z.object({
+          lineId: foreignId,
+          mode: z.enum(["quantity", "percentage"]),
+          allocations: z
+            .array(
+              z.object({
+                projectId: foreignId,
+                value: positive(12, 4),
+              })
+            )
+            .min(1)
+            .max(4000),
+        })
+      )
+      .min(1)
+      .max(4000),
+  })
+  .refine(
+    input =>
+      input.lines.reduce((count, line) => count + line.allocations.length, 0) <=
+      4000,
+    {
+      message: "El ajuste excede el máximo de 4000 asignaciones.",
+    }
+  );
 export type ShipmentStatus = "draft" | "review" | "approved" | "posted";
 export type ShipmentCharge = z.infer<typeof shipmentInput>["charges"][number];
 export function decimalUnits(value: string, scale: number): bigint {

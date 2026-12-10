@@ -11,7 +11,12 @@ import { ForeignOrder } from "@/components/foreign-purchases/Order";
 import { ForeignShipment } from "@/components/foreign-purchases/Shipment";
 import { Tags } from "@/components/foreign-purchases/Tags";
 import {
+  VirtualConsumptionQueue,
+  VirtualInvoiceReview,
+} from "@/components/foreign-purchases/VirtualInvoiceReview";
+import {
   base,
+  Back,
   Contents,
   LoadError,
   ShipmentStatus,
@@ -163,6 +168,11 @@ function Index({
       <header className="flex flex-wrap items-center justify-between gap-4">
         <h1 className="text-2xl font-bold">Compras extranjeras</h1>
         <div className="flex flex-wrap gap-2">
+          {(access.prepare || access.review || access.post) && (
+            <Button variant="outline" asChild>
+              <Link href={base + "?consumo=1"}>Consumo por proyecto</Link>
+            </Button>
+          )}
           <Button variant="outline" asChild>
             <Link href={base + "?etiquetas=1"}>
               <TagsIcon />
@@ -221,6 +231,22 @@ export default function ComprasExtranjeras() {
   };
   const order = id("orden"),
     shipment = id("embarque");
+  const invoice = id("facturaConsumo");
+  if (
+    (invoice || params.has("consumo")) &&
+    !(q.data.prepare || q.data.review || q.data.post)
+  )
+    return (
+      <div className="space-y-3">
+        <Back />
+        <p role="alert">
+          Su usuario no tiene acceso al consumo por proyecto de facturas.
+        </p>
+      </div>
+    );
+  if (invoice) return <VirtualInvoiceReview key={invoice} id={invoice} />;
+  if (params.has("consumo"))
+    return <VirtualConsumptionQueue canPrepare={q.data.prepare} />;
   if (params.has("etiquetas")) return <Tags manage={q.data.manageTags} />;
   if (order) return <ForeignOrder key={order} id={order} />;
   if (shipment || params.has("nuevo"))
@@ -232,7 +258,11 @@ export default function ComprasExtranjeras() {
         access={q.data}
       />
     );
-  if (params.has("orden") || params.has("embarque"))
+  if (
+    params.has("orden") ||
+    params.has("embarque") ||
+    params.has("facturaConsumo")
+  )
     return (
       <p role="alert">
         El identificador del documento no es válido.{" "}

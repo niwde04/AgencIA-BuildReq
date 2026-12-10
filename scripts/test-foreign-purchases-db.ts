@@ -29,12 +29,17 @@ async function exercise(client: Client) {
     generateDrizzleJson(schema)
   ))
     await client.query(sql);
-  const migration = await readFile(
-    new URL("../drizzle/20261210000400_foreign_purchases.sql", import.meta.url),
-    "utf8"
-  );
-  await client.query(migration);
-  await client.query(migration);
+  for (const name of [
+    "20261210000400_foreign_purchases.sql",
+    "20261210000700_foreign_consumption_allocations.sql",
+  ]) {
+    const migration = await readFile(
+      new URL("../drizzle/" + name, import.meta.url),
+      "utf8"
+    );
+    await client.query(migration);
+    await client.query(migration);
+  }
   await client.query(`
     INSERT INTO users(id,"openId",name) SELECT id,'actor-'||id,'Actor '||id FROM generate_series(1,5) id;
     INSERT INTO warehouses(id,code,name,"displayName","isSharedWarehouse") VALUES(1,'V','Virtual','Virtual',true),(2,'N','Normal','Normal',false);
@@ -53,7 +58,11 @@ async function exercise(client: Client) {
     buildreqRole: "administrador_proyecto",
     assignedProjectIds: [1, 2],
   };
-  const costs = { id: 2, role: "user", buildreqRole: "administracion_central" };
+  const central = {
+    id: 2,
+    role: "user",
+    buildreqRole: "administracion_central",
+  };
   const accounting = { id: 3, role: "user", buildreqRole: "contable" };
   const restricted = {
     id: 4,
@@ -135,13 +144,13 @@ async function exercise(client: Client) {
     }),
     /recepción/
   );
-  const agent = await ops.saveTag(costs, {
+  const agent = await ops.saveTag(central, {
     name: "Agente",
     account: "TRANS",
     sapCode: "",
     active: true,
   });
-  const freight = await ops.saveTag(costs, {
+  const freight = await ops.saveTag(central, {
     name: "Flete",
     account: "TRANS",
     sapCode: "",
@@ -185,7 +194,7 @@ async function exercise(client: Client) {
   const { id } = await ops.saveShipment(preparer, draft);
   await assert.rejects(ops.getShipment(restricted, id), /otro proyecto/);
   assert.equal((await ops.listShipments(restricted)).length, 0);
-  assert.equal((await ops.listShipments(costs)).length, 1);
+  assert.equal((await ops.listShipments(central)).length, 1);
   const saved = await ops.getShipment(preparer, id);
   assert.deepEqual(saved.totals, {
     baseHnl: "811215.00",
@@ -210,7 +219,7 @@ async function exercise(client: Client) {
     ops.transition(preparer, { id, revision: 2, action: "approve", note: "" }),
     /permiso/
   );
-  await ops.transition(costs, {
+  await ops.transition(superuser, {
     id,
     revision: 2,
     action: "return",
@@ -222,7 +231,7 @@ async function exercise(client: Client) {
     action: "submit",
     note: "",
   });
-  await ops.transition(costs, {
+  await ops.transition(superuser, {
     id,
     revision: 4,
     action: "approve",
@@ -279,15 +288,219 @@ async function exercise(client: Client) {
     action: "submit",
     note: "",
   });
-  await ops.transition(costs, {
+  const stock = () =>
+    client
+      .query(
+        'SELECT "projectId","warehouseId","sapItemCode","currentStock" FROM "inventoryItems" ORDER BY id'
+      )
+      .then(result => result.rows);
+  await client.query(`
+    INSERT INTO "inventoryItems" ("projectId","warehouseId","sapItemCode",name,"currentStock")
+    SELECT a."projectId",ri."warehouseId",ri."sapItemCode",ri."itemName",a.quantity
+    FROM "foreignReceiptAllocations" a JOIN "receiptItems" ri ON ri.id=a."receiptItemId"
+  `);
+  const physicalStock = await stock();
+  const split = (
+    revision: number,
+    mode: "quantity" | "percentage",
+    left: string,
+    right: string,
+    note: string
+  ) => ({
     id,
-    revision: 7,
-    action: "approve",
-    note: "Revisado",
+    revision,
+    note,
+    lines: [
+      {
+        lineId: 1,
+        mode,
+        allocations: [
+          { projectId: 2, value: left },
+          { projectId: 3, value: right },
+        ],
+      },
+    ],
   });
-  const confirmation = {
+  const initial = split(
+    7,
+    "quantity",
+    "40",
+    "60",
+    "Consumo informado por las obras"
+  );
+  for (const actor of [central, accounting, preparer]) {
+    await assert.rejects(ops.saveConsumption(actor, initial), /permiso/);
+    await assert.rejects(
+      ops.transition(actor, { id, revision: 7, action: "approve", note: "" }),
+      /permiso|autori/
+    );
+  }
+  await assert.rejects(
+    ops.saveConsumption(superuser, { ...initial, note: " " }),
+    /motivo/
+  );
+  await assert.rejects(
+    ops.saveConsumption(superuser, split(7, "quantity", "10", "30", "Informe")),
+    /cantidad/
+  );
+  await assert.rejects(
+    ops.saveConsumption(
+      superuser,
+      split(7, "percentage", "10", "30", "Informe")
+    ),
+    /100/
+  );
+  await assert.rejects(
+    ops.saveConsumption(superuser, {
+      ...initial,
+      lines: [{ ...initial.lines[0], lineId: 5 }],
+    }),
+    /línea/
+  );
+  await assert.rejects(
+    ops.saveConsumption(superuser, {
+      ...initial,
+      lines: [
+        {
+          ...initial.lines[0],
+          allocations: [
+            { projectId: 3, value: "40" },
+            { projectId: 3, value: "60" },
+          ],
+        },
+      ],
+    }),
+    /repite|duplicado/
+  );
+  await assert.rejects(
+    ops.saveConsumption(superuser, {
+      ...initial,
+      lines: [
+        {
+          ...initial.lines[0],
+          allocations: [{ projectId: 9999, value: "100" }],
+        },
+      ],
+    }),
+    /activos/
+  );
+
+  const competing = split(
+    7,
+    "percentage",
+    "20",
+    "80",
+    "Segunda revisión simultánea"
+  );
+  const requests = [initial, competing];
+  const outcomes = await Promise.allSettled(
+    requests.map(input => ops.saveConsumption(superuser, input))
+  );
+  assert.equal(
+    outcomes.filter(outcome => outcome.status === "fulfilled").length,
+    1
+  );
+  const won =
+    requests[outcomes.findIndex(outcome => outcome.status === "fulfilled")];
+  assert.equal((await ops.saveConsumption(superuser, won)).revision, 8);
+  const audited = await ops.getShipment(superuser, id);
+  const change = audited.events.filter(
+    event => event.action === "redistribute"
+  );
+  assert.equal(change.length, 1);
+  assert.equal(change[0].actorId, superuser.id);
+  assert(change[0].createdAt);
+  assert.equal(change[0].note, won.note);
+  const original = audited.lines.find(line => line.lineId === 1)!;
+  const firstChange = change[0].changes![0];
+  assert.deepEqual(
+    firstChange.before.allocations.map(p => p.projectId),
+    [1, 2]
+  );
+  assert.deepEqual(firstChange.after, original.consumption);
+  assert.deepEqual(
+    original.consumption.allocations.map(p => p.projectId),
+    [2, 3]
+  );
+  assert.deepEqual(
+    original.allocations.map(p => p.projectId),
+    [1, 2]
+  );
+  assert.deepEqual(await stock(), physicalStock);
+  await assert.rejects(ops.getShipment(preparer, id), /otro proyecto|acceso/);
+  assert.equal((await ops.listShipments(preparer)).length, 0);
+
+  // Source changes outside the editor require a new review, not a silent repricing.
+  await client.query(
+    'UPDATE "foreignTransitDocuments" SET "exchangeRate"=28 WHERE "orderId"=1'
+  );
+  assert.equal(
+    (await ops.getShipment(superuser, id)).consumptionOutdated,
+    true
+  );
+  await assert.rejects(
+    ops.transition(superuser, { id, revision: 8, action: "approve", note: "" }),
+    /cambi|consumo/
+  );
+  await ops.transition(superuser, {
     id,
     revision: 8,
+    action: "return",
+    note: "Actualizar respaldo de tasa",
+  });
+  const cleared = await ops.getShipment(preparer, id);
+  assert.deepEqual(
+    cleared.lines[0].consumption.allocations.map(p => p.projectId),
+    [1, 2]
+  );
+  assert.equal(
+    cleared.events.some(e => e.action === "redistribute"),
+    false
+  );
+  await assert.rejects(
+    ops.saveConsumption(superuser, { ...initial, revision: 9 }),
+    /revisión/
+  );
+  await client.query(
+    'UPDATE "foreignTransitDocuments" SET "exchangeRate"=27.0405 WHERE "orderId"=1'
+  );
+  await ops.transition(preparer, {
+    id,
+    revision: 9,
+    action: "submit",
+    note: "",
+  });
+  const finalSplit = split(
+    10,
+    "percentage",
+    "50",
+    "50",
+    "Informe final del consumo mensual por obra"
+  );
+  const revised = await ops.saveConsumption(superuser, finalSplit);
+  assert.equal(revised.revision, 11);
+  await ops.transition(superuser, {
+    id,
+    revision: revised.revision,
+    action: "approve",
+    note: "Costos verificados",
+  });
+  const approved = await ops.getShipment(accounting, id);
+  assert.deepEqual(approved.lines[0].consumption.allocations, [
+    { projectId: 2, value: "50.0000", totalHnl: "146035.84" },
+    { projectId: 3, value: "50.0000", totalHnl: "146035.83" },
+  ]);
+  assert.deepEqual(approved.totals, saved.totals);
+  await assert.rejects(
+    ops.saveConsumption(superuser, {
+      ...finalSplit,
+      revision: approved.revision,
+    }),
+    /revisión/
+  );
+  const confirmation = {
+    id,
+    revision: approved.revision,
     action: "post" as const,
     note: "Verificado",
     confirmAmounts: true,
@@ -349,6 +562,42 @@ async function exercise(client: Client) {
     { projectId: 2, cost: "438107.49" },
   ]);
   const detail = await ops.getShipment(accounting, id);
+  assert.deepEqual(detail.lines[0].consumption, approved.lines[0].consumption);
+  assert.deepEqual(await stock(), physicalStock);
+  const roles = await client.query(
+    "SELECT rolname FROM pg_roles WHERE rolname IN ('authenticated','anon')"
+  );
+  for (const { rolname } of roles.rows) {
+    await client.query("BEGIN");
+    try {
+      await client.query(
+        rolname === "anon"
+          ? "SET LOCAL ROLE anon"
+          : "SET LOCAL ROLE authenticated"
+      );
+      await assert.rejects(
+        client.query('SELECT * FROM "foreignConsumptionAllocations"'),
+        { code: "42501" }
+      );
+    } finally {
+      await client.query("ROLLBACK");
+    }
+  }
+  await assert.rejects(
+    client.query(
+      `INSERT INTO "foreignShipmentEvents"("shipmentId",revision,action,"actorId",note) VALUES($1,9001,'redistribute',5,'Sin detalle')`,
+      [id]
+    ),
+    { code: "23514" }
+  );
+  await assert.rejects(
+    client.query(
+      `INSERT INTO "foreignConsumptionAllocations"("shipmentId","receiptItemId","projectId",mode,value,"sourceHash")
+     VALUES($1,5,1,'quantity',1,repeat('a',64))`,
+      [id]
+    ),
+    { code: "23503" }
+  );
   assert.equal(detail.events.filter(e => e.action === "post").length, 1);
   assert.equal(
     (
@@ -358,6 +607,10 @@ async function exercise(client: Client) {
     ).rows[0].relrowsecurity,
     true
   );
+  const { exerciseVirtualInvoiceConsumption } = await import(
+    "./test-virtual-invoice-consumption-db"
+  );
+  await exerciseVirtualInvoiceConsumption(client);
 }
 async function main() {
   const source = process.env.FOREIGN_TEST_ADMIN_URL;
@@ -394,7 +647,7 @@ async function main() {
     await admin.end();
   }
   console.log(
-    "Verificados embarques con dos órdenes de origen, reparto local de servicios, tasas, cierre a centavos y contabilización concurrente por Contabilidad."
+    "Verificados embarques con dos órdenes de origen, reparto local de servicios, tasas, cierre a centavos y contabilización concurrente por Contabilidad, redistribución por consumo, auditoría y stock físico intacto."
   );
 }
 main().catch(e => {

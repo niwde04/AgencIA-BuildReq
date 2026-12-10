@@ -52,6 +52,50 @@ function allocate(total: bigint, weights: bigint[]) {
   return shares;
 }
 
+export type ConsumptionMode = "quantity" | "percentage";
+export type ConsumptionValue = { projectId: number; value: string };
+export type ConsumptionDistribution = {
+  mode: ConsumptionMode;
+  allocations: (ConsumptionValue & { totalHnl: string })[];
+};
+
+/** Assigns the accounting cost to the consuming projects without moving stock. */
+export function calculateConsumptionDistribution(
+  totalHnl: string,
+  quantity: string,
+  mode: ConsumptionMode,
+  allocations: ConsumptionValue[]
+): ConsumptionDistribution {
+  const parts = [...allocations].sort((a, b) => a.projectId - b.projectId);
+  if (!parts.length)
+    throw new Error("Agregue al menos un proyecto a la línea.");
+  const weights = parts.map((part, index) => {
+    if (part.projectId === parts[index - 1]?.projectId)
+      throw new Error("Un proyecto se repite en la misma línea.");
+    const weight = units(part.value, 4);
+    if (weight <= zero)
+      throw new Error("La cantidad o el porcentaje debe ser mayor que cero.");
+    return weight;
+  });
+  const expected =
+    mode === "percentage" ? hundred * scale(4) : units(quantity, 4);
+  if (weights.reduce((sum, value) => sum + value, zero) !== expected)
+    throw new Error(
+      mode === "percentage"
+        ? "Los porcentajes del consumo deben sumar 100 % por línea."
+        : "El reparto por consumo debe sumar la cantidad recibida de la línea."
+    );
+  const amounts = allocate(units(totalHnl, 2), weights);
+  return {
+    mode,
+    allocations: parts.map((part, i) => ({
+      projectId: part.projectId,
+      value: formatted(weights[i], 4),
+      totalHnl: formatted(amounts[i], 2),
+    })),
+  };
+}
+
 /** Prices and rates use eight decimal places. Allocate each document separately
  * and resolve ties by receipt-line and project ID so a retry is deterministic. */
 export function calculateForeignPurchaseCost(

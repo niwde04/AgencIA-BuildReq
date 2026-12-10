@@ -16,6 +16,7 @@ export default defineConfig({
     "./drizzle/inventory-cutoff-schema.ts",
     "./drizzle/foreign-purchases-schema.ts",
     "./drizzle/foreign-stock-schema.ts",
+    "./drizzle/virtual-consumption-schema.ts",
   ],
   out: "./drizzle",
   dialect: "postgresql",

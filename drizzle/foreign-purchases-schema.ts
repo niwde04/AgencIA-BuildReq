@@ -228,6 +228,42 @@ export const foreignShipmentCharges = pgTable(
   ]
 ).enableRLS();
 
+export const foreignConsumptionAllocations = pgTable(
+  "foreignConsumptionAllocations",
+  {
+    shipmentId: integer("shipmentId")
+      .notNull()
+      .references(() => foreignShipments.id),
+    receiptItemId: integer("receiptItemId")
+      .notNull()
+      .references(() => receiptItems.id),
+    projectId: integer("projectId")
+      .notNull()
+      .references(() => projects.id),
+    mode: text("mode").$type<"quantity" | "percentage">().notNull(),
+    value: numeric("value", { precision: 16, scale: 4 }).notNull(),
+    sourceHash: varchar("sourceHash", { length: 64 }).notNull(),
+  },
+  t => [
+    primaryKey({
+      name: "foreignConsumptionAllocations_pkey",
+      columns: [t.shipmentId, t.receiptItemId, t.projectId],
+    }),
+    check(
+      "foreignConsumptionAllocations_mode_check",
+      sql`${t.mode} IN ('quantity','percentage')`
+    ),
+    check(
+      "foreignConsumptionAllocations_value_check",
+      sql`${t.value}>0 AND (${t.mode}<>'percentage' OR ${t.value}<=100)`
+    ),
+    check(
+      "foreignConsumptionAllocations_sourceHash_check",
+      sql`${t.sourceHash} ~ '^[0-9a-f]{64}$'`
+    ),
+  ]
+).enableRLS();
+
 export const foreignShipmentEvents = pgTable(
   "foreignShipmentEvents",
   {
@@ -238,6 +274,7 @@ export const foreignShipmentEvents = pgTable(
     revision: integer("revision").notNull(),
     action: text("action").notNull(),
     note: text("note").notNull().default(""),
+    distributionChange: jsonb("distributionChange"),
     actorId: integer("actorId")
       .notNull()
       .references(() => users.id),
@@ -246,6 +283,13 @@ export const foreignShipmentEvents = pgTable(
       .defaultNow(),
   },
   t => [
+    check(
+      "foreignShipmentEvents_distributionChange_check",
+      sql`CASE WHEN ${t.action}='redistribute' THEN
+        ${t.distributionChange} IS NOT NULL AND jsonb_typeof(${t.distributionChange})='array'
+        AND ${t.distributionChange}<>'[]'::jsonb AND btrim(${t.note})<>''
+        ELSE ${t.distributionChange} IS NULL END`
+    ),
     unique("foreignShipmentEvents_shipmentId_revision_key").on(
       t.shipmentId,
       t.revision

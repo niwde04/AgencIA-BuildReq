@@ -8,6 +8,7 @@ import {
   transitInput,
   shipmentInput,
   shipmentAction,
+  consumptionInput,
   foreignPurchaseCapabilities,
 } from "../../shared/foreign-purchases";
 import * as operations from "../foreignPurchases";
@@ -78,5 +79,10 @@ export const foreignPurchasesRouter = router({
     .input(shipmentAction)
     .mutation(({ ctx, input }) =>
       guard(() => operations.transition(ctx.user, input))
+    ),
+  saveConsumption: protectedProcedure
+    .input(consumptionInput)
+    .mutation(({ ctx, input }) =>
+      guard(() => operations.saveConsumption(ctx.user, input))
     ),
 });
