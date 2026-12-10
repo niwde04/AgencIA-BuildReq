@@ -4,6 +4,18 @@ Fecha: 1 de diciembre de 2026. Fuentes: notas de la reunión del 30 de noviembre
 
 Maqueta navegable: [compra-extranjera-simple.html](../output/maquetas/compra-extranjera-simple.html). Usa los números del Excel y recalcula en vivo. No toca la app ni la base de datos.
 
+## Flujo operativo en la demo interna
+
+Desde el 10 de diciembre de 2026, **Compras → Compras extranjeras** permite trabajar con órdenes y recepciones reales. En la orden extranjera, Compras designa su bodega virtual entre los almacenes compartidos y reparte los materiales por cantidad. Bodega confirma lo recibido por proyecto, incluso en una entrega parcial. Los servicios se reparten por porcentaje en su factura y siguen su propio flujo.
+
+Para nacionalizar, seleccione las recepciones del embarque que corresponden a órdenes extranjeras con bodega virtual, registre los gastos con su etiqueta y comprobante, e indique el ISV recuperable. Seleccione la fuente de la tasa. Costos revisa el reparto y envía el documento aprobado a Contabilidad. Contabilidad comprueba las tasas y los importes del embarque y confirma el cierre. Se conserva la distribución aprobada y el costo unitario para los traslados. Un documento registrado en tránsito respalda la factura extranjera. La recepción física crea la factura en BuildReq.
+
+El módulo se despliega con las migraciones de compras, costos de traslado y devoluciones. Para aplicar las tres juntas mediante `pnpm db:migrate-foreign-purchases`, use la conexión interna y defina `FOREIGN_MIGRATION_EXPECT_HOST` con el nombre exacto del host de esa conexión. Las pruebas de compras y de recepción e inventario utilizan PostgreSQL local desechable mediante `pnpm test:foreign-purchases:db` y `pnpm test:foreign-stock:db`.
+
+La sociedad SAP de pruebas y la operación de Precios de entrega están pendientes de confirmación. El cierre en BuildReq registra el costo local. El contrato disponible del conector se describe más abajo.
+
+## Diseño original de la maqueta
+
 ## Idea central
 
 Se usan cinco pasos y un solo documento nuevo, la **nacionalización**. Lo demás es una extensión de lo que BR ya tiene.
@@ -57,9 +69,9 @@ Por proyecto: P1 L 438,107.51 y P2 L 438,107.49. Los dos centavos de diferencia 
 4. Documento de nacionalización: motor, pantalla y estados.
 5. Paso de validación de Costos antes de `pendiente_contabilizar`.
 6. Factura en tránsito desde la OC, cuando Contabilidad la confirme. La nacionalización no depende de este paso: puede usar los precios y la tasa que ya guarda la recepción.
-7. Envío a SAP de Precios de entrega. Hay que estudiarlo: `docs/estudio-api-sap.md` todavía no lo cubre.
+7. Envío a SAP de Precios de entrega. El 10 de diciembre se consultó el OpenAPI de ERP Sync en el servidor interno `192.168.10.82:3030`. Publica 36 operaciones y 49 esquemas en la versión 1.0.0, coincidentes con el [contrato guardado](erp-sync/openapi-2026-12-01.json). Falta la operación de Precios de entrega. Para integrarla, el proveedor debe definir cómo referenciar documentos y renglones base de SAP, identificar y repartir los cargos, transmitir las monedas y consultar el documento y su estado por referencia externa después de un intento incierto. El OpenAPI tampoco identifica la sociedad de pruebas. La contabilización local y el estado en SAP se verifican por separado.
 
-## Preguntas abiertas para decidir
+## Preguntas planteadas en la propuesta del 1 de diciembre
 
 1. **¿La nacionalización exige bodega virtual?** En la reunión se dijo "internacional y almacén virtual". Pero una compra internacional para un solo proyecto también paga agente y fletes. Recomendación: que la condición sea solo "internacional" y que la bodega virtual decida únicamente si hay reparto por proyecto. La maqueta sigue lo acordado; cambiarlo es una línea del motor.
 2. **Factura antes que la recepción:** confirmar con Nuvia y Liana el registro como inventario en tránsito.

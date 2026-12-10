@@ -456,6 +456,10 @@ const receiptItemSchema = z
     itemName: z.string().min(1),
     quantityExpected: z.string().min(1),
     quantityReceived: z.string().min(1),
+    foreignAllocations: z.array(z.object({
+      projectId: z.number().int().positive(),
+      quantity: z.string().trim().regex(/^\d{1,10}(?:\.\d{1,2}0{0,2})?$/),
+    })).max(500).optional(),
     expectedReceivedQuantity: z
       .string()
       .trim()
@@ -830,6 +834,9 @@ export const receiptsRouter = router({
       if (detail.receipt.projectId) {
         assertProjectScopedAccess(ctx.user, detail.receipt.projectId);
       }
+      for (const line of detail.items) for (const part of line.foreignAllocations ?? []) {
+        assertProjectScopedAccess(ctx.user, part.projectId);
+      }
       return detail;
     }),
 
@@ -1021,6 +1028,9 @@ export const receiptsRouter = router({
           : null,
         notes: input.notes?.trim() || null,
       };
+      for (const line of input.items) for (const part of line.foreignAllocations ?? []) {
+        assertProjectScopedAccess(ctx.user, part.projectId);
+      }
       const draftItems = await Promise.all(
         input.items.map(async (item, index) => {
           const sourceItem = item.sourceItemId
@@ -1049,6 +1059,7 @@ export const receiptsRouter = router({
           return {
             sourceItemId: item.sourceItemId ?? null,
             ...buildReceiptArticleSnapshot({ item, sourceItem }),
+            ...(item.foreignAllocations?.length ? {foreignAllocations: item.foreignAllocations} : {}),
             warehouseId: isNonInventoryLine ? undefined : item.warehouseId,
             storageLocation: isNonInventoryLine
               ? null
@@ -1737,7 +1748,9 @@ export const receiptsRouter = router({
                   .join(" ")
               : undefined;
 
+          for (const part of item.foreignAllocations ?? []) assertProjectScopedAccess(ctx.user, part.projectId);
           const baseReceiptItem = {
+            ...(item.foreignAllocations?.length ? {foreignAllocations: item.foreignAllocations} : {}),
             sourceItemId: item.sourceItemId ?? null,
             ...(input.sourceType === "purchase_order" && !sourceIsFixedAsset
               ? buildReceiptArticleSnapshot({ item, sourceItem })

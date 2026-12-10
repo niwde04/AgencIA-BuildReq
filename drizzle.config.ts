@@ -14,6 +14,8 @@ export default defineConfig({
     "./drizzle/cost-matrix-schema.ts",
     "./drizzle/purchase-order-billing-schema.ts",
     "./drizzle/inventory-cutoff-schema.ts",
+    "./drizzle/foreign-purchases-schema.ts",
+    "./drizzle/foreign-stock-schema.ts",
   ],
   out: "./drizzle",
   dialect: "postgresql",

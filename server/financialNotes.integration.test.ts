@@ -824,6 +824,26 @@ describeDb(
       expect((await client.query('select count(*)::int n from "financialNotes"')).rows[0].n).toBe(0);
     });
 
+    it("confirma una devolución de compra extranjera una sola vez y descuenta cada proyecto de origen", async () => {
+      await setupReturn(true,8);
+      await client.query(`update "purchaseOrders" set "purchaseType"='extranjera' where id=1;
+        update receipts set status='completa' where id=1;
+        insert into "inventoryItems" ("sapItemCode",name,"currentStock","projectId","warehouseId")
+          values ('ITEM1','Material',2,2,1);
+        insert into "foreignReceiptAllocations" ("receiptItemId","projectId",quantity) values
+          (1,1,8),(1,2,2)`);
+      const ownerStock=async()=> (await client.query(`select "projectId","currentStock"::text as qty from "inventoryItems" order by "projectId"`)).rows;
+      await expect(database.generateSupplierReturnCreditNote(1,1)).rejects.toThrow("Distribuya toda la cantidad");
+      expect(await ownerStock()).toEqual([{projectId:1,qty:"8.00"},{projectId:2,qty:"2.00"}]);
+      const parts=[{returnItemId:1,projectId:1,quantity:"0.50"},{returnItemId:1,projectId:2,quantity:"1.50"}];
+      const result=await Promise.all([
+        database.generateSupplierReturnCreditNote(1,1,parts),database.generateSupplierReturnCreditNote(1,1,parts)
+      ]);
+      expect(result[0].noteId).toBe(result[1].noteId);
+      expect(await ownerStock()).toEqual([{projectId:1,qty:"7.50"},{projectId:2,qty:"0.50"}]);
+      expect((await client.query(`select count(*)::int n from "foreignReturnAllocations"`)).rows[0].n).toBe(2);
+    });
+
     async function setupReturn(mapped = true, stock = 10) {
       await client.query(`insert into "receiptItems" (id,"receiptId","itemName","sapItemCode","quantityExpected","quantityReceived","warehouseId") values (1,1,'Material','ITEM1',10,10,1);
       insert into "invoiceItems" ("invoiceId","receiptItemId","itemName","currentSapItemCode",quantity,subtotal,"taxAmount",total,"taxCode") values (1,1,'Material','ITEM1',10,1000,150,1150,'ISV15');

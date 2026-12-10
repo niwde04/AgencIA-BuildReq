@@ -1,0 +1,403 @@
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { Client, Pool } from "pg";
+import * as core from "../drizzle/schema";
+import * as matrix from "../drizzle/cost-matrix-schema";
+import * as notes from "../drizzle/financial-notes-schema";
+import * as returns from "../drizzle/supplier-note-returns-schema";
+import * as retention from "../drizzle/retention-documents-schema";
+import * as billing from "../drizzle/purchase-order-billing-schema";
+import * as inventory from "../drizzle/inventory-cutoff-schema";
+
+async function exercise(client: Client) {
+  const { generateMigration, generateDrizzleJson } = createRequire(
+    import.meta.url
+  )("drizzle-kit/api") as typeof import("drizzle-kit/api");
+  const schema = {
+    ...core,
+    ...matrix,
+    ...notes,
+    ...returns,
+    ...retention,
+    ...billing,
+    ...inventory,
+  };
+  for (const sql of await generateMigration(
+    generateDrizzleJson({}),
+    generateDrizzleJson(schema)
+  ))
+    await client.query(sql);
+  const migration = await readFile(
+    new URL("../drizzle/20261210000400_foreign_purchases.sql", import.meta.url),
+    "utf8"
+  );
+  await client.query(migration);
+  await client.query(migration);
+  await client.query(`
+    INSERT INTO users(id,"openId",name) SELECT id,'actor-'||id,'Actor '||id FROM generate_series(1,5) id;
+    INSERT INTO warehouses(id,code,name,"displayName","isSharedWarehouse") VALUES(1,'V','Virtual','Virtual',true),(2,'N','Normal','Normal',false);
+    INSERT INTO projects(id,code,name,"warehouseId") VALUES(1,'A','Obra A',1),(2,'B','Obra B',1),(3,'C','Obra C',2);
+    INSERT INTO "sapCatalog"("itemCode",description,"tipoArticulo") VALUES('W','Llanta',1),('B','Batería',1),('S','Servicio',2);
+    INSERT INTO "purchaseOrders"(id,"orderNumber","projectId","purchaseType",currency,"exchangeRate","exchangeRateDate",status,"createdById")
+      VALUES(1,'OC-1',1,'extranjera','USD',27.0405,'2026-12-10','emitida',1),(2,'OC-2',1,'extranjera','USD',27.0405,'2026-12-10','emitida',1),
+        (3,'OC-3',1,'local','HNL',NULL,NULL,'emitida',1),(4,'OC-4',1,'extranjera','HNL',NULL,NULL,'emitida',1);
+    INSERT INTO "purchaseOrderItems"(id,"purchaseOrderId","currentSapItemCode","itemName",quantity,"unitPrice") VALUES(1,1,'W','Llanta',100,100),
+      (2,2,'B','Batería',100,200),(3,3,'S','Servicios',1,10.01),(4,4,'W','Mercancía ordinaria',1,5);
+  `);
+  const ops = await import("../server/foreignPurchases");
+  const preparer = {
+    id: 1,
+    role: "user",
+    buildreqRole: "administrador_proyecto",
+    assignedProjectIds: [1, 2],
+  };
+  const costs = { id: 2, role: "user", buildreqRole: "administracion_central" };
+  const accounting = { id: 3, role: "user", buildreqRole: "contable" };
+  const restricted = {
+    id: 4,
+    role: "user",
+    buildreqRole: "administrador_proyecto",
+    assignedProjectIds: [1],
+  };
+  const superuser = { id: 5, role: "admin", buildreqRole: null };
+  const fractions = (id: number, a: string, b: string) => [
+    { orderItemId: id, projectId: 1, value: a },
+    { orderItemId: id, projectId: 2, value: b },
+  ];
+  await assert.rejects(
+    ops.saveAllocations(preparer, {
+      orderId: 1,
+      warehouseId: 1,
+      allocations: fractions(1, "99.995", "0.005"),
+    }),
+    /precisión/
+  );
+  await assert.rejects(
+    ops.saveAllocations(preparer, {
+      orderId: 1,
+      warehouseId: 2,
+      allocations: fractions(1, "50", "50"),
+    }),
+    /bodega compartida/
+  );
+  for (const id of [1, 2]) {
+    await ops.saveAllocations(preparer, {
+      orderId: id,
+      warehouseId: 1,
+      allocations: fractions(id, "50", "50"),
+    });
+    await ops.saveTransit(preparer, {
+      orderId: id,
+      reference: "INV-" + id,
+      exchangeRate: "27.0405",
+      documentDate: "2026-12-10",
+    });
+  }
+  await ops.saveAllocations(preparer, {
+    orderId: 3,
+    allocations: fractions(3, "50", "50"),
+  });
+  await assert.rejects(ops.getOrder(restricted, 1), /acceso/);
+  await client.query(`
+    INSERT INTO receipts(id,"receiptNumber","sourceType","sourceId","projectId",currency,"exchangeRate","exchangeRateDate","receivedById",status)
+      SELECT o.id,'R-'||o.id,'purchase_order',o.id,1,o.currency,o."exchangeRate",o."exchangeRateDate",1,'completa' FROM "purchaseOrders" o;
+    INSERT INTO "receiptItems"(id,"receiptId","sourceItemId","sapItemCode","itemName","quantityExpected","quantityReceived","unitPrice",subtotal,"warehouseId")
+      SELECT id,id,id,"currentSapItemCode","itemName",quantity,quantity,"unitPrice",quantity*"unitPrice",CASE WHEN id=3 THEN NULL WHEN id=4 THEN 2 ELSE 1 END FROM "purchaseOrderItems";
+    INSERT INTO "foreignReceiptAllocations"("receiptItemId","projectId",quantity) VALUES(1,1,50),(1,2,50),(2,1,50),(2,2,50);
+    INSERT INTO invoices(id,"invoiceDocumentNumber","receiptId","purchaseOrderId","projectId","postingDate","receiptDate","emissionDeadline",subtotal,"taxAmount",total,"netPayable")
+      SELECT id,'F-'||id,id,id,1,'2026-12-10','2026-12-10','2027-12-31',subtotal,0,subtotal,subtotal FROM "receiptItems";
+    INSERT INTO "invoiceItems"(id,"invoiceId","receiptItemId","itemName",quantity,subtotal,total) VALUES(3,3,3,'Servicio',1,10.01,10.01);
+  `);
+  assert.deepEqual(
+    (await ops.getOrder(preparer, 3)).serviceAllocations.map(x => x.subtotal),
+    ["5.01", "5.00"]
+  );
+  await client.query(
+    `UPDATE invoices SET status='pendiente_contabilizar' WHERE id=3`
+  );
+  await assert.rejects(
+    client.query(
+      `UPDATE invoices SET status='pendiente_contabilizar' WHERE id=1`
+    ),
+    /Costos/
+  );
+  assert.deepEqual(
+    (await ops.eligibleReceipts(preparer)).map(r => r.id),
+    [2, 1]
+  );
+  await assert.rejects(
+    ops.saveAllocations(preparer, {
+      orderId: 1,
+      warehouseId: 1,
+      allocations: [],
+    }),
+    /recepción/
+  );
+  const agent = await ops.saveTag(costs, {
+    name: "Agente",
+    account: "TRANS",
+    sapCode: "",
+    active: true,
+  });
+  const freight = await ops.saveTag(costs, {
+    name: "Flete",
+    account: "TRANS",
+    sapCode: "",
+    active: true,
+  });
+  const draft = {
+    reference: "EM-01",
+    rateSource: "transit" as const,
+    receiptIds: [1, 2],
+    charges: [
+      {
+        tagId: agent.id,
+        document: "A",
+        amount: "57500",
+        recoverableTax: "7500",
+      },
+      {
+        tagId: freight.id,
+        document: "F",
+        amount: "15000",
+        recoverableTax: "0",
+      },
+    ],
+  };
+  await assert.rejects(
+    ops.saveShipment(preparer, { ...draft, receiptIds: [4] }),
+    /bodega virtual/
+  );
+  await client.query(`
+    INSERT INTO receipts(id,"receiptNumber","sourceType","sourceId","projectId","receivedById",status)
+      VALUES(5,'R-5','purchase_order',1,1,1,'completa');
+    INSERT INTO "receiptItems"(id,"receiptId","sourceItemId","sapItemCode","itemName","quantityExpected","quantityReceived","unitPrice",subtotal,"warehouseId")
+      VALUES(5,5,1,'W','Fuera de bodega virtual',1,1,20,20,2);
+    INSERT INTO invoices(id,"invoiceDocumentNumber","receiptId","purchaseOrderId","projectId","postingDate","receiptDate","emissionDeadline",subtotal,"taxAmount",total,"netPayable")
+      VALUES(5,'F-5',5,1,1,'2026-12-10','2026-12-10','2027-12-31',20,0,20,20);
+  `);
+  await assert.rejects(
+    ops.saveShipment(preparer, { ...draft, receiptIds: [1, 5] }),
+    /bodega virtual/
+  );
+  const { id } = await ops.saveShipment(preparer, draft);
+  await assert.rejects(ops.getShipment(restricted, id), /otro proyecto/);
+  assert.equal((await ops.listShipments(restricted)).length, 0);
+  assert.equal((await ops.listShipments(costs)).length, 1);
+  const saved = await ops.getShipment(preparer, id);
+  assert.deepEqual(saved.totals, {
+    baseHnl: "811215.00",
+    chargesHnl: "65000.00",
+    totalHnl: "876215.00",
+  });
+  assert.deepEqual(
+    saved.rates.map(r => Number(r.exchangeRate)),
+    [27.0405, 27.0405]
+  );
+  await assert.rejects(
+    ops.saveShipment(preparer, { ...draft, reference: "DUPLICATE" }),
+    /otro embarque/
+  );
+  await ops.transition(preparer, {
+    id,
+    revision: 1,
+    action: "submit",
+    note: "",
+  });
+  await assert.rejects(
+    ops.transition(preparer, { id, revision: 2, action: "approve", note: "" }),
+    /permiso/
+  );
+  await ops.transition(costs, {
+    id,
+    revision: 2,
+    action: "return",
+    note: "Revisar cargos",
+  });
+  await ops.transition(preparer, {
+    id,
+    revision: 3,
+    action: "submit",
+    note: "",
+  });
+  await ops.transition(costs, {
+    id,
+    revision: 4,
+    action: "approve",
+    note: "Montos revisados",
+  });
+  await client.query(
+    `UPDATE invoices SET status='pendiente_contabilizar' WHERE id=1`
+  );
+  await assert.rejects(
+    client.query(`UPDATE receipts SET status='anulada' WHERE id=1`),
+    /nacionalización/
+  );
+  await assert.rejects(
+    ops.transition(superuser, {
+      id,
+      revision: 5,
+      action: "post",
+      note: "",
+      confirmAmounts: true,
+    }),
+    /permiso/
+  );
+  await assert.rejects(
+    ops.transition(accounting, { id, revision: 5, action: "post", note: "" }),
+    /confirmar/
+  );
+  await assert.rejects(
+    client.query(`UPDATE invoices SET status='registrada' WHERE id=1`),
+    /confirmar los importes/
+  );
+  await assert.rejects(
+    client.query(`UPDATE "receiptItems" SET "quantityReceived"=90 WHERE id=1`),
+    /nacionalización/
+  );
+  await assert.rejects(
+    ops.transition(accounting, {
+      id,
+      revision: 5,
+      action: "return",
+      note: "Cambio de cargo",
+    }),
+    /primero a revisión/
+  );
+  await client.query(`UPDATE invoices SET status='revisada' WHERE id=1`);
+  await ops.transition(accounting, {
+    id,
+    revision: 5,
+    action: "return",
+    note: "Revisar valoración",
+  });
+  await ops.transition(preparer, {
+    id,
+    revision: 6,
+    action: "submit",
+    note: "",
+  });
+  await ops.transition(costs, {
+    id,
+    revision: 7,
+    action: "approve",
+    note: "Revisado",
+  });
+  const confirmation = {
+    id,
+    revision: 8,
+    action: "post" as const,
+    note: "Verificado",
+    confirmAmounts: true,
+  };
+  const posted = await Promise.all([
+    ops.transition(accounting, confirmation),
+    ops.transition(accounting, confirmation),
+  ]);
+  assert(posted.every(r => r.status === "posted"));
+  await client.query(`
+    INSERT INTO "treasuryPaymentBatches"(id,"batchNumber","projectId",currency,"requestedPaymentDate","createdById") VALUES(1,'TRANSFER-1',1,'HNL','2026-12-10',1);
+    INSERT INTO "treasuryPaymentItems"(id,"batchId","invoiceId","supplierCode","supplierName","invoiceDocumentNumber",currency,"invoiceNetPayable","requestedAmount")
+      VALUES(1,1,1,'PROV','Proveedor','F-1','HNL',100,100);
+  `);
+  const database = (await (await import("../server/db")).getDb())!;
+  const { isForeignPurchasePilot } = await import(
+    "../server/erpSync/foreignPilot"
+  );
+  assert.equal(await isForeignPurchasePilot(database, "invoice", 3), false);
+  const { captureAccountedInvoice, captureAccountedPayment } = await import(
+    "../server/erpSync/capture"
+  );
+  // This fixture has no tracking queue. Any attempted enqueue would fail.
+  await database.transaction(async tx => {
+    await captureAccountedInvoice(tx, 1, { ERP_SYNC_ENABLED: "true" });
+    await captureAccountedPayment(tx, 1, { ERP_SYNC_ENABLED: "true" });
+  });
+  const build = (
+    await import("../server/erpSync/loaders")
+  ).createBuildPayload();
+  for (const kind of [
+    "invoice.create",
+    "retention.create",
+    "payment.create",
+  ] as const) {
+    const result = await build({
+      id: 1,
+      entityId: "1",
+      entityType: kind === "payment.create" ? "payment" : "invoice",
+      kind,
+      status: "pending",
+      attempts: 0,
+      remoteId: null,
+      sendStartedAt: null,
+      acceptedAt: null,
+      createdAt: new Date(),
+    });
+    assert.equal(result.kind, "invalid");
+    if (result.kind === "invalid")
+      assert.match(result.errors.join(" "), /Precios de entrega/);
+  }
+
+  await client.query(`UPDATE invoices SET status=\'registrada\' WHERE id=1`);
+  const costsAfter = await client.query(
+    `SELECT "projectId",sum("totalHnl")::text AS cost FROM "foreignLandedCosts" GROUP BY "projectId" ORDER BY "projectId"`
+  );
+  assert.deepEqual(costsAfter.rows, [
+    { projectId: 1, cost: "438107.51" },
+    { projectId: 2, cost: "438107.49" },
+  ]);
+  const detail = await ops.getShipment(accounting, id);
+  assert.equal(detail.events.filter(e => e.action === "post").length, 1);
+  assert.equal(
+    (
+      await client.query(
+        `SELECT relrowsecurity FROM pg_class WHERE oid='public."foreignCostTags"'::regclass`
+      )
+    ).rows[0].relrowsecurity,
+    true
+  );
+}
+async function main() {
+  const source = process.env.FOREIGN_TEST_ADMIN_URL;
+  if (
+    !source ||
+    !["localhost", "127.0.0.1", "[::1]"].includes(new URL(source).hostname)
+  )
+    throw Error(
+      "Defina FOREIGN_TEST_ADMIN_URL para un servidor de pruebas local."
+    );
+  const name = "br_foreign_" + randomBytes(8).toString("hex");
+  const admin = new Client({ connectionString: source });
+  await admin.connect();
+  try {
+    await admin.query('CREATE DATABASE "' + name + '"');
+    try {
+      const url = new URL(source);
+      url.pathname = "/" + name;
+      process.env.DATABASE_URL = url.toString();
+      const client = new Client({ connectionString: url.toString() });
+      await client.connect();
+      try {
+        await exercise(client);
+      } finally {
+        const { getDb } = await import("../server/db");
+        const pool = (await getDb())?.$client;
+        if (pool instanceof Pool) await pool.end();
+        await client.end();
+      }
+    } finally {
+      await admin.query('DROP DATABASE "' + name + '" WITH (FORCE)');
+    }
+  } finally {
+    await admin.end();
+  }
+  console.log(
+    "Verificados embarques con dos órdenes de origen, reparto local de servicios, tasas, cierre a centavos y contabilización concurrente por Contabilidad."
+  );
+}
+main().catch(e => {
+  console.error(e);
+  process.exitCode = 1;
+});

@@ -1,4 +1,6 @@
 import { trpc } from "@/lib/trpc";
+import { Link } from "wouter";
+import { foreignPurchaseCapabilities } from "@shared/foreign-purchases";
 import { LineFinancialClassification } from "@/components/LineFinancialClassification";
 import { DataPagination } from "@/components/DataPagination";
 import { CompactProcurementApprovalPanel } from "@/components/CompactProcurementApprovalPanel";
@@ -3849,6 +3851,15 @@ export default function OrdenesCompra() {
                       </Badge>
                     ) : null}
                   </>
+                ) : null}
+                {detail && !newOrderDialogOpen && !isCompactApprovalView && user &&
+                 foreignPurchaseCapabilities(user).read &&
+                 (detail.purchaseOrder.purchaseType === "extranjera" || detail.items.some(item => item.catalogItem?.tipoArticulo === 2)) ? (
+                  <Button variant="outline" size="sm" asChild>
+                    <Link href={`/compras-extranjeras?orden=${detail.purchaseOrder.id}`}>
+                      {detail.purchaseOrder.purchaseType === "extranjera" ? "Gestionar compra extranjera" : "Repartir servicios por proyecto"}
+                    </Link>
+                  </Button>
                 ) : null}
                 {canRequestAdvance && !isCompactApprovalView ? (
                   <Button

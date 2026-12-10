@@ -131,6 +131,7 @@ export function buildCutoffDocumentMovements(
   }
   for (const row of sources.receiptLines) {
     if (row.classification === "non_inventory") continue;
+    const receiptKey = row.allocationProjectId ? `receipt:${row.receiptItemId}:project:${row.allocationProjectId}` : `receipt:${row.receiptItemId}`;
     const common = {
       ...grain(row),
       quantity: row.quantity,
@@ -161,7 +162,7 @@ export function buildCutoffDocumentMovements(
     };
     result.push({
       ...common,
-      id: `receipt:${row.receiptItemId}:in`,
+      id: `${receiptKey}:in`,
       direction: 1,
       locationKnown: true,
       entry: received,
@@ -200,7 +201,7 @@ export function buildCutoffDocumentMovements(
     if (row.voidedAt && row.sourceType === "purchase_order") {
       result.push({
         ...common,
-        id: `receipt:${row.receiptItemId}:void`,
+        id: `${receiptKey}:void`,
         at: row.voidedAt,
         direction: -1,
         locationKnown: true,
@@ -290,7 +291,7 @@ export function buildCutoffDocumentMovements(
     } else if (row.returnType === "devolucion_proveedor" && row.noteCreatedAt) {
       result.push({
         ...grain(row),
-        id: `return:${row.returnItemId}:out`,
+        id: row.allocationProjectId ? `return:${row.returnItemId}:project:${row.allocationProjectId}:out` : `return:${row.returnItemId}:out`,
         at: row.noteCreatedAt,
         quantity: row.quantity,
         direction: -1,

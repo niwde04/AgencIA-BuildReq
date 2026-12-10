@@ -57,6 +57,7 @@ type TargetSource = {
 export type ReceiptLineSource = InventoryCutoffGrainSource &
   TargetSource & {
     receiptItemId: number;
+    allocationProjectId?: number | null;
     receiptId: number;
     documentNumber: string;
     sourceType: "purchase_order" | "transfer";
@@ -110,6 +111,7 @@ export type ExitLineSource = InventoryCutoffGrainSource &
 
 export type ReturnLineSource = InventoryCutoffGrainSource & {
   returnItemId: number;
+  allocationProjectId?: number | null;
   returnId: number;
   documentNumber: string;
   returnType: string;
@@ -297,8 +299,8 @@ export async function loadInventoryCutoffSources(
       i.id as "receiptItemId", r.id as "receiptId", r."receiptNumber" as "documentNumber",
       r."sourceType"::text as "sourceType", r."sourceId", i."sourceItemId", r.status::text as status,
       coalesce(nullif(btrim(i."sapItemCode"), ''), po."currentSapItemCode", po."originalSapItemCode", t."sapItemCode") as "sapItemCode",
-      i."itemName", i.unit, i."quantityReceived"::text as quantity,
-      r."projectId", p.code as "projectCode", p.name as "projectName",
+      i."itemName", i.unit, coalesce(a.quantity,i."quantityReceived")::text as quantity,
+      a."projectId" as "allocationProjectId", coalesce(a."projectId",r."projectId") as "projectId", p.code as "projectCode", p.name as "projectName",
       i."warehouseId", coalesce(w."displayName", w.name) as "warehouseLabel",
       nullif(btrim(i."storageLocation"), '') as "storageLocation",
       r."receiptDate"::text as "effectiveAt", i."createdAt"::text as "recordedAt",
@@ -327,12 +329,13 @@ export async function loadInventoryCutoffSources(
         else i."sourceItemId" is not null and po.id is null end as "sourceLineMissing"
     from public."receiptItems" i
     join public.receipts r on r.id = i."receiptId"
+    left join public."foreignReceiptAllocations" a on a."receiptItemId"=i.id and r."sourceType"='purchase_order'
     left join public."purchaseOrderItems" po on r."sourceType"::text = 'purchase_order' and po.id = i."sourceItemId"
     left join public."transferRequestItems" t on r."sourceType"::text = 'transfer' and t.id = i."sourceItemId"
     left join public."purchaseRequestItems" pri on pri.id = po."purchaseRequestItemId"
     left join public."requestItems" mri on mri.id = coalesce(po."materialRequestItemId", pri."materialRequestItemId", t."materialRequestItemId")
     left join public."transferRequests" tr on tr.id = t."transferRequestId"
-    left join public.projects p on p.id = r."projectId"
+    left join public.projects p on p.id = coalesce(a."projectId",r."projectId")
     left join public.warehouses w on w.id = i."warehouseId"
     left join public.projects source_p on source_p.id = t."sourceProjectId"
     left join public.warehouses source_w on source_w.id = t."sourceWarehouseId"
@@ -342,10 +345,10 @@ export async function loadInventoryCutoffSources(
     where i."quantityReceived" > 0
       and (r.status::text in ('parcial', 'completa', 'cierre_incompleto')
         or (r.status::text = 'anulada' and r."voidedAt" is not null))
-      and (${scope(input, sql`r."projectId"`, sql`i."warehouseId"`)}
+      and (${scope(input, sql`coalesce(a."projectId",r."projectId")`, sql`i."warehouseId"`)}
         or (r."sourceType"::text = 'transfer' and ${scope(input, sql`t."sourceProjectId"`, sql`t."sourceWarehouseId"`)}))
       and (${recordedWithin(input, sql`i."createdAt"`)} or ${recordedWithin(input, sql`r."voidedAt"`)})
-    order by i."createdAt", i.id limit ${limit}
+    order by i."createdAt", i.id, a."projectId" limit ${limit}
   `
   );
 
@@ -388,33 +391,35 @@ export async function loadInventoryCutoffSources(
       i.id as "returnItemId", r.id as "returnId", r."returnNumber" as "documentNumber",
       r."returnType"::text as "returnType", r.status::text as status,
       coalesce(i."sapItemCode", ei."sapItemCode", ri."sapItemCode") as "sapItemCode", i."itemName", i.unit,
-      r."sourceProjectId" as "projectId", p.code as "projectCode", p.name as "projectName",
+      a."projectId" as "allocationProjectId", coalesce(a."projectId",r."sourceProjectId") as "projectId", p.code as "projectCode", p.name as "projectName",
       coalesce(i."warehouseId", ei."warehouseId", e."warehouseId", ri."warehouseId") as "warehouseId",
       coalesce(w."displayName", w.name) as "warehouseLabel",
       case when r."returnType"::text = 'devolucion_bodega_proyecto'
         and e.id = r."sourceWarehouseExitId" then nullif(btrim(ei."storageLocation"), '') else null end as "storageLocation",
       coalesce(r."returnType"::text = 'devolucion_bodega_proyecto' and e.id = r."sourceWarehouseExitId", false) as "locationKnown",
       r."processedAt"::text as "effectiveAt", i."createdAt"::text as "recordedAt", r."processedAt"::text as "processedAt",
-      n."createdAt"::text as "noteCreatedAt", n.id as "financialNoteId", i.quantity::text as quantity,
+      case when a."projectId" is not null then r."processedAt"::text else n."createdAt"::text end as "noteCreatedAt",
+      n.id as "financialNoteId", coalesce(a.quantity,i.quantity)::text as quantity,
       r."sourceWarehouseExitId", i."sourceWarehouseExitItemId", r."sourceReceiptId", i."sourceReceiptItemId",
       coalesce(e.id = r."sourceWarehouseExitId", false) as "sourceExitLinkValid",
       i.notes as "lineNotes", r.justification as "headerNotes", rec."receiptNumber" as "sourceReceiptNumber"
     from public."reverseLogisticsItems" i
     join public."reverseLogistics" r on r.id = i."reverseLogisticId"
+    left join public."foreignReturnAllocations" a on a."returnItemId"=i.id
     left join public."warehouseExitItems" ei on ei.id = i."sourceWarehouseExitItemId"
     left join public."warehouseExits" e on e.id = ei."warehouseExitId"
     left join public."receiptItems" ri on ri.id = i."sourceReceiptItemId"
     left join public.receipts rec on rec.id = r."sourceReceiptId"
     left join public."financialNotes" n on n."sourceReturnId" = r.id and n.origin = 'supplier_return'
-    left join public.projects p on p.id = r."sourceProjectId"
+    left join public.projects p on p.id = coalesce(a."projectId",r."sourceProjectId")
     left join public.warehouses w on w.id = coalesce(i."warehouseId", ei."warehouseId", e."warehouseId", ri."warehouseId")
     where i.quantity > 0
-      and ${scope(input, sql`r."sourceProjectId"`, sql`coalesce(i."warehouseId", ei."warehouseId", e."warehouseId", ri."warehouseId")`)}
+      and ${scope(input, sql`coalesce(a."projectId",r."sourceProjectId")`, sql`coalesce(i."warehouseId", ei."warehouseId", e."warehouseId", ri."warehouseId")`)}
       and (${recordedWithin(input, sql`i."createdAt"`)}
         or ${recordedWithin(input, sql`r."processedAt"`)}
         or (n."createdAt" >= (${input.fromDate}::date::timestamp at time zone 'UTC')
           and n."createdAt" < (${input.throughDate}::date + interval '1 day') at time zone 'UTC'))
-    order by i."createdAt", i.id limit ${limit}
+    order by i."createdAt", i.id, a."projectId" limit ${limit}
   `
   );
 

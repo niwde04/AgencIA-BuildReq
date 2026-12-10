@@ -1,4 +1,5 @@
 import { alias } from "drizzle-orm/pg-core";
+import { isForeignPurchasePilot, FOREIGN_PILOT_MESSAGE } from "./foreignPilot";
 import { asc, desc, eq, isNotNull, sql } from "drizzle-orm";
 import {
   financialGroups, invoiceItems, invoiceRetentions, invoices, projects,
@@ -89,7 +90,12 @@ export async function readInvoiceClassificationPreview(
     .where(eq(invoices.id, invoiceId)).limit(1);
   if (!invoice) return null;
   assertAccess(invoice);
-  return { currency: invoice.currency, ...buildInvoiceClassificationPreview(await loadInvoiceFinancialLines(db, invoiceId)) };
+  const preview = buildInvoiceClassificationPreview(await loadInvoiceFinancialLines(db, invoiceId));
+  if (await isForeignPurchasePilot(db,"invoice",invoiceId)) {
+    preview.pilot = true;
+    preview.messages.push(FOREIGN_PILOT_MESSAGE);
+  }
+  return { currency: invoice.currency, ...preview };
 }
 
 async function loadInvoice(db: Database, id: number): Promise<BuildResult> {
@@ -219,6 +225,11 @@ export function createBuildPayload(): (op: ErpSyncOperation) => Promise<BuildRes
     }
     const db = await getDb();
     if (!db) throw new Error("La base de datos de BuildReq no está disponible.");
+    if (op.kind === "invoice.create" || op.kind === "retention.create" || op.kind === "payment.create") {
+      if (await isForeignPurchasePilot(db, op.kind === "payment.create" ? "payment" : "invoice", Number(op.entityId))) {
+        return {kind:"invalid",errors:[FOREIGN_PILOT_MESSAGE]};
+      }
+    }
     switch (op.kind) {
       case "supplier.upsert": {
         const [supplier] = await db.select(supplierFields).from(suppliers)

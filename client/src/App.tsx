@@ -23,6 +23,7 @@ import GruposFinancieros from "./pages/GruposFinancieros";
 import IntegracionSap from "./pages/IntegracionSap";
 import Proveedores from "./pages/Proveedores";
 import OrdenesCompra from "./pages/OrdenesCompra";
+import ComprasExtranjeras from "./pages/ComprasExtranjeras";
 import Proyectos from "./pages/Proyectos";
 import Usuarios from "./pages/Usuarios";
 import Notificaciones from "./pages/Notificaciones";
@@ -195,6 +196,7 @@ function DashboardRoutes() {
       <Route path="/almacenes" component={Almacenes} />
       <Route path="/solicitudes-compra" component={PurchaseRequests} />
       <Route path="/ordenes-compra" component={OrdenesCompra} />
+      <Route path="/compras-extranjeras" component={ComprasExtranjeras} />
       <Route path="/solicitudes-traslado" component={TransferRequests} />
       <Route path="/traslados" component={Transfers} />
       <Route path="/recepciones" component={Recepciones} />

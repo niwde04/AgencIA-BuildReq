@@ -391,7 +391,7 @@ export default function Transfers() {
         (item: any) => `
           <tr>
             <td>${escapeHtml(item.sapItemCode || "-")}</td>
-            <td>${escapeHtml(item.itemName || "-")}</td>
+            <td>${escapeHtml(item.itemName || "-")}${item.nationalizedCost ? `<div>Costo unitario L ${escapeHtml(item.nationalizedCost.unitCostHnl)} · Total L ${escapeHtml(item.nationalizedCost.totalHnl)}</div>` : ""}</td>
             <td>${escapeHtml(getTransferItemSourceLabel(item))}${selectedIsInternalRelocation ? `<div><strong>Ubicación origen:</strong> ${escapeHtml(getStorageLocationLabel(item.sourceStorageLocation))}</div>` : ""}</td>
             <td>${escapeHtml(selectedIsInternalRelocation ? getInternalDestinationLabel(item) : getTransferItemTargetLabel(item))}</td>
             <td class="numeric">${escapeHtml(formatPrintNumber(item.quantity))}</td>
@@ -950,7 +950,14 @@ export default function Transfers() {
                           <td className="p-3 font-mono text-xs text-muted-foreground">
                             {item.sapItemCode || "-"}
                           </td>
-                          <td className="p-3">{item.itemName}</td>
+                          <td className="p-3">
+                            {item.itemName}
+                            {item.nationalizedCost && (
+                              <p className="text-xs text-muted-foreground">
+                                Costo nacionalizado por unidad L {item.nationalizedCost.unitCostHnl} · Total L {item.nationalizedCost.totalHnl}
+                              </p>
+                            )}
+                          </td>
                           <td className="p-3">
                             <p className="max-w-[220px] truncate text-xs font-medium">
                               {getTransferItemSourceLabel(item)}

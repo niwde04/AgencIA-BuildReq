@@ -1,4 +1,5 @@
 import { TRPCError } from "@trpc/server";
+import { rethrowForeignInvoiceGate } from "../foreignInvoiceGate";
 import { z } from "zod";
 import * as db from "../db";
 import { prepareInvoiceRetentionPrint } from "../retentionDocuments";
@@ -1167,7 +1168,7 @@ export const invoicesRouter = router({
         id: input.id,
         submittedById: ctx.user.id,
         accountingComment: input.accountingComment,
-      });
+      }).catch(rethrowForeignInvoiceGate);
     }),
 
   account: protectedProcedure
@@ -1201,7 +1202,7 @@ export const invoicesRouter = router({
         id: input.id,
         accountedById: ctx.user.id,
         accountingComment: input.accountingComment,
-      });
+      }).catch(rethrowForeignInvoiceGate);
     }),
 
   returnToReview: protectedProcedure

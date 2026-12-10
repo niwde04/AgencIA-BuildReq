@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { protectedProcedure, router } from "../_core/trpc";
 import * as db from "../db";
+import { foreignReturnOptions, foreignReturnPartsSchema } from "../foreignSupplierReturnAllocations";
 import { TRPCError } from "@trpc/server";
 import { canAccessProject } from "../projectAccess";
 import { canReadFinancialNotes } from "../../shared/financial-notes";
@@ -374,8 +375,24 @@ export const reverseLogisticsRouter = router({
       return result;
     }),
 
+  supplierReturnAllocations: protectedProcedure
+    .input(z.object({id:z.number().int().positive()}))
+    .query(async ({ctx,input}) => {
+      if (ctx.user.role !== "admin" && ctx.user.buildreqRole !== "jefe_bodega_central")
+        throw new TRPCError({code:"FORBIDDEN",message:"Se requiere permiso para confirmar devoluciones a proveedor."});
+      const data=await db.getReverseLogisticById(input.id);
+      if (!data || data.return.returnType !== "devolucion_proveedor" || !canAccessProject(ctx.user,data.return.sourceProjectId))
+        throw new TRPCError({code:"FORBIDDEN",message:"La devolución no pertenece a sus proyectos."});
+      const connection=await db.getDb();
+      if (!connection) throw new Error("Base de datos no disponible.");
+      const options=await foreignReturnOptions(connection,input.id);
+      if(options.some(line=>line.projects.some(project=>!canAccessProject(ctx.user,project.projectId))))
+        throw new TRPCError({code:"FORBIDDEN",message:"No tiene acceso a todos los proyectos de la devolución."});
+      return options;
+    }),
+
   generateCreditNote: protectedProcedure
-    .input(z.object({ id: z.number() }))
+    .input(z.object({ id: z.number(), foreignAllocations: foreignReturnPartsSchema.optional() }))
     .mutation(async ({ ctx, input }) => {
       if (
         ctx.user.buildreqRole !== "jefe_bodega_central" &&
@@ -398,7 +415,11 @@ export const reverseLogisticsRouter = router({
             code: "FORBIDDEN",
             message: "La devolución no pertenece a sus proyectos",
           });
-        return await db.generateSupplierReturnCreditNote(input.id, ctx.user.id);
+        if (input.foreignAllocations?.some(part=>!canAccessProject(ctx.user,part.projectId)))
+          throw new TRPCError({code:"FORBIDDEN",message:"No tiene acceso al proyecto de origen de la devolución."});
+        return await (input.foreignAllocations?.length
+          ? db.generateSupplierReturnCreditNote(input.id, ctx.user.id, input.foreignAllocations)
+          : db.generateSupplierReturnCreditNote(input.id, ctx.user.id));
       } catch (error) {
         if (error instanceof TRPCError) throw error;
         throw new TRPCError({

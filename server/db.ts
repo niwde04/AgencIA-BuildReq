@@ -1,3 +1,4 @@
+import { checkForeignReceiptAllocations, readForeignReceiptAllocations, storeForeignReceiptAllocations, type ForeignReceiptAllocation } from "./foreignReceiptAllocations";
 import { assertContractualInvoiceReady, getContractualInvoiceContext, getInvoiceAdvanceReconciliationMap, lockInvoiceAdvanceOrder, prepareContractualAmortization, saveContractualSnapshot } from "./contractualAdvances";
 import { enrollNewInvoiceSettlement, getInvoiceSettlementMap } from "./invoiceSettlement";
 import { hasInvoiceQualityReversal } from "./invoiceReversals";
@@ -11409,6 +11410,23 @@ export async function createTransferFromRequest(
 }> {
   const db = await getDb();
   if (!db) throw new Error("DB not available");
+  if (!databaseTransactionScope.getStore()) {
+    return db.transaction(transactionDb =>
+      databaseTransactionScope.run(transactionDb as any, async () => {
+        await transactionDb
+          .select({ id: transferRequests.id })
+          .from(transferRequests)
+          .where(eq(transferRequests.id, transferRequestId))
+          .for("update");
+        return createTransferFromRequest(
+          transferRequestId,
+          confirmedById,
+          itemQuantities,
+          options
+        );
+      })
+    );
+  }
   const detail = await getTransferRequestById(transferRequestId);
   if (!detail) throw new Error("Solicitud de traslado no encontrada");
   if (detail.transferRequest.status !== "pendiente") {
@@ -11585,23 +11603,6 @@ export async function createTransferFromRequest(
       code: "FORBIDDEN",
       message: "Las reubicaciones internas están deshabilitadas temporalmente",
     });
-  }
-  if (internalRelocation && !databaseTransactionScope.getStore()) {
-    return db.transaction(transactionDb =>
-      databaseTransactionScope.run(transactionDb as any, async () => {
-        await transactionDb
-          .select({ id: transferRequests.id })
-          .from(transferRequests)
-          .where(eq(transferRequests.id, transferRequestId))
-          .for("update");
-        return createTransferFromRequest(
-          transferRequestId,
-          confirmedById,
-          itemQuantities,
-          options
-        );
-      })
-    );
   }
 
   await assertAggregatedTransferStockAvailability(transferItems);
@@ -12315,6 +12316,11 @@ export async function getTransferById(id: number) {
   const sourceWarehouseById = new Map(
     sourceWarehouseRows.map(warehouse => [warehouse.id, warehouse])
   );
+  const costRows = await db.execute(sql`SELECT "requestItemId","unitCostHnl","totalHnl"
+    FROM "foreignTransferCosts" WHERE "transferId"=${id}`);
+  const byTransferLine = new Map(costRows.rows.map(row => [Number(row.requestItemId), {
+    unitCostHnl: String(row.unitCostHnl), totalHnl: String(row.totalHnl),
+  }]));
   const items = transferItems.map(item => {
     const requestItemTarget = item.materialRequestItemId
       ? requestItemTargetById.get(item.materialRequestItemId)
@@ -12328,6 +12334,7 @@ export async function getTransferById(id: number) {
 
     return {
       ...item,
+      nationalizedCost: byTransferLine.get(item.id) ?? null,
       sourceProject:
         typeof item.sourceProjectId === "number"
           ? (sourceProjectsById.get(item.sourceProjectId) ?? null)
@@ -13244,6 +13251,7 @@ export async function registerReceipt(
   items: Array<
     Omit<InsertReceiptItem, "receiptId"> & {
       closeRemaining?: boolean;
+      foreignAllocations?: ForeignReceiptAllocation[];
       expectedReceivedQuantity?: string;
       expectedSourceStorageLocation?: string | null;
       closeReason?: string | null;
@@ -13345,6 +13353,14 @@ export async function registerReceipt(
       }
     }
 
+    if (purchaseOrderDetailForReceipt.purchaseOrder.purchaseType === "extranjera") {
+      const nonStockIds = new Set<number>((purchaseOrderDetailForReceipt.items ?? [])
+        .filter((line: any) => isPurchaseOrderNonInventoryLine({ sourceItem: line, item: line, catalogItem: line.catalogItem }))
+        .map((line: any) => line.id));
+      await checkForeignReceiptAllocations(db, data.sourceId, items, false, nonStockIds);
+    } else if (items.some(item => item.foreignAllocations?.length)) {
+      throw new Error("El reparto físico requiere una orden extranjera.");
+    }
     items = await resolvePurchaseOrderReceiptArticles({
       client: db,
       purchaseOrderDetail: purchaseOrderDetailForReceipt!,
@@ -13352,6 +13368,7 @@ export async function registerReceipt(
       items,
     });
   } else if (data.sourceType === "transfer") {
+    if (items.some(item => item.foreignAllocations?.length)) throw new Error("El traslado no admite repartos de compra.");
     await lockTransferForReceipt(db, data.sourceId);
 
     transferDetailForReceipt = await getTransferById(data.sourceId);
@@ -13613,6 +13630,7 @@ export async function registerReceipt(
       .values(
         items.map(item => {
           const {
+            foreignAllocations: _foreignAllocations,
             closeRemaining: _closeRemaining,
             expectedReceivedQuantity: _expectedReceivedQuantity,
             expectedSourceStorageLocation: _expectedSourceStorageLocation,
@@ -13655,6 +13673,12 @@ export async function registerReceipt(
         notes: receiptItems.notes,
         createdAt: receiptItems.createdAt,
       });
+  }
+
+  if (items.some(item => item.foreignAllocations?.length)) {
+    await storeForeignReceiptAllocations(db, items, insertedReceiptItems.map(item => ({
+      id: item.insertedReceiptItemId, sourceItemId: item.sourceItemId ?? null,
+    })));
   }
 
   let insertedOtherCharges: InsertedReceiptOtherCharge[] = [];
@@ -13824,17 +13848,20 @@ export async function registerReceipt(
       }
 
       if (!isNonInventoryLine) {
-        await addInventoryStock({
+        const destinations = item.foreignAllocations?.length
+          ? item.foreignAllocations
+          : [{ projectId: data.projectId ?? null, quantity: item.quantityReceived }];
+        for (const part of destinations) await addInventoryStock({
           sapItemCode:
             item.sapItemCode ??
             existingItem.currentSapItemCode ??
             existingItem.originalSapItemCode,
           itemName: item.itemName,
           unit: item.unit ?? existingItem.unit,
-          projectId: data.projectId ?? null,
+          projectId: part.projectId,
           warehouseId: item.warehouseId,
           storageLocation: item.storageLocation ?? null,
-          quantity: item.quantityReceived,
+          quantity: part.quantity,
         });
       }
     }
@@ -14108,7 +14135,7 @@ export async function registerReceipt(
 
 export async function saveReceiptDraft(
   data: Omit<InsertReceipt, "receiptNumber" | "status">,
-  items: Array<Omit<InsertReceiptItem, "receiptId">>,
+  items: Array<Omit<InsertReceiptItem, "receiptId"> & { foreignAllocations?: ForeignReceiptAllocation[] }>,
   otherCharges?: ReceiptOtherChargeInput[]
 ): Promise<{
   id: number;
@@ -14116,7 +14143,7 @@ export async function saveReceiptDraft(
   status: (typeof receipts.$inferSelect)["status"];
   updated: boolean;
 }> {
-  if (data.sourceType === "transfer" && !databaseTransactionScope.getStore()) {
+  if (!databaseTransactionScope.getStore()) {
     const rootDb = await getDb();
     if (!rootDb) throw new Error("DB not available");
     return rootDb.transaction(transactionDb =>
@@ -14130,6 +14157,16 @@ export async function saveReceiptDraft(
   if (!db) throw new Error("DB not available");
   if (data.sourceType === "transfer") {
     await lockTransferForReceipt(db, data.sourceId);
+  } else {
+    await purchaseOrderBilling.lockPurchaseOrderForBilling(db, data.sourceId);
+    if (items.some(item => item.foreignAllocations?.length)) {
+      const detail = await getPurchaseOrderById(data.sourceId);
+      if (detail?.purchaseOrder.purchaseType !== "extranjera") throw new Error("El reparto físico requiere una orden extranjera.");
+      const nonStockIds = new Set<number>((detail.items ?? [])
+        .filter((line: any) => isPurchaseOrderNonInventoryLine({ sourceItem: line, item: line, catalogItem: line.catalogItem }))
+        .map((line: any) => line.id));
+      await checkForeignReceiptAllocations(db, data.sourceId, items, true, nonStockIds);
+    }
   }
 
   const [existingDraft] = await db
@@ -14195,12 +14232,10 @@ export async function saveReceiptDraft(
     .where(eq(receiptOtherCharges.receiptId, draft.id));
 
   if (items.length > 0) {
-    await db.insert(receiptItems).values(
-      items.map(item => ({
-        ...item,
-        receiptId: draft.id,
-      }))
-    );
+    const saved = await db.insert(receiptItems).values(
+      items.map(({ foreignAllocations, ...item }) => ({ ...item, receiptId: draft.id }))
+    ).returning({ id: receiptItems.id, sourceItemId: receiptItems.sourceItemId });
+    await storeForeignReceiptAllocations(db, items, saved);
   }
 
   const normalizedOtherCharges = normalizeReceiptOtherChargesForInsert(
@@ -14319,8 +14354,11 @@ export async function getReceiptById(id: number) {
     .from(receiptOtherCharges)
     .where(eq(receiptOtherCharges.receiptId, id))
     .orderBy(asc(receiptOtherCharges.id));
+  const parts = rows[0].purchaseOrder?.purchaseType === "extranjera"
+    ? await readForeignReceiptAllocations(db, id) : new Map<number, ForeignReceiptAllocation[]>();
   const items = itemRows.map(({ item, warehouse, targetSubproject }) => ({
     ...item,
+    foreignAllocations: parts.get(item.id) ?? [],
     warehouse: warehouse ? mapWarehouseSummary(warehouse) : null,
     target: mapMaterialRequestTarget(item, targetSubproject),
   }));
@@ -16718,6 +16756,9 @@ export async function correctInvoiceReceiptFromInvoice(params: {
         .orderBy(asc(receiptOtherCharges.id)),
     ]);
 
+    const allocations = row.purchaseOrder?.purchaseType === "extranjera"
+      ? await readForeignReceiptAllocations(tx, row.receipt.id)
+      : new Map<number, ForeignReceiptAllocation[]>();
     const sourceItemIds = Array.from(
       new Set(
         items
@@ -16795,13 +16836,16 @@ export async function correctInvoiceReceiptFromInvoice(params: {
       });
 
       if (!isNonInventoryLine) {
-        await consumeInventoryStockWithClient(tx, {
+        const destinations = allocations.get(item.id) ?? [{
+          projectId: row.receipt.projectId, quantity: item.quantityReceived,
+        }];
+        for (const part of destinations) await consumeInventoryStockWithClient(tx, {
           sapItemCode,
           itemName: item.itemName,
-          projectId: row.receipt.projectId,
+          projectId: part.projectId,
           warehouseId: item.warehouseId,
           storageLocation: item.storageLocation ?? null,
-          quantity: item.quantityReceived,
+          quantity: part.quantity,
         });
       }
 
@@ -16908,7 +16952,7 @@ export async function correctInvoiceReceiptFromInvoice(params: {
       .returning();
 
     if (items.length > 0) {
-      await tx.insert(receiptItems).values(
+      const saved = await tx.insert(receiptItems).values(
         items.map(item => ({
           receiptId: replacementReceipt.id,
           sourceItemId: item.sourceItemId,
@@ -16943,7 +16987,10 @@ export async function correctInvoiceReceiptFromInvoice(params: {
           assetDetails: item.assetDetails,
           notes: item.notes,
         }))
-      );
+      ).returning({ id: receiptItems.id, sourceItemId: receiptItems.sourceItemId });
+      await storeForeignReceiptAllocations(tx, items.map(item => ({
+        ...item, foreignAllocations: allocations.get(item.id),
+      })), saved);
     }
 
     if (otherCharges.length > 0) {
@@ -19798,6 +19845,7 @@ export async function updateReverseLogisticStatus(
 export async function generateSupplierReturnCreditNote(
   id: number,
   processedById: number,
+  foreignParts: import("./foreignSupplierReturnAllocations").ForeignReturnPart[] = [],
 ) {
   const db = await getDb();
   if (!db) throw new Error("DB not available");
@@ -19829,7 +19877,7 @@ export async function generateSupplierReturnCreditNote(
       throw new Error("Solo se procesan devoluciones pendientes");
     const rows = await noteRows(
       tx,
-      sql`select r.id,r.quantity,r."sourceReceiptItemId",i."itemName",coalesce(i."currentSapItemCode",i."originalSapItemCode") "sapItemCode",ri."warehouseId",i.quantity "receivedQuantity" from "reverseLogisticsItems" r left join "receiptItems" ri on ri.id=r."sourceReceiptItemId" and ri."receiptId"=${source.sourceReceiptId} left join "invoiceItems" i on i."receiptItemId"=ri.id where r."reverseLogisticId"=${id} order by r.id`,
+      sql`select r.id,r.quantity,r."sourceReceiptItemId",i."itemName",coalesce(i."currentSapItemCode",i."originalSapItemCode") "sapItemCode",ri."warehouseId",i.quantity "receivedQuantity",exists(select 1 from receipts rec join "purchaseOrders" po on rec."sourceType"='purchase_order' and po.id=rec."sourceId" where rec.id=ri."receiptId" and po."purchaseType"='extranjera') as "isForeign" from "reverseLogisticsItems" r left join "receiptItems" ri on ri.id=r."sourceReceiptItemId" and ri."receiptId"=${source.sourceReceiptId} left join "invoiceItems" i on i."receiptItemId"=ri.id where r."reverseLogisticId"=${id} order by r.id`,
     );
     if (
       !rows.length ||
@@ -19859,6 +19907,10 @@ export async function generateSupplierReturnCreditNote(
       throw new Error(
         "La cantidad acumulada devuelta supera la cantidad recibida",
       );
+    const { storeForeignReturnParts } = await import("./foreignSupplierReturnAllocations");
+    const partsByItem = rows.some(row => row.isForeign) || foreignParts.length
+      ? await storeForeignReturnParts(tx, id, foreignParts)
+      : new Map<number, typeof foreignParts>();
     for (const row of rows.sort(
       (a, b) =>
         a.warehouseId - b.warehouseId ||
@@ -19866,13 +19918,16 @@ export async function generateSupplierReturnCreditNote(
           String(b.sapItemCode || b.itemName),
         ),
     )) {
-      await consumeInventoryStockWithClient(tx, {
-        sapItemCode: row.sapItemCode,
-        itemName: row.itemName,
-        projectId: source.sourceProjectId,
-        warehouseId: row.warehouseId,
-        quantity: row.quantity,
-      });
+      const parts = partsByItem.get(row.id) ?? [{ projectId: source.sourceProjectId, quantity: row.quantity }];
+      for (const part of parts.sort((a,b) => a.projectId-b.projectId)) {
+        await consumeInventoryStockWithClient(tx, {
+          sapItemCode: row.sapItemCode,
+          itemName: row.itemName,
+          projectId: part.projectId,
+          warehouseId: row.warehouseId,
+          quantity: part.quantity,
+        });
+      }
       await tx
         .update(reverseLogisticsItems)
         .set({

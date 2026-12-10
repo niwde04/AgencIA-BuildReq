@@ -57,6 +57,9 @@ describe.skipIf(!source)(
         generateDrizzleJson({ ...schema, ...financialSchema })
       ))
         await client.query(statement);
+      for(const migration of ["20261210000400_foreign_purchases.sql","20261210000600_foreign_return_allocations.sql"]) {
+        await client.query(readFileSync(new URL(`../drizzle/${migration}`,import.meta.url),"utf8"));
+      }
       await client.query(`
       set timezone='UTC';
       insert into users(id,"openId",name) values(1,'report-fixture','Usuario simulado');

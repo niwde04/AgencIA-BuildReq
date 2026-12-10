@@ -1,4 +1,9 @@
 import { trpc } from "@/lib/trpc";
+import {
+  foreignReceiptRows,
+  foreignReceiptTotal,
+  validateForeignReceipt,
+} from "@/lib/foreign-receipt-allocations";
 import { LineFinancialClassification } from "@/components/LineFinancialClassification";
 import { DataPagination } from "@/components/DataPagination";
 import { TransferReceiptSourceSelector } from "@/components/TransferReceiptSourceSelector";
@@ -1169,7 +1174,7 @@ export default function Recepciones() {
   const [sourceChangePending, setSourceChangePending] = useState(false);
   const [, setLocation] = useLocation();
   const urlSearch = useSearch();
-  const { user } = useAuth();
+  const { user, loading: userLoading } = useAuth();
   const userRole = (user as any)?.buildreqRole;
   const canManageReceipts =
     user?.role === "admin" ||
@@ -1183,6 +1188,7 @@ export default function Recepciones() {
   );
   const lastFiscalRangeLookupKeyRef = useRef("");
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [foreignOrderFromLink, setForeignOrderFromLink] = useState<number | null>(null);
   const [viewReceiptId, setViewReceiptId] = useState<number | null>(null);
   const [expandedItemsId, setExpandedItemsId] = useState<number | null>(null);
   const [editingDraftReceiptId, setEditingDraftReceiptId] = useState<
@@ -1206,6 +1212,9 @@ export default function Recepciones() {
   const [receiptDate, setReceiptDate] = useState(todayDateValue());
   const [emissionDeadline, setEmissionDeadline] = useState("");
   const [receivedMap, setReceivedMap] = useState<Record<number, string>>({});
+  const [foreignQuantityEdits, setForeignQuantityEdits] = useState<
+    Record<number, Record<number, string>>
+  >({});
   const [receivedArticleByItemId, setReceivedArticleByItemId] = useState<
     Record<number, ReceivedArticleDraft>
   >({});
@@ -1373,6 +1382,23 @@ export default function Recepciones() {
         Boolean(sourceId),
     }
   );
+  const isForeignReceipt =
+    canManageReceipts && dialogOpen && sourceType === "purchase_order" &&
+    purchaseOrderDetail?.purchaseOrder.id === Number(sourceId) &&
+    purchaseOrderDetail.purchaseOrder.purchaseType === "extranjera";
+  const foreignOrderQuery = trpc.foreignPurchases.order.useQuery(
+    { orderId: Number(sourceId) },
+    { enabled: isForeignReceipt }
+  );
+  const foreignOrder = isForeignReceipt ? foreignOrderQuery.data : undefined;
+  useEffect(() => {
+    if (!foreignOrder || foreignOrderFromLink !== foreignOrder.order.id) return;
+    const draft = foreignOrder.receipts.find(receipt =>
+      receipt.status === "borrador" && receipt.projectId === foreignOrder.order.projectId);
+    if (draft) setEditingDraftReceiptId(draft.id);
+    setForeignOrderFromLink(null);
+  }, [foreignOrder, foreignOrderFromLink]);
+
   const { data: transferDetail, isLoading: transferDetailLoading } =
     trpc.transfers.getById.useQuery(
       { id: Number(sourceId) },
@@ -1460,6 +1486,8 @@ export default function Recepciones() {
     fiscalRangeAutofillRef.current = null;
     lastFiscalRangeLookupKeyRef.current = "";
     setEditingDraftReceiptId(null);
+    setForeignOrderFromLink(null);
+    setForeignQuantityEdits({});
     setSourceType("purchase_order");
     setSourceId("");
     setSourceDocumentPopoverOpen(false);
@@ -1513,6 +1541,23 @@ export default function Recepciones() {
       return;
     }
 
+    const foreignOrderId = Number(queryParams.get("ordenExtranjera"));
+    if (Number.isSafeInteger(foreignOrderId) && foreignOrderId > 0) {
+      if (userLoading) return;
+      if (canManageReceipts) {
+        resetForm();
+        setViewReceiptId(null);
+        setSourceId(String(foreignOrderId));
+        setIsFiscalDocument(false);
+        setForeignOrderFromLink(foreignOrderId);
+        setDialogOpen(true);
+      } else {
+        toast.error("No tiene permisos para registrar recepciones");
+      }
+      setLocation("/recepciones", { replace: true });
+      return;
+    }
+
     const editReceiptId = Number(queryParams.get("editar"));
     if (!Number.isFinite(editReceiptId) || editReceiptId <= 0) return;
 
@@ -1527,7 +1572,7 @@ export default function Recepciones() {
     setEditingDraftReceiptId(editReceiptId);
     setDialogOpen(true);
     setLocation("/recepciones");
-  }, [canManageReceipts, setLocation, urlSearch]);
+  }, [canManageReceipts, setLocation, urlSearch, userLoading]);
 
   useEffect(() => {
     if (viewReceiptId !== null) return;
@@ -1550,6 +1595,60 @@ export default function Recepciones() {
       ),
     [sourceItemsRevision, isContractPurchaseOrder]
   );
+  const foreignPlanByLine = useMemo(() => {
+    const grouped = new Map<number, Array<{ projectId: number; value: string; received: string }>>();
+    if (!foreignOrder) return grouped;
+    const materialLines = new Set(foreignOrder.lines.filter(line => line.mode === "quantity").map(line => line.id));
+    for (const allocation of foreignOrder.allocations) {
+      if (!materialLines.has(allocation.orderItemId)) continue;
+      const rows = grouped.get(allocation.orderItemId) ?? [];
+      rows.push(allocation);
+      grouped.set(allocation.orderItemId, rows);
+    }
+    return grouped;
+  }, [foreignOrder]);
+  const foreignRowsByLine = useMemo(() => {
+    const result = new Map<number, ReturnType<typeof foreignReceiptRows>>();
+    if (!foreignOrder || !foreignPlanByLine.size) return result;
+    const projects = new Map<number, string>(foreignOrder.projects.map(project => [project.id, project.name]));
+    const draftLines = editingDraftReceiptDetail?.receipt.sourceId === Number(sourceId)
+      ? editingDraftReceiptDetail.items
+      : [];
+    const saved = new Map(draftLines.map(line => [line.sourceItemId, line.foreignAllocations]));
+    for (const item of sourceItems) {
+      const plan = foreignPlanByLine.get(item.id);
+      if (!plan || isReceiptNonInventoryItem(item) || assetDrafts[item.id]?.isFixedAsset) continue;
+      result.set(item.id, foreignReceiptRows(
+        plan, projects, receivedMap[item.id] ?? "0",
+        foreignQuantityEdits[item.id], saved.get(item.id)
+      ));
+    }
+    return result;
+  }, [foreignOrder, foreignPlanByLine, sourceId, sourceItems, editingDraftReceiptDetail,
+    assetDrafts, receivedMap, foreignQuantityEdits]);
+  const foreignAllocationError = (() => {
+    if (!isForeignReceipt) return "";
+    if (foreignOrderQuery.isError) return foreignOrderQuery.error.message || "No se pudo consultar el reparto por proyecto de la orden.";
+    if (!foreignOrder) return "Consultando el reparto por proyecto de la orden…";
+    if (foreignOrderFromLink || (editingDraftReceiptId && !editingDraftReceiptDetail)) return "Cargando el borrador de recepción…";
+    for (const item of sourceItems) {
+      const rows = foreignRowsByLine.get(item.id);
+      if (!rows) continue;
+      const message = validateForeignReceipt(rows, receivedMap[item.id] || "0");
+      if (message) return `${item.itemName}. ${message}`;
+    }
+    return "";
+  })();
+
+  function receiptAllocationPayload(itemId: number) {
+    const rows = foreignRowsByLine.get(itemId);
+    if (!rows) return {};
+    return {
+      foreignAllocations: rows.filter(row => Number(row.quantity) > 0)
+        .map(({ projectId, quantity }) => ({ projectId, quantity })),
+    };
+  }
+
   const getReceivableQuantity = (item: any) =>
     isContractPurchaseOrder
       ? Math.max(Number(item.quantity ?? item.quantityExpected ?? 0), 0)
@@ -1660,6 +1759,11 @@ export default function Recepciones() {
     return originProjectId === destinationProjectId;
   };
   const getDefaultReceiptWarehouseIdForItem = (item: any) => {
+    if (foreignOrder?.warehouseId && foreignPlanByLine.has(item.id)) {
+      return receiptProjectWarehouseOptions.some(warehouse => warehouse.id === foreignOrder.warehouseId)
+        ? String(foreignOrder.warehouseId)
+        : "";
+    }
     if (isInternalRelocationItem(item)) {
       return receiptProjectWarehouseOptions.some(
         (warehouse: any) =>
@@ -1983,6 +2087,7 @@ export default function Recepciones() {
           : false;
         nextWarehouseMap[item.id] =
           draftWarehouseId &&
+          (!foreignOrder?.warehouseId || !foreignPlanByLine.has(item.id) || String(foreignOrder.warehouseId) === draftWarehouseId) &&
           draftWarehouseIsAvailable &&
           !isSameTransferOriginScope(item, draftWarehouseId)
             ? draftWarehouseId
@@ -2066,6 +2171,7 @@ export default function Recepciones() {
   }, [
     activeSalesTaxes,
     receiptWarehouseId,
+    foreignOrder?.warehouseId,
     editingDraftReceiptDetail,
     receiptProjectWarehouseOptions,
     selectedReceiptProjectId,
@@ -2215,6 +2321,7 @@ export default function Recepciones() {
       resetForm();
       void Promise.all([
         utils.receipts.invalidate(),
+        ...(isForeignReceipt ? [utils.foreignPurchases.invalidate(), utils.inventory.invalidate()] : []),
         utils.purchaseOrders.invalidate(),
         utils.transfers.invalidate(),
         utils.materialRequests.invalidate(),
@@ -2340,6 +2447,7 @@ export default function Recepciones() {
           : `Recepción borrador creada: ${result.receiptNumber}`
       );
       void utils.receipts.getById.invalidate({ id: result.id });
+      if (isForeignReceipt) void utils.foreignPurchases.order.invalidate({ orderId: Number(sourceId) });
       void utils.receipts.invalidate();
       void utils.purchaseOrders.invalidate();
       if (sourceType === "purchase_order" && sourceId) {
@@ -2419,6 +2527,8 @@ export default function Recepciones() {
     fiscalRangeAutofillRef.current = null;
     lastFiscalRangeLookupKeyRef.current = "";
     setSourceId(value);
+    setForeignOrderFromLink(null);
+    setForeignQuantityEdits({});
     setSourceDocumentPopoverOpen(false);
     setReceivedMap({});
     setReceivedArticleByItemId({});
@@ -2436,7 +2546,10 @@ export default function Recepciones() {
     setManualReceiptItems([]);
     setManualItemSearch("");
     setManualItemPopoverOpen(false);
-    setIsFiscalDocument(true);
+    const selectedOrder = sourceType === "purchase_order"
+      ? availablePurchaseOrders.find(row => String(row.purchaseOrder.id) === value)?.purchaseOrder
+      : undefined;
+    setIsFiscalDocument(selectedOrder?.purchaseType !== "extranjera");
     setCai("");
     setInvoiceNumber("");
     setDocumentRangeStart("");
@@ -2810,6 +2923,8 @@ export default function Recepciones() {
   ) => {
     const warehouseKey = String(warehouseId ?? "");
     if (!warehouseKey) return false;
+    if (foreignOrder?.warehouseId && foreignPlanByLine.has(item.id) &&
+        warehouseKey !== String(foreignOrder.warehouseId)) return false;
     if (sourceType === "purchase_order" && isReceiptNonInventoryItem(item)) {
       return false;
     }
@@ -3060,7 +3175,10 @@ export default function Recepciones() {
       );
     }
 
-    const lockedDestinationWarehouseId = lockedTransferDestinationWarehouseId;
+    const lockedDestinationWarehouseId =
+      foreignOrder?.warehouseId && foreignPlanByLine.has(item.id)
+        ? String(foreignOrder.warehouseId)
+        : lockedTransferDestinationWarehouseId;
     const itemWarehouseOptions = receiptProjectWarehouseOptions;
     const hasSelectableWarehouses = itemWarehouseOptions.some(
       (warehouse: any) => {
@@ -3769,6 +3887,94 @@ export default function Recepciones() {
     return "";
   };
 
+  function saveCurrentReceiptDraft(savedAsset?: { itemId: number; details: FixedAssetDetail[] }) {
+    const projectId =
+      selectedReceiptProjectId ??
+      sourceProjectId ??
+      purchaseOrderDetail?.purchaseOrder.projectId;
+    if (!sourceId || !projectId) {
+      toast.error("No se pudo guardar el borrador de recepción");
+      return;
+    }
+
+    saveReceiptDraftMutation.mutate({
+      sourceType: "purchase_order",
+      sourceId: Number(sourceId),
+      projectId,
+      isFiscalDocument,
+      cai: cai.trim() || undefined,
+      invoiceNumber: invoiceNumber.trim() || undefined,
+      documentRangeStart: documentRangeStart.trim() || undefined,
+      documentRangeEnd: documentRangeEnd.trim() || undefined,
+      documentDate: documentDate || undefined,
+      documentDueDate: documentDueDate || undefined,
+      postingDate: postingDate || todayDateValue(),
+      receiptDate,
+      emissionDeadline: emissionDeadline || undefined,
+      notes: notes.trim() || undefined,
+      otherCharges: getCompleteReceiptOtherChargesPayload(),
+      items: [
+        ...(sourceItems as any[]).map(sourceItem => {
+          const sourceItemDraft = getReceiptAssetDraft(sourceItem.id);
+          const isCurrentSavedItem = sourceItem.id === savedAsset?.itemId;
+          const isFixedAsset =
+            sourceItemDraft.isFixedAsset === true ||
+            sourceItem.isFixedAsset === true ||
+            isCurrentSavedItem;
+          const details = isCurrentSavedItem && savedAsset
+            ? savedAsset.details
+            : normalizeFixedAssetDetails(
+                sourceItemDraft.assetDetails,
+                getPositiveIntegerQuantity(receivedMap[sourceItem.id])
+              );
+          const taxDraft = getReceiptLineTaxDraft(sourceItem);
+          const isNonInventoryLine =
+            isFixedAsset || isReceiptNonInventoryItem(sourceItem);
+
+          return {
+            sourceItemId: sourceItem.id,
+            ...receiptAllocationPayload(sourceItem.id),
+            ...getReceivedArticlePayload(sourceItem),
+            warehouseId: isNonInventoryLine
+              ? undefined
+              : warehouseByItemId[sourceItem.id]
+                ? Number(warehouseByItemId[sourceItem.id])
+                : undefined,
+            storageLocation: isNonInventoryLine
+              ? undefined
+              : storageLocationByItemId[sourceItem.id]?.trim() || undefined,
+            itemName: sourceItem.itemName,
+            quantityExpected: String(getReceivableQuantity(sourceItem)),
+            quantityReceived: isFixedAsset
+              ? String(getPositiveIntegerQuantity(receivedMap[sourceItem.id]))
+              : receivedMap[sourceItem.id] || "0",
+            unit: sourceItem.unit || undefined,
+            unitPrice: formatUnitPricePayload(
+              priceMap[sourceItem.id] ||
+                String(sourceItem.unitPrice ?? "0.00")
+            ),
+            subtotal: formatMoneyPayload(
+              getReceiptLineSubtotalDraft(sourceItem)
+            ),
+            taxCode: taxDraft.taxCode,
+            additionalTaxCodes: taxDraft.additionalTaxCodes,
+            ...getReceiptTargetPayload(targetByItemId[sourceItem.id] ?? null),
+            notes: sourceItemDraft.notes.trim() || undefined,
+            isFixedAsset,
+            isLeasing: isFixedAsset
+              ? isCurrentSavedItem
+                ? sourceItemDraft.isLeasing
+                : sourceItemDraft.isLeasing ||
+                  sourceItem.isLeasing === true
+              : false,
+            assetDetails: isFixedAsset ? details : [],
+          };
+        }),
+        ...buildManualReceiptItemPayload(),
+      ],
+    });
+  }
+
   const handleSaveFixedAssetDraft = (item: any) => {
     if (!canManageReceipts) {
       toast.error("No tiene permisos para modificar recepciones");
@@ -3790,6 +3996,10 @@ export default function Recepciones() {
     }
     if (receiptWarehouseSelectionError) {
       toast.error(receiptWarehouseSelectionError);
+      return;
+    }
+    if (foreignAllocationError) {
+      toast.error(foreignAllocationError);
       return;
     }
     const draft = getReceiptAssetDraft(item.id);
@@ -3819,102 +4029,14 @@ export default function Recepciones() {
     }
 
     void (async () => {
-      const result = await saveFixedAssetDraftMutation.mutateAsync({
+      await saveFixedAssetDraftMutation.mutateAsync({
         purchaseOrderItemId: item.id,
         isLeasing: draft.isLeasing,
         lineObservation: draft.notes.trim() || undefined,
         assetDetails,
       });
 
-      const projectId =
-        selectedReceiptProjectId ??
-        sourceProjectId ??
-        purchaseOrderDetail?.purchaseOrder.projectId;
-      if (!sourceId || !projectId) {
-        toast.error("No se pudo guardar el borrador de recepción");
-        return;
-      }
-
-      await saveReceiptDraftMutation.mutateAsync({
-        sourceType: "purchase_order",
-        sourceId: Number(sourceId),
-        projectId,
-        isFiscalDocument,
-        cai: cai.trim() || undefined,
-        invoiceNumber: invoiceNumber.trim() || undefined,
-        documentRangeStart: documentRangeStart.trim() || undefined,
-        documentRangeEnd: documentRangeEnd.trim() || undefined,
-        documentDate: documentDate || undefined,
-        documentDueDate: documentDueDate || undefined,
-        postingDate: postingDate || todayDateValue(),
-        receiptDate,
-        emissionDeadline: emissionDeadline || undefined,
-        notes: notes.trim() || undefined,
-        otherCharges: getCompleteReceiptOtherChargesPayload(),
-        items: [
-          ...(sourceItems as any[]).map(sourceItem => {
-            const sourceItemDraft = getReceiptAssetDraft(sourceItem.id);
-            const isCurrentSavedItem = sourceItem.id === item.id;
-            const isFixedAsset =
-              sourceItemDraft.isFixedAsset === true ||
-              sourceItem.isFixedAsset === true ||
-              isCurrentSavedItem;
-            const details = isCurrentSavedItem
-              ? assetDetails
-              : normalizeFixedAssetDetails(
-                  sourceItemDraft.assetDetails,
-                  getPositiveIntegerQuantity(receivedMap[sourceItem.id])
-                );
-            const updatedPoItem = isCurrentSavedItem
-              ? (result as any).item
-              : sourceItem;
-            const taxDraft = getReceiptLineTaxDraft(sourceItem);
-            const isNonInventoryLine =
-              isFixedAsset || isReceiptNonInventoryItem(sourceItem);
-
-            return {
-              sourceItemId: sourceItem.id,
-              ...getReceivedArticlePayload(sourceItem),
-              warehouseId: isNonInventoryLine
-                ? undefined
-                : warehouseByItemId[sourceItem.id]
-                  ? Number(warehouseByItemId[sourceItem.id])
-                  : undefined,
-              storageLocation: isNonInventoryLine
-                ? undefined
-                : storageLocationByItemId[sourceItem.id]?.trim() || undefined,
-              itemName: sourceItem.itemName,
-              quantityExpected: String(getReceivableQuantity(sourceItem)),
-              quantityReceived: isFixedAsset
-                ? String(getPositiveIntegerQuantity(receivedMap[sourceItem.id]))
-                : receivedMap[sourceItem.id] || "0",
-              unit: sourceItem.unit || undefined,
-              unitPrice: formatUnitPricePayload(
-                priceMap[sourceItem.id] ||
-                  String(sourceItem.unitPrice ?? "0.00")
-              ),
-              subtotal: formatMoneyPayload(
-                getReceiptLineSubtotalDraft(sourceItem)
-              ),
-              taxCode: taxDraft.taxCode,
-              additionalTaxCodes: taxDraft.additionalTaxCodes,
-              ...getReceiptTargetPayload(targetByItemId[sourceItem.id] ?? null),
-              notes: isCurrentSavedItem
-                ? draft.notes.trim() || undefined
-                : sourceItemDraft.notes.trim() || undefined,
-              isFixedAsset,
-              isLeasing: isFixedAsset
-                ? isCurrentSavedItem
-                  ? draft.isLeasing
-                  : sourceItemDraft.isLeasing ||
-                    updatedPoItem?.isLeasing === true
-                : false,
-              assetDetails: isFixedAsset ? details : [],
-            };
-          }),
-          ...buildManualReceiptItemPayload(),
-        ],
-      });
+      saveCurrentReceiptDraft({ itemId: item.id, details: assetDetails });
     })().catch(error => {
       toast.error(
         error instanceof Error
@@ -3928,6 +4050,10 @@ export default function Recepciones() {
     if (sourceChangePending) return;
     if (!canManageReceipts) {
       toast.error("No tiene permisos para registrar recepciones");
+      return;
+    }
+    if (foreignAllocationError) {
+      toast.error(foreignAllocationError);
       return;
     }
     const receiptProjectForSubmit = selectedReceiptProjectId;
@@ -4119,6 +4245,7 @@ export default function Recepciones() {
         const basePayload = {
           requiresWarehouse: !isNonInventoryLine,
           sourceItemId: item.id,
+          ...receiptAllocationPayload(item.id),
           ...(isInternalRelocationItem(item)
             ? {
                 expectedReceivedQuantity: String(item.receivedQuantity ?? "0"),
@@ -5303,6 +5430,7 @@ export default function Recepciones() {
                       onValueChange={value => {
                         fiscalRangeAutofillRef.current = null;
                         lastFiscalRangeLookupKeyRef.current = "";
+                        setForeignQuantityEdits({});
                         setSourceType(value as "purchase_order" | "transfer");
                         setSourceId("");
                         setSourceDocumentPopoverOpen(false);
@@ -5810,6 +5938,16 @@ export default function Recepciones() {
                       <Badge variant="outline" className="text-xs">
                         {isFiscalDocument ? "Fiscal" : "Extranjero"}
                       </Badge>
+                      {!isFiscalDocument && foreignOrder?.transit && !invoiceNumber.trim() && (
+                        <Button type="button" variant="outline" size="sm"
+                          onClick={() => {
+                            if (!foreignOrder.transit) return;
+                            setInvoiceNumber(foreignOrder.transit.reference);
+                            if (!documentDate) setDocumentDate(foreignOrder.transit.documentDate);
+                          }}>
+                          Usar documento en tránsito {foreignOrder.transit.reference}
+                        </Button>
+                      )}
                     </div>
                   ) : null}
 
@@ -6319,6 +6457,7 @@ export default function Recepciones() {
                             getTransferCloseQuantity(item);
                           const transferClosureDraft =
                             transferClosureDrafts[item.id];
+                          const foreignRows = foreignRowsByLine.get(item.id);
                           const assetDraft = getReceiptAssetDraft(item.id);
                           const isSavedFixedAsset =
                             sourceType === "purchase_order" &&
@@ -6858,6 +6997,8 @@ export default function Recepciones() {
                                       inputMode="decimal"
                                       className="ml-auto w-36 text-right"
                                       value={receivedMap[item.id] ?? ""}
+                                      readOnly={Boolean(foreignRows?.length)}
+                                      aria-label={foreignRows?.length ? `Total recibido de ${item.itemName}` : undefined}
                                       onFocus={event =>
                                         event.currentTarget.select()
                                       }
@@ -6960,6 +7101,39 @@ export default function Recepciones() {
                                       </div>
                                     </td>
                                   ) : null}
+                                </tr>
+                              ) : null}
+                              {foreignRows?.length ? (
+                                <tr className="border-b bg-muted/10">
+                                  <td colSpan={receiptTableColumnCount} className="px-4 pb-3">
+                                    <fieldset className="rounded-md border p-3">
+                                      <legend className="px-1 text-sm font-medium">Recibir por proyecto</legend>
+                                      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                                        {foreignRows.map(row => (
+                                          <Label key={row.projectId} className="space-y-1.5">
+                                            <span className="block">{row.projectName}</span>
+                                            <span className="block text-xs font-normal text-muted-foreground">
+                                              Pendiente {formatQuantity(row.pending)} {item.unit}
+                                            </span>
+                                            <Input type="number" step="0.01" min="0" max={row.pending}
+                                              inputMode="decimal" value={row.quantity}
+                                              aria-label={`Recibir ${item.itemName} para ${row.projectName}`}
+                                              onChange={event => {
+                                                const quantity = event.target.value;
+                                                const next = foreignRows.map(entry => entry.projectId === row.projectId
+                                                  ? { ...entry, quantity } : entry);
+                                                setForeignQuantityEdits(current => ({
+                                                  ...current,
+                                                  [item.id]: Object.fromEntries(next.map(entry => [entry.projectId, entry.quantity])),
+                                                }));
+                                                const total = foreignReceiptTotal(next);
+                                                if (total !== undefined) handleReceivedQuantityChange(item, total);
+                                              }} />
+                                          </Label>
+                                        ))}
+                                      </div>
+                                    </fieldset>
+                                  </td>
                                 </tr>
                               ) : null}
                               {receiptLineDetailsExpanded ? (
@@ -7737,7 +7911,14 @@ export default function Recepciones() {
                   </div>
                 ) : null}
 
-                <div className="flex flex-col items-end border-t border-border/70 pt-4">
+                <div className="flex flex-col items-end gap-2 border-t border-border/70 pt-4">
+                  {isForeignReceipt && foreignRowsByLine.size > 0 && (
+                    <Button variant="outline" type="button"
+                      disabled={saveReceiptDraftMutation.isPending || registerMutation.isPending || Boolean(foreignAllocationError) || Boolean(receiptWarehouseSelectionError)}
+                      onClick={() => saveCurrentReceiptDraft()}>
+                      {saveReceiptDraftMutation.isPending ? "Guardando…" : "Guardar recepción como borrador"}
+                    </Button>
+                  )}
                   <Button
                     size="lg"
                     className="min-w-[240px] text-sm font-semibold sm:h-11 sm:text-base"
@@ -7750,11 +7931,13 @@ export default function Recepciones() {
                     disabled={
                       sourceChangePending ||
                       registerMutation.isPending ||
+                      saveReceiptDraftMutation.isPending ||
                       !sourceId ||
                       activeSourceLoading ||
                       pendingReceiptAttachments.length === 0 ||
                       Boolean(contractReceiptBlockReason) ||
                       Boolean(fixedAssetReceiptBlockReason) ||
+                      Boolean(foreignAllocationError) ||
                       Boolean(receiptWarehouseSelectionError)
                     }
                   >
@@ -7764,6 +7947,14 @@ export default function Recepciones() {
                         ? "Registrar reubicación"
                         : "Registrar recepción"}
                   </Button>
+                  {foreignAllocationError && (
+                    <div className="mt-2 text-sm text-muted-foreground" aria-live="polite">
+                      {foreignAllocationError}
+                      {foreignOrderQuery.isError && (
+                        <Button type="button" variant="link" onClick={() => void foreignOrderQuery.refetch()}>Volver a consultar</Button>
+                      )}
+                    </div>
+                  )}
                   {contractReceiptBlockReason ? (
                     <div
                       id="receipt-contract-submit-block"
@@ -8426,6 +8617,16 @@ export default function Recepciones() {
                                   {item.itemName}
                                 </div>
                                 <LineFinancialClassification value={item.financialClassification} />
+                                {item.foreignAllocations?.length > 0 && (
+                                  <div className="mt-2 text-sm">
+                                    <div className="font-medium">Recibido por proyecto</div>
+                                    <ul className="text-muted-foreground">
+                                      {item.foreignAllocations.map((part: { projectId: number; quantity: string; projectName?: string }) => (
+                                        <li key={part.projectId}>{part.projectName || `Proyecto ${part.projectId}`} · {formatQuantity(part.quantity)} {item.unit}</li>
+                                      ))}
+                                    </ul>
+                                  </div>
+                                )}
                                 {receiptDetail.receipt.sourceType ===
                                 "purchase_order" ? (
                                   <div className="mt-2 grid gap-2 text-xs lg:grid-cols-2">

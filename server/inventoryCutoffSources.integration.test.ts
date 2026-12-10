@@ -1,4 +1,8 @@
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import type { SQL } from "drizzle-orm";
+import { foreignReturnOptions, storeForeignReturnParts } from "./foreignSupplierReturnAllocations";
+import { buildCutoffDocumentMovements } from "./inventoryCutoffDocuments";
 import { createRequire } from "node:module";
 import {
   afterAll,
@@ -38,12 +42,12 @@ describe.skipIf(!source)(
     let created = false;
     const name = `buildreq_cutoff_sources_${randomBytes(8).toString("hex")}`;
     const dialect = new PgDialect();
-    const executor: InventoryCutoffExecutor = {
-      execute: query => {
+    const executor = {
+      execute: (query: SQL) => {
         const compiled = dialect.sqlToQuery(query);
         return client.query(compiled.sql, compiled.params);
       },
-    };
+    } satisfies InventoryCutoffExecutor;
 
     beforeAll(async () => {
       const url = new URL(source!);
@@ -62,6 +66,9 @@ describe.skipIf(!source)(
         generateDrizzleJson({ ...schema, ...financialSchema })
       ))
         await client.query(statement);
+      for(const migration of ["20261210000400_foreign_purchases.sql","20261210000600_foreign_return_allocations.sql"]) {
+        await client.query(readFileSync(new URL(`../drizzle/${migration}`,import.meta.url),"utf8"));
+      }
 
       await client.query(`
       INSERT INTO users(id,"openId",name) VALUES(1,'cutoff-fixture','Usuario simulado');
@@ -146,6 +153,32 @@ describe.skipIf(!source)(
         await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
       }
       await admin?.end();
+    });
+
+    it("conserva ingreso y devolución por los proyectos que recibieron cada parte", async () => {
+      await client.query("ROLLBACK");
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE");
+      await client.query(`INSERT INTO "foreignReceiptAllocations" ("receiptItemId","projectId",quantity)
+        VALUES (1,1,1.25),(1,2,1.75);
+        UPDATE "reverseLogistics" SET "processedAt"='2026-10-10' WHERE id=3`);
+      await expect(storeForeignReturnParts(executor,3,[])).rejects.toThrow("Distribuya toda la cantidad");
+      await expect(storeForeignReturnParts(executor,3,[{returnItemId:3,projectId:2,quantity:"1.76"}])).rejects.toThrow("supera lo recibido");
+      await expect(storeForeignReturnParts(executor,3,[{returnItemId:3,projectId:3,quantity:"1.00"}])).rejects.toThrow("no recibió");
+      await storeForeignReturnParts(executor,3,[
+        {returnItemId:3,projectId:1,quantity:"0.25"},{returnItemId:3,projectId:2,quantity:"0.75"},
+      ]);
+      const available=await foreignReturnOptions(executor,3);
+      expect(available[0].projects.map(row=>row.available)).toEqual(["1.00","1.00"]);
+      const all=await loadInventoryCutoffSources(executor,period);
+      const movements=buildCutoffDocumentMovements(all);
+      expect(movements.filter(line=>line.id.startsWith("receipt:1:")).map(line=>[line.projectId,Number(line.quantity)]))
+        .toEqual([[1,1.25],[2,1.75]]);
+      expect(movements.filter(line=>line.id.startsWith("return:3:")).map(line=>[line.projectId,Number(line.quantity)]))
+        .toEqual([[1,0.25],[2,0.75]]);
+      expect(new Set(movements.map(line=>line.id)).size).toBe(movements.length);
+      const visible=await loadInventoryCutoffSources(executor,{...period,projectIds:[2],warehouseIds:[10]});
+      expect(visible.receiptLines.filter(row=>row.receiptItemId===1).map(row=>Number(row.quantity))).toEqual([1.75]);
+      expect(visible.returnLines.filter(row=>row.returnItemId===3).map(row=>Number(row.quantity))).toEqual([0.75]);
     });
 
     it("executes all queries, preserves actual received details and identifies noninventory", async () => {

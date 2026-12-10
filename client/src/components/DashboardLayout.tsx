@@ -1,4 +1,5 @@
 import { canManageCostMatrix } from "@shared/cost-matrix";
+import { foreignPurchaseCapabilities } from "@shared/foreign-purchases";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
@@ -44,6 +45,7 @@ import {
   RotateCcw,
   Warehouse,
   ShoppingCart,
+  Ship,
   FolderKanban,
   Users,
   Bell,
@@ -246,6 +248,11 @@ const allMenuItems: MenuItem[] = [
       "contable",
       "admin",
     ],
+  },
+  {
+    icon: Ship,
+    label: "Compras extranjeras",
+    path: "/compras-extranjeras",
   },
   {
     icon: ArrowLeftRight,
@@ -464,6 +471,7 @@ const MAIN_MENU_SECTIONS = [
       "/flujos",
       "/solicitudes-compra",
       "/ordenes-compra",
+      "/compras-extranjeras",
       "/solicitudes-traslado",
     ],
   },
@@ -647,6 +655,8 @@ function DashboardLayoutContent({
 
   const menuItems = useMemo(() => {
     return allMenuItems.filter(item => {
+      if (item.path === "/compras-extranjeras")
+        return foreignPurchaseCapabilities({ role: isAdmin ? "admin" : "user", buildreqRole: userRole }).read;
       if (item.path === "/matriz-costos")
         return canManageCostMatrix({
           role: isAdmin ? "admin" : "user",
@@ -712,6 +722,7 @@ function DashboardLayoutContent({
   const shouldRedirectContable =
     !isAllowedCostMatrixPath &&
     userRole === "contable" &&
+    location !== "/compras-extranjeras" &&
     location !== "/articulos" &&
     location !== "/activos-fijos-pendientes" &&
     location !== "/proveedores" &&
@@ -753,6 +764,7 @@ function DashboardLayoutContent({
   const shouldRedirectFinancial =
     !isAllowedCostMatrixPath &&
     userRole === "financiero" &&
+    location !== "/compras-extranjeras" &&
     location !== "/tesoreria" &&
     location !== "/integracion-sap" &&
     location !== "/notificaciones";

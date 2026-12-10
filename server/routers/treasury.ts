@@ -1,4 +1,5 @@
 import { TRPCError } from "@trpc/server";
+import { rethrowForeignInvoiceGate } from "../foreignInvoiceGate";
 import { z } from "zod";
 import {
   TREASURY_ACCOUNTING_REJECTION_REASON_CODES,
@@ -603,7 +604,7 @@ export const treasuryRouter = router({
         id: input.id,
         accountedById: ctx.user.id,
         accountingComment: input.accountingComment,
-      });
+      }).catch(rethrowForeignInvoiceGate);
     }),
 
   invoiceAccountingQueue: protectedProcedure

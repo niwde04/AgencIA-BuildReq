@@ -1,3 +1,4 @@
+import { SupplierReturnConfirmation } from "@/components/foreign-purchases/SupplierReturnConfirmation";
 import { ReturnReceiptMapping } from "@/components/ReturnReceiptMapping";
 import { trpc } from "@/lib/trpc";
 import { Card, CardContent } from "@/components/ui/card";
@@ -344,7 +345,12 @@ export default function Devoluciones() {
           });
         }
       },
-      onError: error => toast.error(error.message),
+      onError: error => {
+        toast.error(error.message);
+        if (creditNoteReturnId) {
+          void utils.reverseLogistics.supplierReturnAllocations.invalidate({ id: creditNoteReturnId });
+        }
+      },
     });
 
   const createReturnTransferMutation =
@@ -1136,42 +1142,23 @@ export default function Devoluciones() {
         </DialogContent>
       </Dialog>
 
-      <AlertDialog
-        open={Boolean(creditNoteReturnId)}
-        onOpenChange={open => {
-          if (!open) setCreditNoteReturnId(null);
-        }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{linkedCreditNote ? "Confirmar devolución de materiales" : "Generar nota de crédito"}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {linkedCreditNote ? `Se descontarán del inventario los artículos de ${selectedReturn?.returnNumber} y se confirmará su vínculo con ${linkedCreditNote.documentNumber}. Finanzas continuará con esa misma nota.` : <>Esta acción descontará del inventario del proyecto los ítems de la
-              devolución y marcará el documento como aprobado con número de nota
-              de crédito en borrador para completar sus datos fiscales.</>}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={generateCreditNoteMutation.isPending}>
-              Cancelar
-            </AlertDialogCancel>
-            <AlertDialogAction
-              disabled={
-                generateCreditNoteMutation.isPending || !creditNoteReturnId
-              }
-              onClick={event => {
-                event.preventDefault();
-                if (!creditNoteReturnId) return;
-                generateCreditNoteMutation.mutate({ id: creditNoteReturnId });
-              }}
-            >
-              {generateCreditNoteMutation.isPending
-                ? "Procesando…"
-                : linkedCreditNote ? "Confirmar devolución" : "Generar nota"}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      {creditNoteReturnId && (
+        <SupplierReturnConfirmation
+          key={creditNoteReturnId}
+          id={creditNoteReturnId}
+          returnNumber={selectedReturn?.returnNumber}
+          creditNoteNumber={linkedCreditNote?.documentNumber}
+          linked={Boolean(linkedCreditNote)}
+          pending={generateCreditNoteMutation.isPending}
+          close={() => setCreditNoteReturnId(null)}
+          confirm={foreignAllocations =>
+            generateCreditNoteMutation.mutate({
+              id: creditNoteReturnId,
+              foreignAllocations: foreignAllocations.length ? foreignAllocations : undefined,
+            })
+          }
+        />
+      )}
       <AlertDialog open={rejectLinkedReturn} onOpenChange={setRejectLinkedReturn}>
         <AlertDialogContent>
           <AlertDialogHeader>
