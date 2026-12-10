@@ -12856,7 +12856,7 @@ describe("BuildReq - Purchase Orders", () => {
     savePurchaseOrderFixedAssetDraftLineSpy.mockRestore();
   });
 
-  it("Bodeguero de Proyecto cannot save fixed assets after approval", async () => {
+  it("Bodeguero de Proyecto cannot reclassify an unrelated line after approval and issuance", async () => {
     const { ctx } = createProjectBodegueroContext({ assignedProjectId: 1 });
     const caller = appRouter.createCaller(ctx);
     const getPurchaseOrderItemSpy = vi
@@ -12870,6 +12870,9 @@ describe("BuildReq - Purchase Orders", () => {
           approvalStatus: "aprobada",
         } as any,
       });
+    const orderDetailSpy = vi.spyOn(db, "getPurchaseOrderById").mockResolvedValue({
+      items: [{ id: 15, isFixedAsset: false }],
+    } as any);
     const savePurchaseOrderFixedAssetDraftLineSpy = vi.spyOn(
       db,
       "savePurchaseOrderFixedAssetDraftLine"
@@ -12898,8 +12901,31 @@ describe("BuildReq - Purchase Orders", () => {
     });
     expect(savePurchaseOrderFixedAssetDraftLineSpy).not.toHaveBeenCalled();
 
+    orderDetailSpy.mockRestore();
     getPurchaseOrderItemSpy.mockRestore();
     savePurchaseOrderFixedAssetDraftLineSpy.mockRestore();
+  });
+
+  it("Bodeguero de Proyecto can complete the asset file after an approved order is issued", async () => {
+    const { ctx } = createProjectBodegueroContext({ assignedProjectId: 1 });
+    const caller = appRouter.createCaller(ctx);
+    const getItem = vi.spyOn(db, "getPurchaseOrderItemById").mockResolvedValue({
+      item: { id: 15, purchaseOrderId: 4, isFixedAsset: true },
+      purchaseOrder: { id: 4, projectId: 1, status: "emitida", approvalStatus: "aprobada" },
+    } as any);
+    const save = vi.spyOn(db, "savePurchaseOrderFixedAssetDraftLine").mockResolvedValue({
+      article: { fixedAssetStatus: "pendiente" },
+    } as any);
+    try {
+      const assetDetails = [{ serialNumber: "SN-002", condition: "nuevo" as const }];
+      await expect(caller.purchaseOrders.saveFixedAssetDraftLine({
+        purchaseOrderItemId: 15, assetDetails,
+      })).resolves.toMatchObject({ article: { fixedAssetStatus: "pendiente" } });
+      expect(save).toHaveBeenCalledWith(expect.objectContaining({ purchaseOrderItemId: 15, assetDetails }));
+    } finally {
+      getItem.mockRestore();
+      save.mockRestore();
+    }
   });
 
   it("adjusts converted SC quantity when editing a draft PO line", async () => {
@@ -13067,7 +13093,7 @@ describe("BuildReq - Purchase Orders", () => {
       });
     const countPurchaseOrderItemsSpy = vi
       .spyOn(db, "countPurchaseOrderItems")
-      .mockResolvedValue(2);
+      .mockResolvedValue(1);
     const deletePurchaseOrderItemSpy = vi
       .spyOn(db, "deletePurchaseOrderItem")
       .mockResolvedValue({ success: true });
@@ -13143,7 +13169,7 @@ describe("BuildReq - Purchase Orders", () => {
       });
     const countPurchaseOrderItemsSpy = vi
       .spyOn(db, "countPurchaseOrderItems")
-      .mockResolvedValue(1);
+      .mockResolvedValue(0);
     const deletePurchaseOrderItemSpy = vi
       .spyOn(db, "deletePurchaseOrderItem")
       .mockResolvedValue({ success: true });
@@ -15330,10 +15356,15 @@ describe("BuildReq - Receipts", () => {
     registerReceiptSpy.mockRestore();
   });
 
-  it("allows receipt when every fixed asset article is resolved", async () => {
+  it.each([
+    { scenario: "all units", received: 0, previouslyOrdinary: 0, quantities: [10] },
+    { scenario: "last unit", received: 9, previouslyOrdinary: 0, quantities: [1] },
+    { scenario: "two individual unit rows", received: 4, previouslyOrdinary: 0, quantities: [1, 1] },
+    { scenario: "previous ordinary receipts", received: 3, previouslyOrdinary: 2, quantities: [1] },
+  ])("allows receipt when every fixed asset article is resolved: $scenario", async ({ received, previouslyOrdinary, quantities }) => {
     const { ctx } = createProjectBodegueroContext();
     const caller = appRouter.createCaller(ctx);
-    const assetDetails = Array.from({ length: 10 }, (_, index) => ({
+    const assetDetails = Array.from({ length: 10 - previouslyOrdinary }, (_, index) => ({
       serialNumber: `SN-${String(index + 1).padStart(3, "0")}`,
       condition: "nuevo" as const,
     }));
@@ -15351,7 +15382,9 @@ describe("BuildReq - Receipts", () => {
             id: 15,
             itemName: "COMPUTADORA ESCRITORIO",
             quantity: "10.00",
-            receivedQuantity: "0.00",
+            receivedQuantity: received.toFixed(2),
+            fixedAssetReceivedQuantity: received - previouslyOrdinary,
+            fixedAssetRequiredQuantity: 10 - previouslyOrdinary,
             isFixedAsset: true,
             isLeasing: false,
             fixedAssetArticleId: 80,
@@ -15389,45 +15422,41 @@ describe("BuildReq - Receipts", () => {
         emissionDeadline: "2026-04-30",
         postingDate: "2026-04-15",
         receiptDate: "2026-04-15",
-        items: [
-          {
-            sourceItemId: 15,
-            itemName: "COMPUTADORA ESCRITORIO",
-            quantityExpected: "10.00",
-            quantityReceived: "10",
-            unit: "und",
-          },
-        ],
+        items: quantities.map(quantity => ({
+          sourceItemId: 15,
+          itemName: "COMPUTADORA ESCRITORIO",
+          sapItemCode: "ACTIVO FIJO TEMPORAL",
+          quantityExpected: quantity.toFixed(2),
+          quantityReceived: String(quantity),
+          subtotal: (quantity * 25 + 0.0001).toFixed(4),
+          taxCode: "isv_15",
+          unit: "und",
+        })),
       })
     ).resolves.toEqual(expect.objectContaining({ id: 6 }));
 
     const registeredItems = registerReceiptSpy.mock.calls[0]?.[1] as any[];
-    expect(registeredItems).toHaveLength(10);
+    expect(registeredItems).toHaveLength(quantities.reduce((total, qty) => total + qty, 0));
+    const receiptSubtotal = quantities.reduce((total, quantity) => total + quantity * 25 + 0.0001, 0);
+    const receiptTax = quantities.reduce((total, quantity) => total + quantity * 3.75, 0);
+    expect(registeredItems.reduce((total, line) => total + Number(line.subtotal), 0)).toBeCloseTo(receiptSubtotal, 4);
+    expect(registeredItems.reduce((total, line) => total + Number(line.taxAmount), 0)).toBeCloseTo(receiptTax, 4);
     expect(registeredItems.every(item => item.warehouseId === undefined)).toBe(
       true
     );
-    expect(registeredItems).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          sourceItemId: 15,
-          sapItemCode: "1212010000",
-          quantityExpected: "1.00",
-          quantityReceived: "1",
-          isFixedAsset: true,
-          fixedAssetSapItemCode: "1212010000",
-          assetDetails: [expect.objectContaining({ serialNumber: "SN-001" })],
-        }),
-        expect.objectContaining({
-          sourceItemId: 15,
-          sapItemCode: "1212010009",
-          quantityExpected: "1.00",
-          quantityReceived: "1",
-          isFixedAsset: true,
-          fixedAssetSapItemCode: "1212010009",
-          assetDetails: [expect.objectContaining({ serialNumber: "SN-010" })],
-        }),
-      ])
-    );
+    registeredItems.forEach((item, index) => {
+      const unitIndex = received - previouslyOrdinary + index;
+      expect(item).toMatchObject({
+        sourceItemId: 15,
+        sapItemCode: `121201000${unitIndex}`,
+        fixedAssetSapItemCode: `121201000${unitIndex}`,
+        quantityExpected: "1.00",
+        quantityReceived: "1",
+        expectedReceivedQuantity: received.toFixed(2),
+        isFixedAsset: true,
+        assetDetails: [expect.objectContaining({ serialNumber: assetDetails[unitIndex].serialNumber })],
+      });
+    });
     getPurchaseOrderByIdSpy.mockRestore();
     registerReceiptSpy.mockRestore();
   });

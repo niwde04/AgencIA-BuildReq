@@ -146,6 +146,7 @@ import {
 import {
   ASSET_CONDITION_LABELS,
   ASSET_CONDITION_VALUES,
+  isProvisionalFixedAssetCode,
   normalizeFixedAssetDetails,
   parseFixedAssetDetails,
   type FixedAssetDetail,
@@ -744,16 +745,31 @@ function getFixedAssetDetailCount(
   return parseFixedAssetDetails(value).length;
 }
 
+function getFixedAssetUnitCount(item: any) {
+  return getPositiveIntegerQuantity(
+    item.fixedAssetRequiredQuantity ?? item.quantity
+  );
+}
+
+function getReceivedFixedAssetUnitCount(item: any) {
+  return getPositiveIntegerQuantity(
+    item.fixedAssetReceivedQuantity ?? item.receivedQuantity
+  );
+}
+
 function getReceiptFixedAssetArticles(item: any) {
   return Array.isArray(item?.fixedAssetArticles) ? item.fixedAssetArticles : [];
 }
 
-function getReceiptFixedAssetProgress(item: any, fallbackCount = 0) {
+function getReceiptFixedAssetProgress(
+  item: any,
+  expectedCount = getFixedAssetUnitCount(item)
+) {
   const fixedAssetArticles = getReceiptFixedAssetArticles(item);
   const expected = Math.max(
     fixedAssetArticles.length,
     getFixedAssetDetailCount(item?.assetDetails),
-    fallbackCount
+    expectedCount
   );
   const resolved = fixedAssetArticles.filter(
     (article: any) => article?.fixedAssetStatus === "resuelto"
@@ -1176,6 +1192,10 @@ export default function Recepciones() {
     userRole === "administracion_central" ||
     userRole === "administrador_proyecto" ||
     userRole === "bodeguero_proyecto";
+  const canResolveFixedAssetCodes =
+    user?.role === "admin" ||
+    userRole === "jefe_bodega_central" ||
+    userRole === "contable";
   const receiptAttachmentInputRef = useRef<HTMLInputElement>(null);
   const fiscalRangeAutofillRef = useRef<ReceiptFiscalRangeAutofill | null>(
     null
@@ -1205,6 +1225,7 @@ export default function Recepciones() {
   const [receiptDate, setReceiptDate] = useState(todayDateValue());
   const [emissionDeadline, setEmissionDeadline] = useState("");
   const [receivedMap, setReceivedMap] = useState<Record<number, string>>({});
+  const editedAssetQuantities = useRef(new Map<number, string>());
   const [receivedArticleByItemId, setReceivedArticleByItemId] = useState<
     Record<number, ReceivedArticleDraft>
   >({});
@@ -1885,6 +1906,10 @@ export default function Recepciones() {
   }, [activeSalesTaxes, editingDraftReceiptDetail, receiptWarehouseId]);
 
   useEffect(() => {
+    editedAssetQuantities.current.clear();
+  }, [sourceType, sourceId, editingDraftReceiptId]);
+
+  useEffect(() => {
     if (!sourceItems.length) {
       setReceivedMap({});
       setReceivedArticleByItemId({});
@@ -1934,28 +1959,14 @@ export default function Recepciones() {
           draftItem?.sapItemCode ?? requestedArticle.sapItemCode
         ).trim(),
       };
-      const isSavedFixedAsset =
-        sourceType === "purchase_order" && item.isFixedAsset === true;
-      const savedAssetDetailCount = getFixedAssetDetailCount(item.assetDetails);
-      const savedFixedAssetQuantity =
-        savedAssetDetailCount ||
-        getPositiveIntegerQuantity(getReceivableQuantity(item));
-      if (draftItem) {
-        const draftAssetDetailCount = getFixedAssetDetailCount(
-          draftItem.assetDetails
-        );
-        const draftFixedAssetQuantity =
-          getPositiveIntegerQuantity(draftItem.quantityReceived) ||
-          draftAssetDetailCount ||
-          (isSavedFixedAsset ? savedFixedAssetQuantity : 0);
-        nextMap[item.id] =
-          draftItem.isFixedAsset === true
-            ? String(draftFixedAssetQuantity)
-            : String(draftItem.quantityReceived ?? "0");
-      } else {
-        nextMap[item.id] = isSavedFixedAsset
-          ? String(savedFixedAssetQuantity)
-          : String(getReceivableQuantity(item));
+      nextMap[item.id] = String(
+        draftItem ? draftItem.quantityReceived ?? "0" : getReceivableQuantity(item)
+      );
+      const editedQuantity = editedAssetQuantities.current.get(item.id);
+      if (item.isFixedAsset && editedQuantity !== undefined) {
+        nextMap[item.id] = Number(editedQuantity) > getReceivableQuantity(item)
+          ? String(getReceivableQuantity(item))
+          : editedQuantity;
       }
       nextPriceMap[item.id] = formatUnitPriceDisplay(
         draftItem?.unitPrice ?? (item as any).unitPrice ?? "0.00"
@@ -2025,7 +2036,28 @@ export default function Recepciones() {
       const nextDrafts: Record<number, ReceiptAssetDraft> = {};
       for (const item of sourceItems as any[]) {
         const draftItem = draftItemsBySourceId.get(item.id) as any | undefined;
-        if (draftItem) {
+        if (sourceType === "purchase_order" && item.isFixedAsset === true) {
+          const articles = getReceiptFixedAssetArticles(item);
+          const existing = current[item.id];
+          const saved = parseFixedAssetDetails(item.assetDetails);
+          const details = normalizeFixedAssetDetails(
+            existing?.assetDetails ?? draftItem?.assetDetails,
+            getFixedAssetUnitCount(item)
+          ).map((detail, index) => {
+            if (articles[index]?.fixedAssetStatus === "resuelto") {
+              return getReceiptFixedAssetArticleDetail(articles[index], saved[index]);
+            }
+            return saved[index] ?? detail;
+          });
+          nextDrafts[item.id] = {
+            isFixedAsset: true,
+            isLeasing: articles.length
+              ? item.isLeasing === true
+              : (existing?.isLeasing ?? draftItem?.isLeasing ?? item.isLeasing) === true,
+            notes: String(item.lineObservation ?? existing?.notes ?? draftItem?.notes ?? ""),
+            assetDetails: details,
+          };
+        } else if (draftItem) {
           const draftAssetCount =
             draftItem.isFixedAsset === true
               ? getPositiveIntegerQuantity(nextMap[item.id]) ||
@@ -2038,22 +2070,6 @@ export default function Recepciones() {
             assetDetails: normalizeFixedAssetDetails(
               draftItem.assetDetails,
               draftAssetCount
-            ),
-          };
-        } else if (
-          sourceType === "purchase_order" &&
-          item.isFixedAsset === true
-        ) {
-          const itemAssetCount =
-            getPositiveIntegerQuantity(nextMap[item.id]) ||
-            getFixedAssetDetailCount(item.assetDetails);
-          nextDrafts[item.id] = {
-            isFixedAsset: true,
-            isLeasing: item.isLeasing === true,
-            notes: String(item.lineObservation ?? ""),
-            assetDetails: normalizeFixedAssetDetails(
-              item.assetDetails,
-              itemAssetCount
             ),
           };
         } else {
@@ -3525,10 +3541,6 @@ export default function Recepciones() {
     assetDrafts[itemId] ?? emptyReceiptAssetDraft();
 
   const openReceiptFixedAssetArticleDialog = (article: any) => {
-    if (!canManageReceipts) {
-      toast.error("No tiene permisos para modificar recepciones");
-      return;
-    }
     if (!article?.id) {
       toast.error("Este activo fijo aún no tiene artículo temporal");
       return;
@@ -3540,8 +3552,8 @@ export default function Recepciones() {
   };
 
   const submitReceiptFixedAssetCode = () => {
-    if (!canManageReceipts) {
-      toast.error("No tiene permisos para modificar recepciones");
+    if (!canResolveFixedAssetCodes) {
+      toast.error("No tiene permisos para asignar códigos de activos fijos");
       return;
     }
     if (!selectedReceiptFixedAssetArticle) return;
@@ -3552,6 +3564,10 @@ export default function Recepciones() {
     const nextCode = receiptFixedAssetRealCode.trim();
     if (!nextCode) {
       toast.error("Ingrese el código real del activo fijo");
+      return;
+    }
+    if (isProvisionalFixedAssetCode(nextCode, selectedReceiptFixedAssetArticle.temporaryItemCode)) {
+      toast.error("Ingrese el código SAP definitivo del activo. El código ingresado es temporal.");
       return;
     }
 
@@ -3577,6 +3593,9 @@ export default function Recepciones() {
   const handleReceivedQuantityChange = (item: any, value: string) => {
     const itemId = item.id;
     const nextValue = value;
+    if (sourceType === "purchase_order" && (item.isFixedAsset || getReceiptAssetDraft(itemId).isFixedAsset)) {
+      editedAssetQuantities.current.set(itemId, nextValue);
+    }
     setReceivedMap(current => ({
       ...current,
       [itemId]: nextValue,
@@ -3591,21 +3610,6 @@ export default function Recepciones() {
         ),
       }));
     }
-    setAssetDrafts(current => {
-      const draft = current[itemId];
-      if (!draft?.isFixedAsset) return current;
-
-      return {
-        ...current,
-        [itemId]: {
-          ...draft,
-          assetDetails: normalizeFixedAssetDetails(
-            draft.assetDetails,
-            getPositiveIntegerQuantity(nextValue)
-          ),
-        },
-      };
-    });
   };
 
   const getReceivedArticleDraft = (item: any): ReceivedArticleDraft => {
@@ -3683,8 +3687,8 @@ export default function Recepciones() {
       );
       return;
     }
-    if (!checked && item.fixedAssetArticleId) {
-      toast.error("Este activo fijo ya fue guardado como borrador");
+    if (!checked && (item.requiresFixedAssetRegistration || item.fixedAssetArticleId)) {
+      toast.error("Esta línea requiere una ficha por unidad de activo fijo");
       return;
     }
     if (checked) {
@@ -3712,9 +3716,7 @@ export default function Recepciones() {
     }
 
     const itemId = item.id;
-    const assetCount =
-      getPositiveIntegerQuantity(receivedMap[itemId]) ||
-      getPositiveIntegerQuantity(getReceivableQuantity(item));
+    const assetCount = getFixedAssetUnitCount(item);
     updateReceiptAssetDraft(itemId, draft => ({
       ...draft,
       isFixedAsset: checked,
@@ -3726,13 +3728,14 @@ export default function Recepciones() {
   };
 
   const updateAssetDetail = (
-    itemId: number,
+    item: any,
     index: number,
     field: keyof FixedAssetDetail,
     value: string
   ) => {
-    updateReceiptAssetDraft(itemId, draft => {
-      const count = getPositiveIntegerQuantity(receivedMap[itemId]);
+    if (getReceiptFixedAssetArticles(item)[index]?.fixedAssetStatus === "resuelto") return;
+    updateReceiptAssetDraft(item.id, draft => {
+      const count = getFixedAssetUnitCount(item);
       const assetDetails = normalizeFixedAssetDetails(
         draft.assetDetails,
         count
@@ -3753,13 +3756,12 @@ export default function Recepciones() {
 
     for (const item of sourceItems as any[]) {
       const draft = getReceiptAssetDraft(item.id);
-      if (draft.isFixedAsset && !item.fixedAssetArticleId) {
-        return `Guarde como borrador el activo fijo de ${item.itemName}`;
+      if (!draft.isFixedAsset && !item.isFixedAsset) continue;
+      const progress = getReceiptFixedAssetProgress(item);
+      const registered = getReceiptFixedAssetArticles(item).length || (item.fixedAssetArticleId ? 1 : 0);
+      if (registered < progress.expected) {
+        return `Guarde la ficha de cada unidad de ${item.itemName} antes de registrar la recepción.`;
       }
-      const progress = getReceiptFixedAssetProgress(
-        item,
-        getPositiveIntegerQuantity(receivedMap[item.id])
-      );
       if (item.isFixedAsset === true && progress.pending > 0) {
         return `Contabilidad debe resolver ${progress.pending} activo(s) fijo(s) de ${item.itemName}`;
       }
@@ -3777,7 +3779,7 @@ export default function Recepciones() {
       toast.error("Seleccione una orden de compra para guardar el activo fijo");
       return;
     }
-    if (item.fixedAssetStatus === "resuelto") {
+    if (getReceiptFixedAssetProgress(item).pending === 0) {
       toast.error("Este activo fijo ya tiene código real asignado");
       return;
     }
@@ -3787,16 +3789,12 @@ export default function Recepciones() {
       );
       return;
     }
-    if (receiptWarehouseSelectionError) {
-      toast.error(receiptWarehouseSelectionError);
-      return;
-    }
     const draft = getReceiptAssetDraft(item.id);
     if (!draft.isFixedAsset) {
       toast.error("Marque la línea como activo fijo");
       return;
     }
-    const assetCount = getPositiveIntegerQuantity(receivedMap[item.id]);
+    const assetCount = getFixedAssetUnitCount(item);
     if (assetCount <= 0) {
       toast.error("Ingrese una cantidad entera mayor que cero");
       return;
@@ -3810,7 +3808,7 @@ export default function Recepciones() {
     );
     if (missingIndex >= 0) {
       toast.error(
-        `Completa serie y condición de ${item.itemName}, unidad ${
+        `Complete la serie y la condición de ${item.itemName}, unidad ${
           missingIndex + 1
         }`
       );
@@ -3824,6 +3822,18 @@ export default function Recepciones() {
         lineObservation: draft.notes.trim() || undefined,
         assetDetails,
       });
+
+      // The unit ficha is already on the OC. Persist the receipt draft once
+      // every selected unit has enough information for that document.
+      if (receiptWarehouseSelectionError || (sourceItems as any[]).some(sourceItem => {
+        const lineDraft = getReceiptAssetDraft(sourceItem.id);
+        if (!sourceItem.isFixedAsset && !lineDraft.isFixedAsset) return false;
+        const quantity = getPositiveIntegerQuantity(receivedMap[sourceItem.id]);
+        if (!quantity) return true;
+        const offset = getReceivedFixedAssetUnitCount(sourceItem);
+        const details = sourceItem.id === item.id ? assetDetails : lineDraft.assetDetails;
+        return details.slice(offset, offset + quantity).filter(unit => unit.serialNumber.trim()).length !== quantity;
+      })) return;
 
       const projectId =
         selectedReceiptProjectId ??
@@ -3858,12 +3868,9 @@ export default function Recepciones() {
               sourceItemDraft.isFixedAsset === true ||
               sourceItem.isFixedAsset === true ||
               isCurrentSavedItem;
-            const details = isCurrentSavedItem
-              ? assetDetails
-              : normalizeFixedAssetDetails(
-                  sourceItemDraft.assetDetails,
-                  getPositiveIntegerQuantity(receivedMap[sourceItem.id])
-                );
+            const offset = getReceivedFixedAssetUnitCount(sourceItem);
+            const details = (isCurrentSavedItem ? assetDetails : sourceItemDraft.assetDetails)
+              .slice(offset, offset + getPositiveIntegerQuantity(receivedMap[sourceItem.id]));
             const updatedPoItem = isCurrentSavedItem
               ? (result as any).item
               : sourceItem;
@@ -4053,24 +4060,10 @@ export default function Recepciones() {
 
     for (const item of sourceItems as any[]) {
       const draft = getReceiptAssetDraft(item.id);
-      if (!draft.isFixedAsset) continue;
+      if (!draft.isFixedAsset && !(sourceType === "purchase_order" && item.isFixedAsset)) continue;
 
       const receivedQuantity = Number(receivedMap[item.id] ?? 0);
-      if (sourceType === "purchase_order") {
-        if (!item.fixedAssetArticleId) {
-          toast.error(
-            `Guarde como borrador el activo fijo de ${item.itemName}`
-          );
-          return;
-        }
-        const progress = getReceiptFixedAssetProgress(item, receivedQuantity);
-        if (progress.pending > 0) {
-          toast.error(
-            `Contabilidad debe resolver ${progress.pending} activo(s) fijo(s) de ${item.itemName}`
-          );
-          return;
-        }
-      }
+      if (sourceType === "purchase_order" && receivedQuantity === 0) continue;
       if (
         !Number.isFinite(receivedQuantity) ||
         receivedQuantity <= 0 ||
@@ -4082,8 +4075,9 @@ export default function Recepciones() {
         return;
       }
 
+      const offset = getReceivedFixedAssetUnitCount(item);
       const assetDetails = normalizeFixedAssetDetails(
-        draft.assetDetails,
+        draft.assetDetails.slice(offset, offset + receivedQuantity),
         receivedQuantity
       );
       const missingIndex = assetDetails.findIndex(
@@ -4107,17 +4101,21 @@ export default function Recepciones() {
             ? getTransferCloseQuantity(item)
             : 0;
         const assetDraft = getReceiptAssetDraft(item.id);
-        const isFixedAsset = assetDraft.isFixedAsset === true;
+        const isFixedAsset = assetDraft.isFixedAsset || (sourceType === "purchase_order" && item.isFixedAsset === true);
         const isNonInventoryLine =
           sourceType === "purchase_order" && isReceiptNonInventoryItem(item);
         const receivedQuantity = getPositiveIntegerQuantity(
           receivedMap[item.id]
         );
+        if (sourceType === "purchase_order" && isFixedAsset && receivedQuantity === 0) return [];
         const taxDraft =
           sourceType === "purchase_order" ? getReceiptLineTaxDraft(item) : null;
         const basePayload = {
           requiresWarehouse: !isNonInventoryLine,
           sourceItemId: item.id,
+          ...(sourceType === "purchase_order" && item.requiresFixedAssetRegistration && receivedQuantity > 0
+            ? { expectedReceivedQuantity: String(item.receivedQuantity ?? 0) }
+            : {}),
           ...(isInternalRelocationItem(item)
             ? {
                 expectedReceivedQuantity: String(item.receivedQuantity ?? "0"),
@@ -4167,23 +4165,23 @@ export default function Recepciones() {
         if (
           sourceType === "purchase_order" &&
           isFixedAsset &&
-          receivedQuantity > 1
+          receivedQuantity > 0
         ) {
           const fullAssetDetails = normalizeFixedAssetDetails(
             assetDraft.assetDetails,
-            receivedQuantity
+            getFixedAssetUnitCount(item)
           );
-          const receivedOffset = Math.max(
-            Math.trunc(Number(item.receivedQuantity ?? 0)),
-            0
-          );
+          const receivedOffset = getReceivedFixedAssetUnitCount(item);
           const articleRows = getReceiptFixedAssetArticleRows(
             item,
             fullAssetDetails,
             Math.max(receivedQuantity, fullAssetDetails.length)
           ).slice(receivedOffset, receivedOffset + receivedQuantity);
 
-          if (articleRows.length > 1) {
+          if (
+            articleRows.length === receivedQuantity &&
+            articleRows.every(({ article }) => article?.fixedAssetStatus === "resuelto")
+          ) {
             return articleRows.map(({ article, detail }: any, index) => {
               const absoluteIndex = receivedOffset + index;
               const articleCode = getReceiptFixedAssetArticleDisplayCode(
@@ -4205,6 +4203,7 @@ export default function Recepciones() {
                 itemName: article?.description || item.itemName,
                 quantityExpected: "1.00",
                 quantityReceived: "1",
+                ...(receivedQuantity === 1 ? { subtotal: formatMoneyPayload(getReceiptLineSubtotalDraft(item)) } : {}),
                 fixedAssetSapItemCode:
                   articleCode === "—" ? getSourceItemCode(item) : articleCode,
                 fixedAssetName: article?.description || item.itemName,
@@ -6331,9 +6330,8 @@ export default function Recepciones() {
                             !isFixedAssetProduct
                               ? "Solo disponible para productos de tipo Activo Fijo"
                               : "";
-                          const assetUnitCount = getPositiveIntegerQuantity(
-                            receivedMap[item.id]
-                          );
+                          const assetUnitCount = isLineFixedAsset ? getFixedAssetUnitCount(item) : 0;
+                          const unitsToReceive = getPositiveIntegerQuantity(receivedMap[item.id]);
                           const assetDetails = isLineFixedAsset
                             ? normalizeFixedAssetDetails(
                                 assetDraft.assetDetails,
@@ -6358,11 +6356,10 @@ export default function Recepciones() {
                               (article: any) =>
                                 article?.fixedAssetStatus === "resuelto"
                             );
-                          const assetInputsDisabled =
-                            item.fixedAssetStatus === "resuelto" ||
-                            hasResolvedFixedAssetArticle;
+                          const assetFichasMissing = isLineFixedAsset &&
+                            fixedAssetArticles.length < fixedAssetProgress.expected;
                           const fixedAssetDraftSaved =
-                            Boolean(item.fixedAssetArticleId) &&
+                            !assetFichasMissing && Boolean(item.fixedAssetArticleId) &&
                             fixedAssetProgress.pending > 0;
                           const fixedAssetResolved =
                             fixedAssetProgress.expected > 0 &&
@@ -6389,24 +6386,21 @@ export default function Recepciones() {
                                 pricesIncludeTax: sourcePricesIncludeTax,
                               })
                             : null;
-                          const fixedAssetReceivedOffset = Math.max(
-                            Math.trunc(Number(item.receivedQuantity ?? 0)),
-                            0
-                          );
+                          const fixedAssetReceivedOffset = getReceivedFixedAssetUnitCount(item);
                           const fixedAssetReceiptRows =
                             sourceType === "purchase_order" &&
                             isLineFixedAsset &&
                             fixedAssetArticleRows.length > 1 &&
-                            assetUnitCount > 0
+                            unitsToReceive > 0
                               ? fixedAssetArticleRows.slice(
                                   fixedAssetReceivedOffset,
-                                  fixedAssetReceivedOffset + assetUnitCount
+                                  fixedAssetReceivedOffset + unitsToReceive
                                 )
                               : [];
                           const shouldRenderFixedAssetReceiptRows =
                             sourceType === "purchase_order" &&
-                            hasResolvedFixedAssetArticle &&
-                            fixedAssetReceiptRows.length > 1;
+                            fixedAssetResolved &&
+                            fixedAssetReceiptRows.length > 0;
                           const fixedAssetUnitLineAmounts = taxDraft
                             ? calculatePurchaseOrderLineAmounts({
                                 quantity: "1",
@@ -7156,6 +7150,7 @@ export default function Recepciones() {
                                             disabled={
                                               sourceType !== "purchase_order" ||
                                               isManualItem ||
+                                              item.requiresFixedAssetRegistration ||
                                               Boolean(
                                                 item.fixedAssetArticleId
                                               ) ||
@@ -7183,7 +7178,7 @@ export default function Recepciones() {
                                           <label className="flex items-center gap-2 text-sm font-medium">
                                             <Checkbox
                                               checked={assetDraft.isLeasing}
-                                              disabled={assetInputsDisabled}
+                                              disabled={hasResolvedFixedAssetArticle}
                                               onCheckedChange={checked =>
                                                 updateReceiptAssetDraft(
                                                   item.id,
@@ -7202,8 +7197,7 @@ export default function Recepciones() {
                                             variant="outline"
                                             className="border-blue-300 text-blue-700"
                                           >
-                                            {assetUnitCount} unidad(es) con
-                                            serie
+                                            {assetUnitCount} unidad(es) en la línea
                                           </Badge>
                                         ) : null}
                                         {isLineFixedAsset &&
@@ -7220,6 +7214,9 @@ export default function Recepciones() {
                                             {fixedAssetProgress.expected}{" "}
                                             resueltos
                                           </Badge>
+                                        ) : null}
+                                        {assetFichasMissing ? (
+                                          <Badge variant="outline">Ficha pendiente</Badge>
                                         ) : null}
                                         {fixedAssetDraftSaved ? (
                                           <Badge
@@ -7244,7 +7241,7 @@ export default function Recepciones() {
                                         <Textarea
                                           rows={2}
                                           value={assetDraft.notes}
-                                          disabled={assetInputsDisabled}
+                                          disabled={hasResolvedFixedAssetArticle}
                                           onChange={event =>
                                             updateReceiptAssetDraft(
                                               item.id,
@@ -7261,12 +7258,24 @@ export default function Recepciones() {
                                       {isLineFixedAsset ? (
                                         assetUnitCount === 0 ? (
                                           <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
-                                            Ingrese una cantidad entera mayor
-                                            que cero en “Recibir ahora” para
-                                            capturar las unidades del activo.
+                                            La línea de la orden debe tener una cantidad entera de activos.
                                           </div>
                                         ) : (
                                           <div className="space-y-3">
+                                            {shouldRenderFixedAssetReceiptRows ? (
+                                              <label className="flex items-center gap-2 text-sm">
+                                                Unidades a recibir ahora
+                                                <Input
+                                                  type="number"
+                                                  min={0}
+                                                  max={pendingQuantity}
+                                                  step={1}
+                                                  className="w-24"
+                                                  value={receivedMap[item.id] ?? ""}
+                                                  onChange={event => handleReceivedQuantityChange(item, event.target.value)}
+                                                />
+                                              </label>
+                                            ) : null}
                                             <div className="overflow-hidden rounded-lg border border-border/70">
                                               <div className="overflow-x-auto">
                                                 <table className="w-full min-w-[1320px] border-collapse text-sm">
@@ -7311,11 +7320,11 @@ export default function Recepciones() {
                                                                 detail.serialNumber
                                                               }
                                                               disabled={
-                                                                assetInputsDisabled
+                                                                fixedAssetArticles[index]?.fixedAssetStatus === "resuelto"
                                                               }
                                                               onChange={event =>
                                                                 updateAssetDetail(
-                                                                  item.id,
+                                                                  item,
                                                                   index,
                                                                   "serialNumber",
                                                                   event.target
@@ -7331,11 +7340,11 @@ export default function Recepciones() {
                                                                 detail.condition
                                                               }
                                                               disabled={
-                                                                assetInputsDisabled
+                                                                fixedAssetArticles[index]?.fixedAssetStatus === "resuelto"
                                                               }
                                                               onValueChange={value =>
                                                                 updateAssetDetail(
-                                                                  item.id,
+                                                                  item,
                                                                   index,
                                                                   "condition",
                                                                   value
@@ -7385,11 +7394,11 @@ export default function Recepciones() {
                                                                     ] ?? ""
                                                                   )}
                                                                   disabled={
-                                                                    assetInputsDisabled
+                                                                    fixedAssetArticles[index]?.fixedAssetStatus === "resuelto"
                                                                   }
                                                                   onChange={event =>
                                                                     updateAssetDetail(
-                                                                      item.id,
+                                                                      item,
                                                                       index,
                                                                       field.key,
                                                                       event
@@ -7538,7 +7547,7 @@ export default function Recepciones() {
                                                                 </Badge>
                                                               </td>
                                                               <td className="p-2 text-right">
-                                                                {article ? (
+                                                                {article && (isResolved || canResolveFixedAssetCodes) ? (
                                                                   <Button
                                                                     type="button"
                                                                     variant="outline"

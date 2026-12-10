@@ -141,6 +141,41 @@ export function isTemporaryFixedAssetSapArticle(article: {
   );
 }
 
+type PurchaseLineAssetEvidence = {
+  itemName?: string | null;
+  currentSapItemCode?: string | null;
+  originalSapItemCode?: string | null;
+  sourceSapItemCode?: string | null;
+  sourceDescription?: string | null;
+  catalogItem?: { description?: string | null } | null;
+};
+
+export function isTemporaryFixedAssetPurchaseLine(item: PurchaseLineAssetEvidence) {
+  return [
+    item.currentSapItemCode,
+    item.originalSapItemCode,
+    item.sourceSapItemCode,
+    item.itemName,
+    item.sourceDescription,
+    item.catalogItem?.description,
+  ].some(
+    value => normalizeSapPlaceholderText(value) === TEMPORARY_FIXED_ASSET_SAP_NAME
+  );
+}
+
+export function getRequesterItemNameForTemporaryFixedAsset(
+  item: PurchaseLineAssetEvidence & { requestedItemName?: string | null }
+) {
+  const name = item.requestedItemName?.trim();
+  if (!name) return null;
+  const normalizedName = normalizeSapPlaceholderText(name);
+  if (
+    normalizedName === TEMPORARY_FIXED_ASSET_SAP_NAME ||
+    normalizedName === normalizeSapPlaceholderText(item.itemName)
+  ) return null;
+  return isTemporaryFixedAssetPurchaseLine(item) ? name : null;
+}
+
 export function findOtherItemsWithSapCode(
   items: SapTranslationDuplicateCandidate[],
   itemId: number,

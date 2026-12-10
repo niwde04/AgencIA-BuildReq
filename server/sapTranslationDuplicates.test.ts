@@ -4,6 +4,7 @@ import { appRouter } from "./routers";
 import * as db from "./db";
 import {
   findOtherItemsWithSapCode,
+  getRequesterItemNameForTemporaryFixedAsset,
   isTemporaryFixedAssetSapArticle,
 } from "../shared/material-requests";
 
@@ -57,6 +58,36 @@ const requestItems = [
     sapItemDescription: null,
   },
 ];
+
+describe("requested names of temporary fixed assets", () => {
+  it("keeps the original name of each asset sharing a placeholder", () => {
+    const line = { itemName: "ACTIVO FIJO TEMPORAL" };
+    const names = ["Pantalla", "Archivero"];
+    expect(names.map(requestedItemName =>
+      getRequesterItemNameForTemporaryFixedAsset({ ...line, requestedItemName })
+    )).toEqual(names);
+  });
+
+  it.each([
+    { originalSapItemCode: "activo  fijo temporal" },
+    { sourceDescription: "ACTIVO FIJO TEMPORAL" },
+    { catalogItem: { description: "ACTIVO FIJO TEMPORAL" } },
+  ])("recognizes historical placeholder codes and descriptions", marker => {
+    expect(getRequesterItemNameForTemporaryFixedAsset({
+      ...marker,
+      itemName: "Equipo general",
+      requestedItemName: " Pantalla ",
+    })).toBe("Pantalla");
+  });
+
+  it.each([
+    { itemName: "Motor SAP", currentSapItemCode: "1001", requestedItemName: "Otro" },
+    { itemName: "ACTIVO FIJO TEMPORAL", requestedItemName: null },
+    { itemName: "Pantalla", originalSapItemCode: "ACTIVO FIJO TEMPORAL", requestedItemName: "activo fijo temporal" },
+  ])("preserves the saved description when no specific asset name applies", line => {
+    expect(getRequesterItemNameForTemporaryFixedAsset(line)).toBeNull();
+  });
+});
 
 describe("findOtherItemsWithSapCode", () => {
   it("still flags a regular SAP code already used by another line", () => {

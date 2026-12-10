@@ -7,6 +7,26 @@ export const ASSET_CONDITION_VALUES = [
 
 export type AssetCondition = (typeof ASSET_CONDITION_VALUES)[number];
 
+export function isProvisionalFixedAssetCode(
+  code: string,
+  temporaryItemCode?: string | null
+) {
+  const normalized = code.trim().replace(/\s+/g, " ").toUpperCase();
+  return (
+    normalized === temporaryItemCode?.trim().replace(/\s+/g, " ").toUpperCase() ||
+    normalized === "ACTIVO FIJO TEMPORAL" ||
+    /^OC-.+-\d{4,}$/.test(normalized)
+  );
+}
+
+export function isIssuedFixedAssetOrder(order: {
+  status?: string | null;
+  approvalStatus?: string | null;
+}) {
+  return order.approvalStatus === "aprobada" &&
+    ["emitida", "enviada", "parcialmente_recibida"].includes(order.status ?? "");
+}
+
 export type FixedAssetDetail = {
   serialNumber: string;
   condition: AssetCondition;

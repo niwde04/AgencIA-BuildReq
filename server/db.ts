@@ -20,9 +20,11 @@ import {
   asc,
   sql,
   count,
+  sum,
   ilike,
   or,
   inArray,
+  notInArray,
   isNotNull,
   isNull,
   gte,
@@ -241,9 +243,15 @@ import {
   type SalesTaxCatalogItem,
 } from "@shared/purchase-orders";
 import {
+  isIssuedFixedAssetOrder,
+  isProvisionalFixedAssetCode,
   normalizeFixedAssetDetails,
   type FixedAssetDetail,
 } from "@shared/fixed-assets";
+import {
+  getRequesterItemNameForTemporaryFixedAsset,
+  isTemporaryFixedAssetPurchaseLine,
+} from "@shared/material-requests";
 import {
   normalizeArticleDescription,
   normalizeOptionalArticleDescription,
@@ -7114,6 +7122,7 @@ export async function listPurchaseRequests(filters?: {
             fixedAssetSapItemCode: purchaseRequestItems.fixedAssetSapItemCode,
             sourceSapItemCode: requestItems.sapItemCode,
             itemName: purchaseRequestItems.itemName,
+            requestedItemName: requestItems.itemName,
             sourceDescription: requestItems.sapItemDescription,
             unit: purchaseRequestItems.unit,
           }
@@ -7190,7 +7199,10 @@ export async function listPurchaseRequests(filters?: {
           row.fixedAssetSapItemCode?.trim() ||
           null,
         description:
-          row.itemName?.trim() || row.sourceDescription?.trim() || null,
+          getRequesterItemNameForTemporaryFixedAsset(row) ||
+          row.itemName?.trim() ||
+          row.sourceDescription?.trim() ||
+          null,
         quantity: row.requestedQuantity,
         unit: row.unit?.trim() || null,
       });
@@ -8428,7 +8440,8 @@ export async function adjustPurchaseRequestItemConvertedQuantity(
     .select()
     .from(purchaseRequestItems)
     .where(eq(purchaseRequestItems.id, id))
-    .limit(1);
+    .limit(1)
+    .for("update");
   if (!item) {
     throw new Error("Ítem de solicitud de compra no encontrado");
   }
@@ -8648,6 +8661,26 @@ export async function cancelPurchaseRequest(
   });
 }
 
+function purchaseOrderLineRequiresAssetRegistration(
+  item: Pick<InsertPurchaseOrderItem, "itemName" | "currentSapItemCode" | "originalSapItemCode">,
+  purchaseRequestItem: typeof purchaseRequestItems.$inferSelect | undefined | null,
+  sourceItem: typeof requestItems.$inferSelect | undefined | null,
+  catalogByCode: ReadonlyMap<string, { description: string | null }>
+) {
+  return (
+    isTemporaryFixedAssetPurchaseLine({
+      ...item,
+      sourceSapItemCode: sourceItem?.sapItemCode,
+      sourceDescription: sourceItem?.sapItemDescription,
+      catalogItem: catalogByCode.get(item.currentSapItemCode?.trim() ?? ""),
+    }) ||
+    isTemporaryFixedAssetPurchaseLine({
+      ...purchaseRequestItem,
+      catalogItem: catalogByCode.get(item.originalSapItemCode?.trim() ?? ""),
+    })
+  );
+}
+
 export async function createPurchaseOrder(
   data: Omit<InsertPurchaseOrder, "orderNumber">,
   items: Omit<InsertPurchaseOrderItem, "purchaseOrderId">[]
@@ -8712,13 +8745,6 @@ export async function createPurchaseOrder(
         .filter((value): value is number => typeof value === "number")
     )
   );
-  const materialRequestItemIds = Array.from(
-    new Set(
-      normalizedItems
-        .map(item => item.materialRequestItemId)
-        .filter((value): value is number => typeof value === "number")
-    )
-  );
   const purchaseRequestTargetRows =
     purchaseRequestItemIds.length > 0
       ? await db
@@ -8736,6 +8762,12 @@ export async function createPurchaseOrder(
           )
           .where(inArray(purchaseRequestItems.id, purchaseRequestItemIds))
       : [];
+  const materialRequestItemIds = Array.from(
+    new Set([
+      ...normalizedItems.map(item => item.materialRequestItemId),
+      ...purchaseRequestTargetRows.map(row => row.item.materialRequestItemId),
+    ].filter((value): value is number => typeof value === "number"))
+  );
   const sourceTargetRows =
     materialRequestItemIds.length > 0
       ? await db
@@ -8750,6 +8782,21 @@ export async function createPurchaseOrder(
           )
           .where(inArray(requestItems.id, materialRequestItemIds))
       : [];
+  const catalogCodes = Array.from(new Set(
+    normalizedItems
+      .flatMap(item => [item.currentSapItemCode, item.originalSapItemCode])
+      .map(code => code?.trim())
+      .filter((code): code is string => Boolean(code))
+  ));
+  const catalogRows = catalogCodes.length
+    ? await db
+        .select({ itemCode: sapCatalog.itemCode, description: sapCatalog.description })
+        .from(sapCatalog)
+        .where(inArray(sapCatalog.itemCode, catalogCodes))
+    : [];
+  const catalogByCode = new Map(catalogRows.map(row => [row.itemCode, row]));
+  const sourceItemsById = new Map(sourceTargetRows.map(({ item }) => [item.id, item]));
+  const requestLinesById = new Map(purchaseRequestTargetRows.map(({ item }) => [item.id, item]));
   const targetLabelByPurchaseRequestItemId = new Map(
     purchaseRequestTargetRows.map(row => {
       const target = mapMaterialRequestTarget(row.item, row.subproject);
@@ -8832,10 +8879,19 @@ export async function createPurchaseOrder(
 
   if (normalizedItems.length > 0) {
     await db.insert(purchaseOrderItems).values(
-      normalizedItems.map(item => ({
-        ...item,
-        purchaseOrderId: created.id,
-      }))
+      normalizedItems.map(item => {
+        const requestLine = item.purchaseRequestItemId ? requestLinesById.get(item.purchaseRequestItemId) : null;
+        const sourceId = item.materialRequestItemId ?? requestLine?.materialRequestItemId;
+        const sourceItem = sourceId ? sourceItemsById.get(sourceId) : null;
+        const requiresRegistration = purchaseOrderLineRequiresAssetRegistration(
+          item, requestLine, sourceItem, catalogByCode
+        );
+        return {
+          ...item,
+          ...(requiresRegistration && { isFixedAsset: true, fixedAssetStatus: "pendiente" }),
+          purchaseOrderId: created.id,
+        };
+      })
     );
   }
 
@@ -9160,6 +9216,31 @@ export async function listPurchaseOrders(filters?: {
   });
 }
 
+async function getPreviouslyReceivedNonAssetQuantities(
+  database: Pick<NonNullable<Awaited<ReturnType<typeof getDb>>>, "select">,
+  orderId: number,
+  lineIds: number[]
+) {
+  const quantities = new Map<number, number>();
+  if (!lineIds.length) return quantities;
+  const rows = await database
+    .select({ lineId: receiptItems.sourceItemId, quantity: sum(receiptItems.quantityReceived) })
+    .from(receiptItems)
+    .innerJoin(receipts, eq(receipts.id, receiptItems.receiptId))
+    .where(and(
+      eq(receipts.sourceType, "purchase_order"),
+      eq(receipts.sourceId, orderId),
+      notInArray(receipts.status, ["borrador", "anulada"]),
+      inArray(receiptItems.sourceItemId, lineIds),
+      eq(receiptItems.isFixedAsset, false)
+    ))
+    .groupBy(receiptItems.sourceItemId);
+  for (const row of rows) {
+    if (row.lineId !== null) quantities.set(row.lineId, Number(row.quantity));
+  }
+  return quantities;
+}
+
 export async function getPurchaseOrderById(id: number) {
   const db = await getDb();
   if (!db) return undefined;
@@ -9286,7 +9367,7 @@ export async function getPurchaseOrderById(id: number) {
           )
           .orderBy(
             asc(sapCatalog.fixedAssetSourcePurchaseOrderItemId),
-            asc(sapCatalog.itemCode)
+            asc(sapCatalog.id)
           )
       : [];
   const itemIdByPrimaryArticleId = new Map(
@@ -9308,21 +9389,47 @@ export async function getPurchaseOrderById(id: number) {
     },
     new Map<number, typeof fixedAssetArticleRows>()
   );
+  const temporaryAssetLineIds = new Set(
+    itemRows.filter(row => purchaseOrderLineRequiresAssetRegistration(
+      row.item, row.purchaseRequestItem, row.sourceItem, catalogByItemCode
+    )).map(row => row.item.id)
+  );
+  const priorOrdinaryQuantities = await getPreviouslyReceivedNonAssetQuantities(
+    db, id, itemRows
+      .filter(({ item }) => (temporaryAssetLineIds.has(item.id) || item.isFixedAsset) && parseDecimal(item.receivedQuantity) > 0)
+      .map(({ item }) => item.id)
+  );
   const items = itemRows.map(row => {
     const catalog =
       catalogByItemCode.get(row.item.currentSapItemCode?.trim() ?? "") ??
       catalogByItemCode.get(row.item.originalSapItemCode?.trim() ?? "") ??
       null;
-    const fixedAssetArticles =
-      fixedAssetArticlesByItemId.get(row.item.id) ?? [];
+    const canReceiveMore =
+      rows[0].purchaseOrder.status !== "anulada" &&
+      rows[0].purchaseOrder.status !== "recibida" &&
+      getOpenQuantity(row.item) > 0;
+    const requiresFixedAssetRegistration =
+      temporaryAssetLineIds.has(row.item.id) && (row.item.isFixedAsset || canReceiveMore);
+    const receivedQuantity = parseDecimal(row.item.receivedQuantity);
+    // Units posted as ordinary items before AF tracking do not need retroactive fichas.
+    const previousOrdinary = Math.min(receivedQuantity, priorOrdinaryQuantities.get(row.item.id) ?? 0);
+    const fixedAssetReceivedQuantity = receivedQuantity - previousOrdinary;
+    const fixedAssetRequiredQuantity = Math.max(0, parseDecimal(row.item.quantity) - previousOrdinary);
+    const fixedAssetArticles = (fixedAssetArticlesByItemId.get(row.item.id) ?? []).map((article, unitIndex) => {
+      if (canReceiveMore && unitIndex >= fixedAssetReceivedQuantity &&
+          article.fixedAssetStatus === "resuelto" && isProvisionalFixedAssetCode(article.itemCode, article.temporaryItemCode)) {
+        return { ...article, fixedAssetStatus: "pendiente" };
+      }
+      return article;
+    });
     const computedFixedAssetStatus =
       fixedAssetArticles.length > 0
-        ? fixedAssetArticles.every(
+        ? fixedAssetArticles.length >= fixedAssetRequiredQuantity && fixedAssetArticles.every(
             article => article.fixedAssetStatus === "resuelto"
           )
           ? "resuelto"
           : "pendiente"
-        : row.item.fixedAssetStatus;
+        : row.item.fixedAssetStatus ?? (requiresFixedAssetRegistration ? "pendiente" : null);
     const target =
       (row.purchaseRequestItem
         ? mapMaterialRequestTarget(
@@ -9336,6 +9443,10 @@ export async function getPurchaseOrderById(id: number) {
 
     return {
       ...row.item,
+      isFixedAsset: row.item.isFixedAsset || requiresFixedAssetRegistration,
+      requiresFixedAssetRegistration,
+      fixedAssetReceivedQuantity,
+      fixedAssetRequiredQuantity,
       fixedAssetArticleId:
         row.item.fixedAssetArticleId ?? fixedAssetArticles[0]?.id ?? null,
       fixedAssetStatus: computedFixedAssetStatus,
@@ -10972,6 +11083,47 @@ export async function getPurchaseOrderItemById(id: number) {
     .limit(1);
 
   return rows[0];
+}
+
+export async function listPurchaseOrderLineSources(purchaseOrderId: number) {
+  const db = await getDb();
+  if (!db) throw new Error("DB not available");
+
+  return db
+    .select({
+      materialRequestItemId: purchaseOrderItems.materialRequestItemId,
+      originalSapItemCode: purchaseOrderItems.originalSapItemCode,
+      currentSapItemCode: purchaseOrderItems.currentSapItemCode,
+    })
+    .from(purchaseOrderItems)
+    .where(eq(purchaseOrderItems.purchaseOrderId, purchaseOrderId));
+}
+
+export async function findOrderForConvertedRequestItem(
+  purchaseRequestItemId: number,
+  preferredOrderId: number
+) {
+  const db = await getDb();
+  if (!db) throw new Error("DB not available");
+  const [order] = await db
+    .select({ orderNumber: purchaseOrders.orderNumber })
+    .from(purchaseOrderItems)
+    .innerJoin(
+      purchaseOrders,
+      eq(purchaseOrders.id, purchaseOrderItems.purchaseOrderId)
+    )
+    .where(
+      and(
+        eq(purchaseOrderItems.purchaseRequestItemId, purchaseRequestItemId),
+        sql`${purchaseOrders.status} <> 'anulada'`
+      )
+    )
+    .orderBy(
+      desc(eq(purchaseOrders.id, preferredOrderId)),
+      asc(purchaseOrders.id)
+    )
+    .limit(1);
+  return order;
 }
 
 export async function countPurchaseOrderItems(purchaseOrderId: number) {
@@ -13370,8 +13522,31 @@ export async function registerReceipt(
       });
     };
 
+    const receivedAssetsInBatch = new Map<number, number>();
     for (const item of items) {
-      if (parseDecimal(item.quantityReceived) <= 0) continue;
+      const quantity = parseDecimal(item.quantityReceived);
+      if (quantity <= 0) continue;
+      const source = item.sourceItemId && purchaseOrderDetailItemsById.get(item.sourceItemId);
+      if (source && source.isFixedAsset) {
+        const claimed = receivedAssetsInBatch.get(source.id) ?? 0;
+        const article = source.fixedAssetArticles[source.fixedAssetReceivedQuantity + claimed];
+        // The OC is now locked. A concurrent receipt may have taken the unit
+        // selected when the form was submitted, even if another unit remains.
+        if (
+          source.fixedAssetStatus !== "resuelto" ||
+          quantity !== 1 || claimed + quantity > getOpenQuantity(source) ||
+          (item.expectedReceivedQuantity !== undefined &&
+            parseDecimal(item.expectedReceivedQuantity) !== parseDecimal(source.receivedQuantity)) ||
+          (source.fixedAssetArticles.length > 0 &&
+            (!article || article.itemCode !== item.sapItemCode))
+        ) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: `Actualice la recepción para comprobar el código y la cantidad disponible de ${source.itemName}.`,
+          });
+        }
+        receivedAssetsInBatch.set(source.id, claimed + quantity);
+      }
       if (await isNonInventoryPurchaseOrderItem(item)) continue;
       if (!item.warehouseId) {
         throw new Error(`Seleccione almacén destino para ${item.itemName}`);
@@ -23624,7 +23799,7 @@ export async function getDashboardSidebarCounts(params: {
         from ${sapCatalog}
         where ${params.includeFixedAssets}
           and ${sapCatalog.tipoArticulo} = 3
-          and ${sapCatalog.fixedAssetStatus} = 'pendiente'
+          and ${effectiveCatalogFixedAssetStatus()} = 'pendiente'
           and ${sapCatalog.temporaryItemCode} is not null
           and ${sapCatalog.isActive} = true
       ) as "fixedAssetsPending",
@@ -24375,6 +24550,41 @@ function buildArticleFieldSearchCondition(
   return ilike(sapCatalog[fieldName], `%${term}%`);
 }
 
+function effectiveCatalogFixedAssetStatus() {
+  // Earlier releases could accept the provisional code as definitive. Surface
+  // those units for correction only while their original order line is open.
+  const code = sql`upper(regexp_replace(trim(${sapCatalog.itemCode}), '[[:space:]]+', ' ', 'g'))`;
+  const earlierUnit = alias(sapCatalog, "earlier_asset_unit");
+  const earlierUnits = sql`(select count(*) from ${sapCatalog} as "earlier_asset_unit"
+    where ${earlierUnit.isActive} and ${earlierUnit.id} < ${sapCatalog.id}
+      and (${earlierUnit.fixedAssetSourcePurchaseOrderItemId} = ${purchaseOrderItems.id}
+        or ${earlierUnit.id} = ${purchaseOrderItems.fixedAssetArticleId}))`;
+  const receivedAsOrdinary = sql`(select coalesce(sum(${receiptItems.quantityReceived}), 0)
+    from ${receiptItems} join ${receipts} on ${receipts.id} = ${receiptItems.receiptId}
+    where ${receipts.sourceType} = 'purchase_order' and ${receipts.sourceId} = ${purchaseOrders.id}
+      and ${receipts.status} not in ('borrador', 'anulada')
+      and ${receiptItems.sourceItemId} = ${purchaseOrderItems.id} and not ${receiptItems.isFixedAsset})`;
+  return sql<string | null>`case
+    when ${sapCatalog.fixedAssetStatus} = 'resuelto'
+      and ${sapCatalog.isActive} and ${sapCatalog.tipoArticulo} = 3
+      and ${sapCatalog.temporaryItemCode} is not null
+      and (${code} = upper(regexp_replace(trim(${sapCatalog.temporaryItemCode}), '[[:space:]]+', ' ', 'g'))
+           or ${code} = 'ACTIVO FIJO TEMPORAL' or ${code} ~ '^OC-.+-[0-9]{4,}$')
+      and exists (
+        select 1 from ${purchaseOrderItems}
+        join ${purchaseOrders} on ${purchaseOrders.id} = ${purchaseOrderItems.purchaseOrderId}
+        where (${purchaseOrderItems.id} = ${sapCatalog.fixedAssetSourcePurchaseOrderItemId}
+               or (${sapCatalog.fixedAssetSourcePurchaseOrderItemId} is null
+                   and ${purchaseOrderItems.fixedAssetArticleId} = ${sapCatalog.id}))
+          and ${purchaseOrders.status} not in ('recibida', 'anulada')
+          and not ${purchaseOrderItems.receiptClosed}
+          and ${purchaseOrderItems.quantity} > coalesce(${purchaseOrderItems.receivedQuantity}, 0)
+          and (coalesce(${purchaseOrderItems.receivedQuantity}, 0) = 0
+            or ${earlierUnits} + ${receivedAsOrdinary} >= ${purchaseOrderItems.receivedQuantity})
+      ) then 'pendiente'
+    else ${sapCatalog.fixedAssetStatus} end`;
+}
+
 function buildArticleWhere(filters?: ArticleListFilters) {
   const conditions = [];
 
@@ -24421,7 +24631,7 @@ function buildArticleWhere(filters?: ArticleListFilters) {
   }
 
   if (filters?.fixedAssetStatus) {
-    conditions.push(eq(sapCatalog.fixedAssetStatus, filters.fixedAssetStatus));
+    conditions.push(eq(effectiveCatalogFixedAssetStatus(), filters.fixedAssetStatus));
   }
 
   if (filters?.projectId) {
@@ -24467,6 +24677,7 @@ export async function listArticles(filters?: ArticleListFilters) {
   const rows = await db
     .select({
       article: sapCatalog,
+      fixedAssetStatus: effectiveCatalogFixedAssetStatus(),
       financialGroupDescription: financialGroups.financialGroupDescription,
       projectCode: projects.code,
       projectName: projects.name,
@@ -24493,6 +24704,7 @@ export async function listArticles(filters?: ArticleListFilters) {
     .offset(offset);
   const items = rows.map(row => ({
     ...row.article,
+    fixedAssetStatus: row.fixedAssetStatus,
     fixedAssetExportDescription:
       row.article.tipoArticulo === 3
         ? getFixedAssetExportDescription(row.article)
@@ -24758,7 +24970,7 @@ export function buildTemporaryFixedAssetItemCode(params: {
 }) {
   const projectCode = normalizeTemporaryProjectCode(params.projectCode);
   const prefix = `OC-${projectCode}-`;
-  const sequencePattern = new RegExp(`^${escapeRegExp(prefix)}(\\d{4})$`, "i");
+  const sequencePattern = new RegExp(`^${escapeRegExp(prefix)}(\\d{4,})$`, "i");
   const maxSequence = params.existingCodes.reduce((max, value) => {
     const match = String(value ?? "").match(sequencePattern);
     if (!match) return max;
@@ -24773,20 +24985,23 @@ export function buildTemporaryFixedAssetItemCode(params: {
 async function generateTemporaryFixedAssetCodes(params: {
   projectId: number;
   count: number;
-  tx?: Awaited<ReturnType<typeof getDb>>;
+  tx: Pick<NonNullable<Awaited<ReturnType<typeof getDb>>>, "select" | "execute">;
 }) {
-  const database = params.tx ?? (await getDb());
-  if (!database) throw new Error("DB not available");
+  const database = params.tx;
   const countToGenerate = Math.max(Math.trunc(params.count), 0);
   if (countToGenerate === 0) return [];
 
-  const project = await getProjectById(params.projectId);
+  const [project] = await database
+    .select({ code: projects.code })
+    .from(projects)
+    .where(eq(projects.id, params.projectId));
   if (!project) {
     throw new Error("Proyecto no encontrado");
   }
 
   const projectCode = normalizeTemporaryProjectCode(project.code);
   const prefix = `OC-${projectCode}-`;
+  await lockSapItemSequenceGroup(database, prefix);
   const rows = await database
     .select({
       itemCode: sapCatalog.itemCode,
@@ -24838,11 +25053,23 @@ function getFixedAssetDetailFromArticle(article: {
   };
 }
 
+function hasDefinitiveFixedAssetCode(article: {
+  fixedAssetStatus: string | null;
+  itemCode: string;
+  temporaryItemCode: string | null;
+}) {
+  return (
+    article.fixedAssetStatus === "resuelto" &&
+    !isProvisionalFixedAssetCode(article.itemCode, article.temporaryItemCode)
+  );
+}
+
 async function assertFixedAssetPurchaseOrderUnlocked(
-  tx: any,
+  tx: Pick<NonNullable<Awaited<ReturnType<typeof getDb>>>, "select">,
   params: {
     purchaseOrderItemId?: number | null;
     fixedAssetArticleId?: number | null;
+    receiptTracking?: boolean;
   }
 ) {
   const itemCondition = params.purchaseOrderItemId
@@ -24855,8 +25082,21 @@ async function assertFixedAssetPurchaseOrderUnlocked(
 
   const linkedPurchaseOrders = await tx
     .select({
+      id: purchaseOrderItems.id,
+      purchaseOrderId: purchaseOrders.id,
+      projectId: purchaseOrders.projectId,
       status: purchaseOrders.status,
       approvalStatus: purchaseOrders.approvalStatus,
+      itemName: purchaseOrderItems.itemName,
+      unit: purchaseOrderItems.unit,
+      quantity: purchaseOrderItems.quantity,
+      receivedQuantity: purchaseOrderItems.receivedQuantity,
+      receiptClosed: purchaseOrderItems.receiptClosed,
+      fixedAssetArticleId: purchaseOrderItems.fixedAssetArticleId,
+      fixedAssetStatus: purchaseOrderItems.fixedAssetStatus,
+      originalSapItemCode: purchaseOrderItems.originalSapItemCode,
+      purchaseRequestItemId: purchaseOrderItems.purchaseRequestItemId,
+      materialRequestItemId: purchaseOrderItems.materialRequestItemId,
     })
     .from(purchaseOrderItems)
     .innerJoin(
@@ -24868,23 +25108,94 @@ async function assertFixedAssetPurchaseOrderUnlocked(
 
   if (
     linkedPurchaseOrders.some(
-      (purchaseOrder: { status: string; approvalStatus: string | null }) =>
-        purchaseOrder.approvalStatus === "pendiente" ||
-        purchaseOrder.approvalStatus === "aprobada" ||
-        purchaseOrder.approvalStatus === "rechazada" ||
+      line =>
+        (params.receiptTracking &&
+          (line.receiptClosed || Number(line.receivedQuantity) >= Number(line.quantity))) ||
+        line.approvalStatus === "pendiente" ||
+        (line.approvalStatus === "aprobada" &&
+          !(params.receiptTracking && isIssuedFixedAssetOrder(line))) ||
+        line.approvalStatus === "rechazada" ||
         [
           "pendiente_aprobacion",
           "aprobada",
           "rechazada",
           "recibida",
           "anulada",
-        ].includes(purchaseOrder.status)
+        ].includes(line.status)
     )
   ) {
     throw new Error(
       "La OC no permite modificar activos fijos en su estado actual"
     );
   }
+  return linkedPurchaseOrders[0];
+}
+
+async function isSourcePlaceholderCode(
+  tx: Pick<NonNullable<Awaited<ReturnType<typeof getDb>>>, "select">,
+  line: NonNullable<Awaited<ReturnType<typeof assertFixedAssetPurchaseOrderUnlocked>>>,
+  code: string
+) {
+  const matches = (value: string | null) =>
+    value?.trim().toUpperCase() === code.trim().toUpperCase();
+  if (
+    matches(line.originalSapItemCode) &&
+    isTemporaryFixedAssetPurchaseLine({ itemName: line.itemName })
+  ) return true;
+  if (!line.materialRequestItemId && !line.purchaseRequestItemId) return false;
+
+  const [source] = await tx
+    .select({
+      scName: purchaseRequestItems.itemName,
+      scOriginalCode: purchaseRequestItems.originalSapItemCode,
+      scCurrentCode: purchaseRequestItems.currentSapItemCode,
+      reqCode: requestItems.sapItemCode,
+      reqDescription: requestItems.sapItemDescription,
+    })
+    .from(purchaseOrderItems)
+    .leftJoin(purchaseRequestItems, eq(purchaseOrderItems.purchaseRequestItemId, purchaseRequestItems.id))
+    .leftJoin(
+      requestItems,
+      eq(requestItems.id, sql`coalesce(${purchaseOrderItems.materialRequestItemId}, ${purchaseRequestItems.materialRequestItemId})`)
+    )
+    .where(eq(purchaseOrderItems.id, line.id));
+  if (!source) return false;
+  // The original SKU may have disappeared from the catalogue. Only reject it when
+  // the requisition or SC actually labelled that SKU as a temporary asset.
+  return (
+    (matches(source.reqCode) &&
+      isTemporaryFixedAssetPurchaseLine({ sourceDescription: source.reqDescription })) ||
+    ((matches(source.scOriginalCode) || matches(source.scCurrentCode)) &&
+      isTemporaryFixedAssetPurchaseLine({ itemName: source.scName }))
+  );
+}
+
+async function getFixedAssetLineUnitCounts(
+  tx: Pick<NonNullable<Awaited<ReturnType<typeof getDb>>>, "select">,
+  line: { id: number; purchaseOrderId: number; quantity: string; receivedQuantity: string | null }
+) {
+  const receivedQuantity = Number(line.receivedQuantity);
+  if (!receivedQuantity) return { required: Number(line.quantity), received: 0 };
+  const previous = await getPreviouslyReceivedNonAssetQuantities(tx, line.purchaseOrderId, [line.id]);
+  const ordinary = Math.min(previous.get(line.id) ?? 0, receivedQuantity);
+  return { required: Number(line.quantity) - ordinary, received: receivedQuantity - ordinary };
+}
+
+function listFixedAssetLineArticles(
+  tx: Pick<NonNullable<Awaited<ReturnType<typeof getDb>>>, "select">,
+  line: { id: number; fixedAssetArticleId: number | null }
+) {
+  return tx
+    .select()
+    .from(sapCatalog)
+    .where(and(
+      or(
+        eq(sapCatalog.fixedAssetSourcePurchaseOrderItemId, line.id),
+        line.fixedAssetArticleId ? eq(sapCatalog.id, line.fixedAssetArticleId) : undefined
+      ),
+      eq(sapCatalog.isActive, true)
+    ))
+    .orderBy(asc(sapCatalog.id));
 }
 
 export async function savePurchaseOrderFixedAssetDraftLine(params: {
@@ -24899,36 +25210,22 @@ export async function savePurchaseOrderFixedAssetDraftLine(params: {
   if (!db) throw new Error("DB not available");
 
   return db.transaction(async tx => {
-    const [itemDetail] = await tx
-      .select({
-        item: purchaseOrderItems,
-        purchaseOrder: purchaseOrders,
-        project: projects,
-      })
-      .from(purchaseOrderItems)
-      .innerJoin(
-        purchaseOrders,
-        eq(purchaseOrderItems.purchaseOrderId, purchaseOrders.id)
-      )
-      .leftJoin(projects, eq(purchaseOrders.projectId, projects.id))
-      .where(eq(purchaseOrderItems.id, params.purchaseOrderItemId))
-      .limit(1);
-
-    if (!itemDetail) {
+    const line = await assertFixedAssetPurchaseOrderUnlocked(tx, {
+      purchaseOrderItemId: params.purchaseOrderItemId,
+      receiptTracking: true,
+    });
+    if (!line) {
       throw new Error("Línea de OC no encontrada");
     }
+    const { required: requiredUnits, received } = await getFixedAssetLineUnitCounts(tx, line);
+    if (!Number.isSafeInteger(requiredUnits) || requiredUnits <= 0 || params.assetDetails.length !== requiredUnits) {
+      throw new Error(`Complete una ficha por cada unidad del activo fijo (cantidad: ${requiredUnits})`);
+    }
 
-    await assertFixedAssetPurchaseOrderUnlocked(tx, {
-      purchaseOrderItemId: itemDetail.item.id,
-    });
-
-    const normalizedDetails = normalizeFixedAssetDetails(
+    const normalizedDetails: FixedAssetDetail[] = normalizeFixedAssetDetails(
       params.assetDetails,
       params.assetDetails.length
     );
-    if (normalizedDetails.length === 0) {
-      throw new Error("Registre al menos una unidad del activo fijo");
-    }
     const missingIndex = normalizedDetails.findIndex(
       detail => !detail.serialNumber.trim() || !detail.condition
     );
@@ -24938,44 +25235,23 @@ export async function savePurchaseOrderFixedAssetDraftLine(params: {
       );
     }
 
-    const sourceArticles = await tx
-      .select()
-      .from(sapCatalog)
-      .where(
-        eq(sapCatalog.fixedAssetSourcePurchaseOrderItemId, itemDetail.item.id)
-      )
-      .orderBy(asc(sapCatalog.itemCode));
-    const existingArticles = [...sourceArticles];
-    if (
-      itemDetail.item.fixedAssetArticleId &&
-      !existingArticles.some(
-        article => article.id === itemDetail.item.fixedAssetArticleId
-      )
-    ) {
-      const [legacyArticle] = await tx
-        .select()
-        .from(sapCatalog)
-        .where(eq(sapCatalog.id, itemDetail.item.fixedAssetArticleId))
-        .limit(1);
-      if (legacyArticle) {
-        existingArticles.unshift(legacyArticle);
-      }
+    const existingArticles = await listFixedAssetLineArticles(tx, line);
+    if (existingArticles.length < received) {
+      throw new Error("No se encontraron las fichas de todas las unidades ya recibidas");
     }
-
     if (
-      existingArticles.some(
-        article => article.fixedAssetStatus === "resuelto"
-      ) ||
-      (existingArticles.length === 0 &&
-        itemDetail.item.fixedAssetStatus === "resuelto")
+      (existingArticles.length >= requiredUnits &&
+        existingArticles.slice(received).every(hasDefinitiveFixedAssetCode)) ||
+      existingArticles.slice(requiredUnits).some(hasDefinitiveFixedAssetCode) ||
+      (existingArticles.length === 0 && line.fixedAssetStatus === "resuelto")
     ) {
       throw new Error("El activo fijo ya fue resuelto por Contabilidad");
     }
 
     const newTemporaryCodes = await generateTemporaryFixedAssetCodes({
-      projectId: itemDetail.purchaseOrder.projectId,
+      projectId: line.projectId,
       count: Math.max(normalizedDetails.length - existingArticles.length, 0),
-      tx: tx as any,
+      tx,
     });
     let newTemporaryCodeIndex = 0;
     const articles = [];
@@ -24984,6 +25260,12 @@ export async function savePurchaseOrderFixedAssetDraftLine(params: {
     for (let index = 0; index < normalizedDetails.length; index += 1) {
       const detail = normalizedDetails[index];
       const existingArticle = existingArticles[index];
+      if (existingArticle && (index < received || hasDefinitiveFixedAssetCode(existingArticle))) {
+        // A draft can complete missing siblings, but an already identified unit is immutable.
+        normalizedDetails[index] = getFixedAssetDetailFromArticle(existingArticle);
+        articles.push(existingArticle);
+        continue;
+      }
       const temporaryCode =
         existingArticle?.temporaryItemCode ??
         existingArticle?.itemCode ??
@@ -24996,14 +25278,14 @@ export async function savePurchaseOrderFixedAssetDraftLine(params: {
       const articleValues = {
         itemCode: temporaryCode,
         temporaryItemCode: temporaryCode,
-        description: normalizeArticleDescription(itemDetail.item.itemName),
+        description: normalizeArticleDescription(line.itemName),
         itemGroup: "Activo fijo temporal",
-        unit: normalizeUnitValue(itemDetail.item.unit),
+        unit: normalizeUnitValue(line.unit),
         tipoArticulo: 3 as const,
-        projectId: itemDetail.purchaseOrder.projectId,
+        projectId: line.projectId,
         fixedAssetStatus: "pendiente",
-        fixedAssetSourcePurchaseOrderId: itemDetail.purchaseOrder.id,
-        fixedAssetSourcePurchaseOrderItemId: itemDetail.item.id,
+        fixedAssetSourcePurchaseOrderId: line.purchaseOrderId,
+        fixedAssetSourcePurchaseOrderItemId: line.id,
         fixedAssetSerialNumber: detail.serialNumber,
         fixedAssetCondition: detail.condition,
         fixedAssetColor: detail.color || null,
@@ -25076,7 +25358,7 @@ export async function savePurchaseOrderFixedAssetDraftLine(params: {
         currentSapItemCode: primaryArticle.itemCode,
         updatedAt: now,
       })
-      .where(eq(purchaseOrderItems.id, itemDetail.item.id))
+      .where(eq(purchaseOrderItems.id, line.id))
       .returning();
 
     return { article: primaryArticle, articles, item: updatedItem };
@@ -25107,15 +25389,30 @@ export async function resolveFixedAssetArticleCode(params: {
     if (article.tipoArticulo !== 3 || !article.temporaryItemCode) {
       throw new Error("El artículo no es un activo fijo temporal");
     }
-    if (article.fixedAssetStatus !== "pendiente") {
-      throw new Error("Este activo fijo ya fue resuelto");
+    if (isProvisionalFixedAssetCode(nextItemCode, article.temporaryItemCode)) {
+      throw new Error("Ingrese el código SAP definitivo del activo fijo. El código temporal no es válido.");
     }
 
-    await assertFixedAssetPurchaseOrderUnlocked(tx, {
+    const line = await assertFixedAssetPurchaseOrderUnlocked(tx, {
       purchaseOrderItemId: article.fixedAssetSourcePurchaseOrderItemId,
       fixedAssetArticleId: article.id,
+      receiptTracking: true,
     });
+    if (line && await isSourcePlaceholderCode(tx, line, nextItemCode)) {
+      throw new Error("Ingrese el código SAP definitivo de la unidad. Ese código corresponde al artículo temporal de la requisición.");
+    }
+    const incorrectPreviousResolution = line && article.fixedAssetStatus === "resuelto" &&
+      isProvisionalFixedAssetCode(article.itemCode, article.temporaryItemCode);
+    if (!article.isActive || (article.fixedAssetStatus !== "pendiente" && !incorrectPreviousResolution)) {
+      throw new Error("Este activo fijo ya no está pendiente de código");
+    }
 
+    const siblings = line ? await listFixedAssetLineArticles(tx, line) : [];
+    const counts = line ? await getFixedAssetLineUnitCounts(tx, line) : null;
+    if (counts && siblings.findIndex(sibling => sibling.id === article.id) < counts.received) {
+      throw new Error("Ya se recibió esta unidad del activo fijo");
+    }
+    await lockSapItemSequenceGroup(tx, `fixed-asset-code:${nextItemCode}`);
     const [duplicate] = await tx
       .select({ id: sapCatalog.id })
       .from(sapCatalog)
@@ -25140,54 +25437,29 @@ export async function resolveFixedAssetArticleCode(params: {
           ? { updatedById: params.updatedById }
           : {}),
       })
-      .where(eq(sapCatalog.id, article.id))
+      .where(and(
+        eq(sapCatalog.id, article.id),
+        eq(sapCatalog.fixedAssetStatus, article.fixedAssetStatus!),
+        eq(sapCatalog.itemCode, article.itemCode),
+        eq(sapCatalog.isActive, true)
+      ))
       .returning();
+    if (!updatedArticle) throw new Error("El activo fijo ya no está pendiente de código");
 
-    if (article.fixedAssetSourcePurchaseOrderItemId) {
-      const [sourceItem] = await tx
-        .select({
-          fixedAssetArticleId: purchaseOrderItems.fixedAssetArticleId,
-        })
-        .from(purchaseOrderItems)
-        .where(
-          eq(purchaseOrderItems.id, article.fixedAssetSourcePurchaseOrderItemId)
-        )
-        .limit(1);
-      const [pendingSibling] = await tx
-        .select({ id: sapCatalog.id })
-        .from(sapCatalog)
-        .where(
-          and(
-            eq(
-              sapCatalog.fixedAssetSourcePurchaseOrderItemId,
-              article.fixedAssetSourcePurchaseOrderItemId
-            ),
-            eq(sapCatalog.fixedAssetStatus, "pendiente"),
-            eq(sapCatalog.isActive, true)
-          )
-        )
-        .limit(1);
+    if (line && counts) {
+      const complete = siblings.length >= counts.required && siblings.every((sibling, index) =>
+        index < counts.received || sibling.id === article.id || hasDefinitiveFixedAssetCode(sibling)
+      );
       await tx
         .update(purchaseOrderItems)
         .set({
-          ...(sourceItem?.fixedAssetArticleId === article.id
+          ...(line.fixedAssetArticleId === article.id
             ? { currentSapItemCode: nextItemCode }
             : {}),
-          fixedAssetStatus: pendingSibling ? "pendiente" : "resuelto",
+          fixedAssetStatus: complete ? "resuelto" : "pendiente",
           updatedAt: new Date(),
         })
-        .where(
-          eq(purchaseOrderItems.id, article.fixedAssetSourcePurchaseOrderItemId)
-        );
-    } else {
-      await tx
-        .update(purchaseOrderItems)
-        .set({
-          currentSapItemCode: nextItemCode,
-          fixedAssetStatus: "resuelto",
-          updatedAt: new Date(),
-        })
-        .where(eq(purchaseOrderItems.fixedAssetArticleId, article.id));
+        .where(eq(purchaseOrderItems.id, line.id));
     }
 
     return updatedArticle;
@@ -25276,7 +25548,7 @@ export async function updateFixedAssetArticleDetails(params: {
             eq(sapCatalog.isActive, true)
           )
         )
-        .orderBy(asc(sapCatalog.itemCode));
+        .orderBy(asc(sapCatalog.id));
       await tx
         .update(purchaseOrderItems)
         .set({

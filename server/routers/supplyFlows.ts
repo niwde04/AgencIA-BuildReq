@@ -10,6 +10,7 @@ import {
   isSuperintendentFamilyRole,
 } from "@shared/buildreq-roles";
 import { isPurchaseRequestConversionReady } from "@shared/procurement-approvals";
+import { isTemporaryFixedAssetSapArticle } from "@shared/material-requests";
 
 function canManageSupply(user: { role: string; buildreqRole?: string | null }) {
   if (isProcurementApproverRole(user.buildreqRole)) return false;
@@ -831,8 +832,15 @@ export const supplyFlowsRouter = router({
           earliestNeededBy,
           entry.neededBy
         );
-        const aggregationKey = entry.item.sapItemCode?.trim()
-          ? `project:${entry.projectId}:sap:${entry.item.sapItemCode.trim()}`
+        // ACTIVO FIJO TEMPORAL es un código comodín que comparten artículos
+        // distintos: cada línea de requisición conserva su propia línea.
+        const mergeableSapItemCode = isTemporaryFixedAssetSapArticle(
+          entry.item
+        )
+          ? ""
+          : (entry.item.sapItemCode?.trim() ?? "");
+        const aggregationKey = mergeableSapItemCode
+          ? `project:${entry.projectId}:sap:${mergeableSapItemCode}`
           : `project:${entry.projectId}:item:${entry.processedItemId}`;
         const targetKey =
           entry.item.targetType === "subproyecto"

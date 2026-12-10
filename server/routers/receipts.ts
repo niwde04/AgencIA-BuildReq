@@ -1,5 +1,6 @@
 import { TRPCError } from "@trpc/server";
 import { getContractBillingDecision } from "@shared/purchase-order-billing";
+import { decimalToMinorUnits } from "@shared/money";
 import {
   getInternalRelocationDestinationError,
   getTransferMovementKind,
@@ -131,7 +132,8 @@ function canReadReceipts(user: { role: string; buildreqRole?: string | null }) {
 }
 
 function getFixedAssetResolutionProgress(item: any) {
-  if (item?.isFixedAsset !== true) {
+  if (item?.isFixedAsset !== true || item.receiptClosed ||
+      (item.quantity != null && Number(item.receivedQuantity ?? 0) >= Number(item.quantity))) {
     return { expected: 0, resolved: 0, pending: 0 };
   }
 
@@ -141,7 +143,7 @@ function getFixedAssetResolutionProgress(item: any) {
   const assetDetails = Array.isArray(item.assetDetails)
     ? item.assetDetails
     : [];
-  const quantity = Number(item.quantity ?? 0);
+  const quantity = Number(item.fixedAssetRequiredQuantity ?? item.quantity ?? 0);
   const expected = Math.max(
     fixedAssetArticles.length,
     assetDetails.length,
@@ -684,6 +686,33 @@ function preparePurchaseOrderReceiptItemFinancialData(params: {
   }
 }
 
+function getFixedAssetUnitAmounts(
+  amounts: ReturnType<typeof preparePurchaseOrderReceiptItemFinancialData>,
+  quantity: number,
+  index: number
+) {
+  if (quantity === 1) return amounts;
+  // Preserve the original financial snapshot at the receipt's four-decimal precision.
+  const share = (value: number | string) => {
+    const units = decimalToMinorUnits(value, 4);
+    return Math.floor(units / quantity) + (index < units % quantity ? 1 : 0);
+  };
+  const subtotal = share(amounts.subtotal);
+  let taxAmount = 0;
+  const taxBreakdown = amounts.taxBreakdown.map(tax => {
+    const amount = share(tax.amount);
+    taxAmount += amount;
+    return { ...tax, baseAmount: subtotal / 10_000, amount: amount / 10_000 };
+  });
+  return {
+    ...amounts,
+    taxBreakdown,
+    subtotal: (subtotal / 10_000).toFixed(4),
+    taxAmount: (taxAmount / 10_000).toFixed(4),
+    total: ((subtotal + taxAmount) / 10_000).toFixed(4),
+  };
+}
+
 function normalizeReceiptOtherCharges(
   otherCharges: Array<z.infer<typeof receiptOtherChargeSchema>> | undefined
 ) {
@@ -1223,6 +1252,7 @@ export const receiptsRouter = router({
         });
       }
       let purchaseOrderItemsByIdForPayload = new Map<number, any>();
+      const fixedAssetOffsetByInput = new Map<number, number>();
       let currencySnapshot: {
         currency: PurchaseCurrency;
         exchangeRate: string | null;
@@ -1283,6 +1313,14 @@ export const receiptsRouter = router({
           (item: any) => getFixedAssetResolutionProgress(item).pending > 0
         );
         if (unresolvedFixedAsset) {
+          if (unresolvedFixedAsset.requiresFixedAssetRegistration &&
+              !unresolvedFixedAsset.fixedAssetArticleId &&
+              !unresolvedFixedAsset.fixedAssetArticles?.length) {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: `Guarde la ficha de activo fijo de ${unresolvedFixedAsset.itemName} con serie y condición por unidad antes de registrar la recepción`,
+            });
+          }
           const progress =
             getFixedAssetResolutionProgress(unresolvedFixedAsset);
           throw new TRPCError({
@@ -1291,6 +1329,7 @@ export const receiptsRouter = router({
           });
         }
         let hasPositiveReceipt = false;
+        const nextAssetOffsetByLine = new Map<number, number>();
 
         for (
           let itemIndex = 0;
@@ -1378,6 +1417,13 @@ export const receiptsRouter = router({
           }
 
           if (sourceItem?.isFixedAsset === true) {
+            if (requestedQuantity > 0 && item.expectedReceivedQuantity !== undefined &&
+                Number(item.expectedReceivedQuantity) !== Number(sourceItem.receivedQuantity ?? 0)) {
+              throw new TRPCError({
+                code: "CONFLICT",
+                message: `La cantidad recibida de ${sourceItem.itemName} cambió. Actualice la orden antes de registrar la recepción.`,
+              });
+            }
             if (
               !Number.isFinite(requestedQuantity) ||
               requestedQuantity <= 0 ||
@@ -1388,12 +1434,16 @@ export const receiptsRouter = router({
                 message: `La recepción del activo fijo ${sourceItem.itemName} debe ser una cantidad entera mayor que cero`,
               });
             }
-            const sourceAssetDetails = normalizeFixedAssetDetails(
-              sourceItem.assetDetails,
-              requestedQuantity
-            );
+            const unitOffset = nextAssetOffsetByLine.get(sourceItem.id)
+              ?? Number(sourceItem.fixedAssetReceivedQuantity ?? sourceItem.receivedQuantity ?? 0);
+            fixedAssetOffsetByInput.set(itemIndex, unitOffset);
+            nextAssetOffsetByLine.set(sourceItem.id, unitOffset + requestedQuantity);
+            const sourceAssetDetails = sourceItem.fixedAssetArticles?.length
+              ? sourceItem.fixedAssetArticles.slice(unitOffset, unitOffset + requestedQuantity)
+                  .map(getFixedAssetDetailFromArticle)
+              : normalizeFixedAssetDetails(sourceItem.assetDetails, requestedQuantity);
             const missingIndex = sourceAssetDetails.findIndex(
-              detail => !detail.serialNumber.trim() || !detail.condition
+              (detail: ReturnType<typeof getFixedAssetDetailFromArticle>) => !detail.serialNumber.trim() || !detail.condition
             );
             if (
               sourceAssetDetails.length !== requestedQuantity ||
@@ -1711,7 +1761,7 @@ export const receiptsRouter = router({
                   taxes: activeSalesTaxes,
                   pricesIncludeTax,
                 })
-              : {};
+              : undefined;
           const isFixedAsset = item.isFixedAsset === true;
           const quantityReceived = Number(item.quantityReceived);
           const sourceIsFixedAsset = sourceItem?.isFixedAsset === true;
@@ -1736,6 +1786,9 @@ export const receiptsRouter = router({
 
           const baseReceiptItem = {
             sourceItemId: item.sourceItemId ?? null,
+            ...(sourceIsFixedAsset && quantityReceived > 0 && {
+              expectedReceivedQuantity: String(sourceItem.receivedQuantity ?? "0"),
+            }),
             ...(input.sourceType === "purchase_order" && !sourceIsFixedAsset
               ? buildReceiptArticleSnapshot({ item, sourceItem })
               : {
@@ -1795,20 +1848,19 @@ export const receiptsRouter = router({
 
           if (
             input.sourceType === "purchase_order" &&
+            financialData &&
             sourceIsFixedAsset &&
             Number.isFinite(quantityReceived) &&
             Number.isInteger(quantityReceived) &&
-            quantityReceived > 1
+            quantityReceived > 0 &&
+            (sourceItem.fixedAssetArticles?.length > 0 || quantityReceived > 1)
           ) {
             const fixedAssetArticles = Array.isArray(
               sourceItem.fixedAssetArticles
             )
               ? sourceItem.fixedAssetArticles
               : [];
-            const alreadyReceived = Math.max(
-              Math.trunc(Number(sourceItem.receivedQuantity ?? 0)),
-              0
-            );
+            const alreadyReceived = fixedAssetOffsetByInput.get(index) ?? 0;
             const articlesToReceive = fixedAssetArticles.slice(
               alreadyReceived,
               alreadyReceived + quantityReceived
@@ -1822,18 +1874,6 @@ export const receiptsRouter = router({
 
             return articlesToReceive.map(
               (article: any, articleIndex: number) => {
-                const unitInput = {
-                  ...item,
-                  quantityExpected: "1.00",
-                  quantityReceived: "1",
-                };
-                const unitFinancialData =
-                  preparePurchaseOrderReceiptItemFinancialData({
-                    item: unitInput,
-                    sourceItem,
-                    taxes: activeSalesTaxes,
-                    pricesIncludeTax,
-                  });
                 const articleCode = String(article.itemCode ?? "").trim();
                 const temporaryCode = String(
                   article.temporaryItemCode ?? ""
@@ -1846,7 +1886,7 @@ export const receiptsRouter = router({
                   itemName: article.description || item.itemName,
                   quantityExpected: "1.00",
                   quantityReceived: "1",
-                  ...unitFinancialData,
+                  ...getFixedAssetUnitAmounts(financialData, quantityReceived, articleIndex),
                   targetType: "activo_fijo" as const,
                   subProjectId: null,
                   fixedAssetSapItemCode: articleCode || temporaryCode,
