@@ -5,6 +5,7 @@ import { listPurchaseRequestsPage } from "../paginatedLists";
 import {
   procurementProcedure as protectedProcedure,
   router,
+  transactionalProcurementProcedure,
 } from "../_core/trpc";
 import { applyProjectScope, canAccessProject } from "../projectAccess";
 import {
@@ -1227,7 +1228,7 @@ export const purchaseRequestsRouter = router({
       }
     }),
 
-  reject: protectedProcedure
+  reject: transactionalProcurementProcedure
     .input(z.object({ id: z.number(), reason: z.string().min(5) }))
     .mutation(async ({ ctx, input }) => {
       const detail = await db.getPurchaseRequestById(input.id);
@@ -1261,8 +1262,20 @@ export const purchaseRequestsRouter = router({
               : "No se pudo anular la solicitud de compra",
         });
       }
+      const releaseItemIds: Array<number | null | undefined> = (
+        detail.items ?? []
+      ).map((item: any) => item.materialRequestItemId);
+      if (detail.purchaseRequest.purchaseType === "compra_directa") {
+        // Una línea de compra directa puede reunir varias líneas de requisición
+        // y queda vinculada solo a la primera; las demás se encuentran por el
+        // flujo que apunta a esta SC.
+        const flowItems = await db.listDirectPurchaseFlowItemsByOrder({
+          purchaseOrderNumber: detail.purchaseRequest.requestNumber,
+        });
+        releaseItemIds.push(...flowItems.map(entry => entry.item.id));
+      }
       await releasePurchaseRequestFlowItems(
-        (detail.items ?? []).map((item: any) => item.materialRequestItemId),
+        Array.from(new Set(releaseItemIds)),
         ctx.user.id,
         `Flujo cancelado por anular la solicitud ${detail.purchaseRequest.requestNumber}`
       );

@@ -15,7 +15,8 @@ import {
   PURCHASE_ORDER_CONTRACT_FREQUENCIES,
   type PurchaseCurrency,
 } from "@shared/purchase-orders";
-import { ASSET_CONDITION_VALUES } from "@shared/fixed-assets";
+import { ASSET_CONDITION_VALUES, isIssuedFixedAssetOrder } from "@shared/fixed-assets";
+import { isTemporaryFixedAssetSapArticle } from "@shared/material-requests";
 import {
   applyProjectScope,
   canAccessProject,
@@ -582,7 +583,8 @@ async function notifyProjectProcurementApprovers(params: {
 async function releaseDirectPurchaseRequestItems(
   materialRequestItemIds: Array<number | null | undefined>,
   userId: number,
-  note: string
+  note: string,
+  matchedFlowIds?: Set<number>
 ) {
   const affectedRequestIds = new Set<number>();
 
@@ -592,16 +594,19 @@ async function releaseDirectPurchaseRequestItems(
     const requestItem = await db.getRequestItemById(materialRequestItemId);
     if (!requestItem || requestItem.assignedFlow !== "compra_directa") continue;
 
-    affectedRequestIds.add(requestItem.requestId);
-    await db.updateRequestItem(requestItem.id, {
-      assignedFlow: null,
-      status: "pendiente",
-    });
-
     const activeFlow = await db.getActiveSupplyFlowForRequestItem({
       requestId: requestItem.requestId,
       requestItemId: requestItem.id,
       flowType: "compra_directa",
+    });
+    if (matchedFlowIds && (!activeFlow || !matchedFlowIds.has(activeFlow.id))) {
+      continue;
+    }
+
+    affectedRequestIds.add(requestItem.requestId);
+    await db.updateRequestItem(requestItem.id, {
+      assignedFlow: null,
+      status: "pendiente",
     });
 
     if (activeFlow) {
@@ -638,17 +643,53 @@ async function releaseDirectPurchaseOrderItems(params: {
   userId: number;
   note: string;
   sapItemCode?: string | null;
+  requestItemIds?: number[];
 }) {
   const flowItems = await db.listDirectPurchaseFlowItemsByOrder({
     purchaseOrderNumber: params.purchaseOrderNumber,
     sapItemCode: params.sapItemCode,
+    requestItemIds: params.requestItemIds,
   });
 
   await releaseDirectPurchaseRequestItems(
     flowItems.map(entry => entry.item.id),
     params.userId,
-    params.note
+    params.note,
+    new Set(flowItems.map(entry => entry.flow.id))
   );
+}
+
+type PurchaseOrderLineFlowFilter = Pick<
+  Parameters<typeof db.listDirectPurchaseFlowItemsByOrder>[0],
+  "sapItemCode" | "requestItemIds"
+>;
+
+async function getDeletedAssetFlowFilter(
+  purchaseOrderId: number,
+  remainingItemCount: number,
+  sourceItemId: number | null,
+  sourceSapCode: string | null
+): Promise<PurchaseOrderLineFlowFilter | null> {
+  const remainingLines = remainingItemCount
+    ? await db.listPurchaseOrderLineSources(purchaseOrderId)
+    : [];
+  if (
+    sourceItemId != null &&
+    remainingLines.some(line => line.materialRequestItemId === sourceItemId)
+  ) {
+    return null;
+  }
+  // A legacy line could consolidate multiple requisitions with the same SAP code.
+  // Release those flows together only when this order has no other line for that code.
+  const otherLineUsesCode = remainingLines.some(
+    line =>
+      normalizeItemText(line.originalSapItemCode || line.currentSapItemCode) ===
+      normalizeItemText(sourceSapCode)
+  );
+  if (sourceSapCode && !otherLineUsesCode) {
+    return { sapItemCode: sourceSapCode };
+  }
+  return sourceItemId == null ? null : { requestItemIds: [sourceItemId] };
 }
 
 export const purchaseOrdersRouter = router({
@@ -2196,7 +2237,15 @@ export const purchaseOrdersRouter = router({
         });
       }
       assertProjectScopedAccess(ctx.user, itemDetail.purchaseOrder.projectId);
-      assertPurchaseOrderApprovalUnlocked(itemDetail.purchaseOrder);
+      if (isIssuedFixedAssetOrder(itemDetail.purchaseOrder)) {
+        if (!itemDetail.item.isFixedAsset && !itemDetail.item.fixedAssetArticleId) {
+          const detail = await db.getPurchaseOrderById(itemDetail.purchaseOrder.id);
+          const source = detail?.items.find(item => item.id === input.purchaseOrderItemId);
+          if (!source?.isFixedAsset) assertPurchaseOrderApprovalUnlocked(itemDetail.purchaseOrder);
+        }
+      } else {
+        assertPurchaseOrderApprovalUnlocked(itemDetail.purchaseOrder);
+      }
       assertPurchaseOrderMutable(itemDetail.purchaseOrder);
 
       try {
@@ -2495,7 +2544,7 @@ export const purchaseOrdersRouter = router({
       };
     }),
 
-  deleteItem: protectedProcedure
+  deleteItem: transactionalProcurementProcedure
     .input(z.object({ purchaseOrderItemId: z.number() }))
     .mutation(async ({ ctx, input }) => {
       if (!canAccessPurchaseOrders(ctx.user)) {
@@ -2527,13 +2576,15 @@ export const purchaseOrdersRouter = router({
         });
       }
 
-      const itemCount = await db.countPurchaseOrderItems(
-        itemDetail.item.purchaseOrderId
-      );
       await db.deletePurchaseOrderItem(input.purchaseOrderItemId, {
         requireDraft: true,
       });
+      const remainingItemCount = await db.countPurchaseOrderItems(
+        itemDetail.item.purchaseOrderId
+      );
 
+      let sourceItemId = itemDetail.item.materialRequestItemId;
+      let stillConverted = false;
       if (itemDetail.item.purchaseRequestItemId) {
         const purchaseRequestItem =
           await db.adjustPurchaseRequestItemConvertedQuantity(
@@ -2543,6 +2594,8 @@ export const purchaseOrdersRouter = router({
         await db.syncPurchaseRequestConversionStatus(
           purchaseRequestItem.purchaseRequestId
         );
+        sourceItemId ??= purchaseRequestItem.materialRequestItemId;
+        stillConverted = Number(purchaseRequestItem.convertedQuantity) > 0;
       }
 
       const lineSapCode =
@@ -2550,22 +2603,67 @@ export const purchaseOrdersRouter = router({
         itemDetail.item.originalSapItemCode ??
         null;
 
-      if (itemDetail.purchaseOrder.classification === "cd" && lineSapCode) {
-        await releaseDirectPurchaseOrderItems({
-          purchaseOrderNumber: itemDetail.purchaseOrder.orderNumber,
-          userId: ctx.user.id,
-          note: "Flujo cancelado por eliminar la linea de la orden de compra",
-          sapItemCode: lineSapCode,
+      const sourceSapCode = itemDetail.item.originalSapItemCode || lineSapCode;
+      const isTemporaryAsset =
+        isTemporaryFixedAssetSapArticle({
+          sapItemCode: sourceSapCode,
+          sapItemDescription: itemDetail.item.itemName,
+        }) || isTemporaryFixedAssetSapArticle({ sapItemCode: lineSapCode });
+      const note = "Flujo cancelado por eliminar la linea de la orden de compra";
+
+      const { orderNumber, classification } = itemDetail.purchaseOrder;
+      if (
+        isTemporaryAsset &&
+        stillConverted &&
+        sourceItemId != null &&
+        itemDetail.item.purchaseRequestItemId
+      ) {
+        const linkedFlows = await db.listDirectPurchaseFlowItemsByOrder({
+          purchaseOrderNumber: orderNumber,
+          requestItemIds: [sourceItemId],
         });
+        if (linkedFlows.length) {
+          const surviving = await db.findOrderForConvertedRequestItem(
+            itemDetail.item.purchaseRequestItemId,
+            itemDetail.item.purchaseOrderId
+          );
+          if (!surviving) {
+            throw new TRPCError({
+              code: "CONFLICT",
+              message:
+                "La solicitud indica cantidades convertidas que no se pudieron vincular a una orden vigente.",
+            });
+          }
+          if (surviving.orderNumber !== orderNumber) {
+            for (const { flow } of linkedFlows) {
+              await db.updateSupplyFlowRecord(flow.id, {
+                purchaseOrderNumber: surviving.orderNumber,
+              });
+            }
+          }
+        }
+      } else if (isTemporaryAsset || (classification === "cd" && lineSapCode)) {
+        const filter = isTemporaryAsset
+          ? await getDeletedAssetFlowFilter(
+              itemDetail.item.purchaseOrderId,
+              remainingItemCount,
+              sourceItemId,
+              sourceSapCode
+            )
+          : { sapItemCode: lineSapCode };
+        if (filter) {
+          await releaseDirectPurchaseOrderItems({
+            purchaseOrderNumber: orderNumber,
+            userId: ctx.user.id,
+            note,
+            ...filter,
+          });
+        }
       } else {
-        await releaseDirectPurchaseRequestItems(
-          [itemDetail.item.materialRequestItemId],
-          ctx.user.id,
-          "Flujo cancelado por eliminar la linea de la orden de compra"
-        );
+        await releaseDirectPurchaseRequestItems([sourceItemId], ctx.user.id, note);
       }
 
-      if (itemCount <= 1) {
+      if (remainingItemCount === 0) {
         await db.updatePurchaseOrder(
           itemDetail.item.purchaseOrderId,
           {
@@ -2578,7 +2676,7 @@ export const purchaseOrdersRouter = router({
         );
       }
 
-      return { success: true, orderCancelled: itemCount <= 1 };
+      return { success: true, orderCancelled: remainingItemCount === 0 };
     }),
 
   cancelOrder: protectedProcedure

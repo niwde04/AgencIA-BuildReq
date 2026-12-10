@@ -72,6 +72,7 @@ import { buildDatedExcelFileName, downloadExcel } from "@/lib/excel-export";
 import { getPrintLogoMarkup, printWindowWhenReady } from "@/lib/print-logo";
 import { getReadablePrintStyles } from "@/lib/readable-print-styles";
 import { useProcurementApprovalSettings } from "@/hooks/useProcurementApprovalSettings";
+import { getRequesterItemNameForTemporaryFixedAsset } from "@shared/material-requests";
 import {
   canReviewProcurementApprovals,
   getBuildReqRoleLabel,
@@ -381,36 +382,6 @@ const formatQuantity = (value: string | number | null | undefined) =>
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
-
-const TEMPORARY_FIXED_ASSET_ITEM_NAME = "ACTIVO FIJO TEMPORAL";
-
-function normalizeItemText(value: unknown) {
-  return String(value ?? "")
-    .trim()
-    .toLocaleUpperCase("es-HN");
-}
-
-function isTemporaryFixedAssetItem(item: any) {
-  return (
-    normalizeItemText(item.itemName) === TEMPORARY_FIXED_ASSET_ITEM_NAME ||
-    normalizeItemText(item.catalogItem?.description) ===
-      TEMPORARY_FIXED_ASSET_ITEM_NAME
-  );
-}
-
-function getRequesterItemNameForTemporaryFixedAsset(item: any) {
-  if (!isTemporaryFixedAssetItem(item)) return null;
-
-  const requestedItemName = String(item.requestedItemName ?? "").trim();
-  if (!requestedItemName) return null;
-  if (
-    normalizeItemText(requestedItemName) === normalizeItemText(item.itemName)
-  ) {
-    return null;
-  }
-
-  return requestedItemName;
-}
 
 function getPurchaseRequestItemPartNumber(item: any) {
   return (
@@ -813,7 +784,12 @@ export default function PurchaseRequests() {
     return detail?.items ?? [];
   }, [detail]);
   const approvalReviewItems = useMemo(
-    () => getPendingPurchaseRequestApprovalItems(selectedItems),
+    () =>
+      getPendingPurchaseRequestApprovalItems(selectedItems).map(item => ({
+        ...item,
+        displayName:
+          getRequesterItemNameForTemporaryFixedAsset(item) ?? item.itemName,
+      })),
     [selectedItems]
   );
   const isApprovedPurchaseRequest =
@@ -2764,8 +2740,8 @@ export default function PurchaseRequests() {
                           className="space-y-3 rounded-xl border border-border/70 bg-card p-3"
                         >
                           <div className="flex items-start justify-between gap-3">
-                            <p className="font-medium leading-snug">
-                              {item.itemName}
+                            <p className="min-w-0 break-words font-medium leading-snug">
+                              {item.displayName}
                             </p>
                             <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
                               {item.currentSapItemCode ||
@@ -2783,6 +2759,7 @@ export default function PurchaseRequests() {
                             <div className="flex items-center gap-2">
                               <Input
                                 id={`compact-approval-quantity-${item.id}`}
+                                aria-label={`Cantidad a aprobar de ${item.displayName}`}
                                 className="h-10 flex-1 text-right font-mono"
                                 type="number"
                                 min="0.01"
@@ -2835,7 +2812,7 @@ export default function PurchaseRequests() {
                                 }
                                 disabled={isApprovalOperationPending}
                                 className="data-[state=checked]:border-emerald-600 data-[state=checked]:bg-emerald-600"
-                                aria-label={`Aprobar ${item.itemName}`}
+                                aria-label={`Aprobar ${item.displayName}`}
                               />
                               Aprobar
                             </label>
@@ -2861,7 +2838,7 @@ export default function PurchaseRequests() {
                                 }
                                 disabled={isApprovalOperationPending}
                                 className="data-[state=checked]:border-red-600 data-[state=checked]:bg-red-600"
-                                aria-label={`Rechazar ${item.itemName}`}
+                                aria-label={`Rechazar ${item.displayName}`}
                               />
                               Rechazar
                             </label>
@@ -2887,7 +2864,7 @@ export default function PurchaseRequests() {
                         {approvalReviewItems.map((item: any) => (
                           <tr key={item.id}>
                             <td className="px-4 py-3 font-medium">
-                              {item.itemName}
+                              {item.displayName}
                             </td>
                             <td className="px-4 py-3 font-mono text-xs">
                               {item.currentSapItemCode ||
@@ -2914,7 +2891,7 @@ export default function PurchaseRequests() {
                                     updatePendingQuantitiesMutation.isPending ||
                                     reviewApprovalMutation.isPending
                                   }
-                                  aria-label={`Cantidad a aprobar de ${item.itemName}`}
+                                  aria-label={`Cantidad a aprobar de ${item.displayName}`}
                                 />
                                 <span className="min-w-10 text-left text-xs text-muted-foreground">
                                   {item.unit || ""}
@@ -2938,7 +2915,7 @@ export default function PurchaseRequests() {
                                 }
                                 disabled={isApprovalOperationPending}
                                 className="mx-auto size-5 data-[state=checked]:border-emerald-600 data-[state=checked]:bg-emerald-600"
-                                aria-label={`Aprobar ${item.itemName}`}
+                                aria-label={`Aprobar ${item.displayName}`}
                               />
                             </td>
                             <td className="px-3 py-3 text-center">
@@ -2955,7 +2932,7 @@ export default function PurchaseRequests() {
                                 }
                                 disabled={isApprovalOperationPending}
                                 className="mx-auto size-5 data-[state=checked]:border-red-600 data-[state=checked]:bg-red-600"
-                                aria-label={`Rechazar ${item.itemName}`}
+                                aria-label={`Rechazar ${item.displayName}`}
                               />
                             </td>
                           </tr>
@@ -3673,7 +3650,7 @@ export default function PurchaseRequests() {
                                         checked === true
                                     )
                                   }
-                                  aria-label={`Aprobar ${item.itemName}`}
+                                  aria-label={`Aprobar ${requesterItemName ?? item.itemName}`}
                                 />
                               </td>
                             )}

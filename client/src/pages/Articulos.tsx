@@ -51,6 +51,7 @@ import { Switch } from "@/components/ui/switch";
 import {
   ASSET_CONDITION_LABELS,
   ASSET_CONDITION_VALUES,
+  isProvisionalFixedAssetCode,
   type AssetCondition,
 } from "@shared/fixed-assets";
 import {
@@ -627,6 +628,10 @@ export default function Articulos() {
     ) {
       if (!realItemCode.trim()) {
         toast.error("Ingrese el código real del activo fijo");
+        return;
+      }
+      if (isProvisionalFixedAssetCode(realItemCode, selectedArticle.temporaryItemCode)) {
+        toast.error("Ingrese el código SAP definitivo del activo. El código ingresado es temporal.");
         return;
       }
       resolveFixedAssetMutation.mutate({
