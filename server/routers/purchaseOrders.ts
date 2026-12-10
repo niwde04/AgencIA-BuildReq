@@ -5,6 +5,7 @@ import * as db from "../db";
 import { listPurchaseOrdersPage } from "../paginatedLists";
 import {
   procurementProcedure as protectedProcedure,
+  transactionalProcurementProcedure,
   publicProcedure,
   router,
 } from "../_core/trpc";
@@ -854,7 +855,7 @@ export const purchaseOrdersRouter = router({
       });
     }),
 
-  createFromPurchaseRequest: protectedProcedure
+  createFromPurchaseRequest: transactionalProcurementProcedure
     .input(
       z
         .object({
@@ -1225,7 +1226,7 @@ export const purchaseOrdersRouter = router({
       };
     }),
 
-  createUnifiedFromPurchaseRequests: protectedProcedure
+  createUnifiedFromPurchaseRequests: transactionalProcurementProcedure
     .input(
       z
         .object({
@@ -1577,6 +1578,7 @@ export const purchaseOrdersRouter = router({
             error instanceof Error
               ? error.message
               : "No se pudo registrar la decisión",
+          cause: error,
         });
       }
 
@@ -2744,6 +2746,7 @@ export const purchaseOrdersRouter = router({
             error instanceof Error
               ? error.message
               : "No se pudo emitir la orden de compra",
+          cause: error,
         });
       }
     }),

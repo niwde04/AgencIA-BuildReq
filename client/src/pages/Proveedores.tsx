@@ -240,6 +240,7 @@ export default function Proveedores() {
   const [page, setPage] = useState(1);
   const [selectedSupplier, setSelectedSupplier] =
     useState<SupplierRecord | null>(null);
+  const [statusTarget, setStatusTarget] = useState<SupplierRecord | null>(null);
   const [supplierDialogMode, setSupplierDialogMode] = useState<
     "create" | "edit" | null
   >(null);
@@ -401,6 +402,26 @@ export default function Proveedores() {
     },
     onError: (e) => toast.error(e.message),
   });
+  const setActiveMutation = trpc.suppliers.setActive.useMutation({
+    onSuccess: async (_, { id, isActive }) => {
+      setSelectedSupplier(current =>
+        current?.id === id ? { ...current, isActive } : current
+      );
+      await Promise.all([
+        utils.suppliers.list.invalidate(),
+        utils.requestItems.supplierOptions.invalidate(),
+        utils.requestItems.searchSuppliers.invalidate(),
+        utils.requestItems.listSuppliers.invalidate(),
+        utils.purchaseOrders.getById.invalidate(),
+      ]);
+      setStatusTarget(null);
+      toast.success(isActive ? "Proveedor reactivado" : "Proveedor deshabilitado");
+    },
+  });
+  function confirmSupplierStatus(supplier: SupplierRecord) {
+    setActiveMutation.reset();
+    setStatusTarget(supplier);
+  }
   const createContactMutation = trpc.suppliers.createContact.useMutation({
     onSuccess: () => {
       toast.success("Contacto agregado");
@@ -807,7 +828,7 @@ export default function Proveedores() {
         </div>
 
         <Select value={activeFilter} onValueChange={setActiveFilter}>
-          <SelectTrigger>
+          <SelectTrigger aria-label="Filtrar proveedores por estado">
             <SelectValue placeholder="Estado" />
           </SelectTrigger>
           <SelectContent>
@@ -904,6 +925,17 @@ export default function Proveedores() {
                           >
                             {supplier.isActive ? "Activo" : "Inactivo"}
                           </Badge>
+                          {canCreateSupplier && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="link"
+                              className="block h-auto px-0 py-1"
+                              onClick={() => confirmSupplierStatus(supplier)}
+                            >
+                              {supplier.isActive ? "Deshabilitar" : "Reactivar"}
+                            </Button>
+                          )}
                         </td>
                         <td className="p-3">
                           <Badge
@@ -1064,10 +1096,20 @@ export default function Proveedores() {
                       />
                     </div>
                   ) : (
-                    <Input
-                      value={selectedSupplier?.isActive ? "Activo" : "Inactivo"}
-                      readOnly
-                    />
+                    <div className="flex h-10 items-center justify-between gap-2 rounded-md border px-3">
+                      <span className="text-sm">{selectedSupplier?.isActive ? "Activo" : "Inactivo"}</span>
+                      {canCreateSupplier && selectedSupplier && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="link"
+                          className="px-0"
+                          onClick={() => confirmSupplierStatus(selectedSupplier)}
+                        >
+                          {selectedSupplier.isActive ? "Deshabilitar" : "Reactivar"}
+                        </Button>
+                      )}
+                    </div>
                   )}
                 </div>
               </div>
@@ -1639,6 +1681,52 @@ export default function Proveedores() {
               ) : null}
             </div>
           ) : null}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(statusTarget)}
+        onOpenChange={open => {
+          if (!open && !setActiveMutation.isPending) setStatusTarget(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{statusTarget?.isActive ? "Deshabilitar proveedor" : "Reactivar proveedor"}</DialogTitle>
+            <DialogDescription>
+              {statusTarget?.supplierCode} · {statusTarget?.name}.{" "}
+              {statusTarget?.isActive
+                ? "Se bloquearán las compras nuevas con este proveedor. Las compras ya comprometidas podrán recibirse, facturarse y pagarse. Podrá consultar sus documentos anteriores."
+                : "El proveedor volverá a estar disponible para nuevas compras."}
+            </DialogDescription>
+          </DialogHeader>
+          {setActiveMutation.error && (
+            <p role="alert" className="text-sm text-destructive">
+              {getFriendlyMutationError(setActiveMutation.error.message)}
+            </p>
+          )}
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={setActiveMutation.isPending}
+              onClick={() => setStatusTarget(null)}
+            >
+              Cancelar
+            </Button>
+            <Button
+              type="button"
+              variant={statusTarget?.isActive ? "destructive" : "default"}
+              disabled={!statusTarget || setActiveMutation.isPending}
+              onClick={() => {
+                if (statusTarget) {
+                  setActiveMutation.mutate({ id: statusTarget.id, isActive: !statusTarget.isActive });
+                }
+              }}
+            >
+              {setActiveMutation.isPending ? "Guardando…" : statusTarget?.isActive ? "Deshabilitar" : "Reactivar"}
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 

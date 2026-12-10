@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { procurementProcedure as protectedProcedure, router } from "../_core/trpc";
+import { procurementProcedure as protectedProcedure, transactionalProcurementProcedure, router } from "../_core/trpc";
 import * as db from "../db";
 import { listSupplyFlowsPage } from "../paginatedLists";
 import { TRPCError } from "@trpc/server";
@@ -527,7 +527,7 @@ export const supplyFlowsRouter = router({
     },
   })),
 
-  createDirectPurchase: protectedProcedure
+  createDirectPurchase: transactionalProcurementProcedure
     .input(
       z.object({
         requestId: z.number(),
@@ -617,7 +617,7 @@ export const supplyFlowsRouter = router({
       };
     }),
 
-  createDirectPurchaseBatch: protectedProcedure
+  createDirectPurchaseBatch: transactionalProcurementProcedure
     .input(
       z.object({
         requestId: z.number().optional(),
@@ -1580,7 +1580,7 @@ export const supplyFlowsRouter = router({
       };
     }),
 
-  convertToPurchaseOrder: protectedProcedure
+  convertToPurchaseOrder: transactionalProcurementProcedure
     .input(
       z.object({
         flowId: z.number().optional(),

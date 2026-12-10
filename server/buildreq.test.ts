@@ -45,6 +45,15 @@ import {
 // ============================================================
 type AuthenticatedUser = NonNullable<TrpcContext["user"]>;
 
+// Router-unit tests mock the underlying persistence methods. The database suite
+// exercises the real transaction and concurrent supplier status changes.
+beforeEach(() => {
+  vi.spyOn(db, "withProcurementTransaction").mockImplementation(operation => operation());
+});
+afterEach(() => {
+  vi.mocked(db.withProcurementTransaction).mockRestore?.();
+});
+
 function createUserContext(overrides: Partial<AuthenticatedUser> = {}): {
   ctx: TrpcContext;
   clearedCookies: any[];
@@ -1714,6 +1723,25 @@ describe("BuildReq - Articles catalog", () => {
 // Tests: Suppliers catalog
 // ============================================================
 describe("BuildReq - Suppliers catalog", () => {
+  it("only catalog administrators can disable and reactivate a supplier", async () => {
+    const update = vi.spyOn(db, "updateSupplier").mockResolvedValue({ id: 5 } as any);
+    try {
+      for (const { ctx } of [createBodegaContext(), createProjectAdminContext()]) {
+        await expect(appRouter.createCaller(ctx).suppliers.setActive({ id: 5, isActive: false }))
+          .rejects.toMatchObject({ code: "FORBIDDEN" });
+      }
+      expect(update).not.toHaveBeenCalled();
+      for (const [ctx, isActive] of [
+        [createAdminCentralContext().ctx, false],
+        [createUserContext().ctx, true],
+      ] as const) {
+        await appRouter.createCaller(ctx).suppliers.setActive({ id: 5, isActive });
+        expect(update).toHaveBeenLastCalledWith(5, { isActive, updatedById: ctx.user!.id });
+      }
+    } finally {
+      update.mockRestore();
+    }
+  });
   it("Authorized users can list suppliers with filters and pagination", async () => {
     const { ctx } = createAdminCentralContext();
     const caller = appRouter.createCaller(ctx);

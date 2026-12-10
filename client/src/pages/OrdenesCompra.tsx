@@ -389,15 +389,15 @@ function SupplierCommandList({
   const [search, setSearch] = useState("");
   const debouncedSearch = useDebouncedValue(search, 300);
   const commandContainerRef = useRef<HTMLDivElement | null>(null);
-  const { data: suppliers = [], isFetching } =
+  const { data: suppliers = [], isFetching, isError, refetch } =
     trpc.requestItems.supplierOptions.useQuery(
       {
         search: debouncedSearch.trim() || undefined,
         limit: 30,
       },
       {
-        staleTime: 2 * 60_000,
-        refetchOnWindowFocus: false,
+        staleTime: 0,
+        refetchOnWindowFocus: true,
       }
     );
 
@@ -424,10 +424,17 @@ function SupplierCommandList({
           <CommandEmpty>
             {isFetching
               ? "Buscando proveedores..."
+              : isError
+                ? "No se pudieron consultar los proveedores activos."
               : "No se encontraron proveedores."}
           </CommandEmpty>
+          {isError && (
+            <Button type="button" size="sm" variant="ghost" onClick={() => void refetch()}>
+              Reintentar
+            </Button>
+          )}
           <CommandGroup>
-            {suppliers.map((supplier: any) => {
+            {!isFetching && !isError && suppliers.map((supplier: any) => {
               const supplierId = String(supplier.id);
               const selected = selectedSupplierId === supplierId;
 
@@ -2343,6 +2350,9 @@ export default function OrdenesCompra() {
     if (!selectedSupplierId && !detail.purchaseOrder.supplierId) {
       return "Seleccione un proveedor antes de emitir la OC";
     }
+    if (detail.supplier?.isActive === false) {
+      return "El proveedor está deshabilitado. Se requiere un proveedor activo para aprobar o emitir esta orden.";
+    }
 
     const itemWithoutPrice = items.find((item: any) => {
       const unitPrice = Number(getItemDraft(item).unitPrice || 0);
@@ -2414,8 +2424,6 @@ export default function OrdenesCompra() {
 
   const handleSupplierChange = (nextSupplier: any) => {
     const value = String(nextSupplier.id);
-    setSelectedSupplierId(value);
-    setSelectedSupplierOption(nextSupplier);
     if (!detail) return;
     if (!canEditOrderStructure) {
       toast.error("La OC ya fue emitida y no se puede actualizar");
@@ -3968,6 +3976,7 @@ export default function OrdenesCompra() {
                         type="button"
                         variant="outline"
                         role="combobox"
+                        aria-label="Proveedor de la orden"
                         aria-expanded={supplierPopoverOpen}
                         className="h-11 w-full justify-between overflow-hidden px-3 text-sm font-normal sm:h-12 sm:text-base"
                       >
@@ -5291,9 +5300,10 @@ export default function OrdenesCompra() {
                           type="button"
                           variant="outline"
                           role="combobox"
+                          aria-label="Proveedor de la orden"
                           aria-expanded={supplierPopoverOpen}
                           className="h-11 w-full justify-between overflow-hidden px-3 text-sm font-normal sm:h-12 sm:text-base"
-                          disabled={!canEditOrderStructure}
+                          disabled={!canEditOrderStructure || updateMutation.isPending}
                         >
                           <span className="truncate">
                             {formatSupplierOptionLabel(selectedSupplier)}
@@ -5314,6 +5324,11 @@ export default function OrdenesCompra() {
                         />
                       </PopoverContent>
                     </Popover>
+                    {canEditOrderStructure && detail.supplier?.isActive === false && (
+                      <p className="text-sm text-destructive">
+                        Este proveedor está deshabilitado. Seleccione otro proveedor para continuar.
+                      </p>
+                    )}
                     <div className="flex flex-wrap items-center gap-3">
                       <div className="space-y-1 text-sm leading-relaxed text-muted-foreground">
                         <p>
