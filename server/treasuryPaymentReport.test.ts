@@ -67,6 +67,15 @@ function reportPayload(): TreasuryPaymentReportPayload {
 }
 
 describe("reporte de detalle de pago de Tesorería", () => {
+  it("clasifica el código RT15 del catálogo aunque la descripción omita ISV", () => {
+    const payload = reportPayload();
+    payload.lines[0].invoice.retentions = [
+      { retentionCode: "RT15", description: "Retención 15%", percentage: 15, amount: 150 },
+    ];
+    const html = buildTreasuryPaymentReportHtml(payload);
+    expect(html).toMatch(/L 150\.00<\/td>\s*<td class="money">L 0\.00<\/td>\s*<td class="money">L 0\.00<\/td>/);
+  });
+
   it("incluye la información fiscal y los responsables del pago", () => {
     const html = buildTreasuryPaymentReportHtml(reportPayload());
 

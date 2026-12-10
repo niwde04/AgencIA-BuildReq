@@ -1,4 +1,5 @@
 import { TRPCError } from "@trpc/server";
+import { getArticleRt15Issue } from "@shared/article-isv-retention";
 import {
   isMissingCpcRequiredRetention,
   requiresMissingCpcRetention,
@@ -42,7 +43,9 @@ export function assertInvoicePendingAccounting(detail: InvoiceDetail) {
   }
 }
 
-export function assertRequiredMissingCpcRetention(detail: InvoiceDetail) {
+export function assertInvoiceFiscalRetentions(detail: InvoiceDetail) {
+  const issue = getArticleRt15Issue(detail.items ?? [], detail.retentions ?? []);
+  if (issue) throw new TRPCError({ code: "BAD_REQUEST", message: issue });
   const withholdingBase = (detail.items ?? [])
     .filter(item => item.allowsTaxWithholding !== false)
     .reduce((sum, item) => {

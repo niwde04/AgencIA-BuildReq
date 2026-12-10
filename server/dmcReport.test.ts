@@ -174,6 +174,26 @@ afterEach(() => {
 });
 
 describe("DMC report mapper", () => {
+  it("atribuye RT15 al artículo retenido y conserva los importes históricos sin línea", () => {
+    const invoice = sarInvoice({
+      subtotal: 200, taxAmount: 30, total: 230, retentionTotal: 19, netPayable: 211,
+      items: [
+        { id: 1, itemName: "Alquiler", taxCode: "isv_15", subtotal: 100, taxAmount: 15, total: 115 },
+        { id: 2, itemName: "Cemento", taxCode: "isv_15", subtotal: 100, taxAmount: 15, total: 115 },
+      ],
+      retentions: [
+        { id: 1, invoiceItemId: 1, retentionCode: "RT15", description: "Retención 15%", baseAmount: 100, percentage: 15, amount: 15 },
+        { id: 2, invoiceItemId: null, description: "ISV histórico global", amount: 4 },
+      ],
+    });
+    const { rows } = buildDmcReportPayload([invoice]);
+    expect(rows.map(row => [row.retIsv, row.totalRetencion, row.netoPagar])).toEqual([[17, 17, 98], [2, 2, 113]]);
+    expect(rows[0].criterioRetIsv).toContain("RT15");
+    expect(rows[1].criterioRetIsv).toBe("ISV histórico global");
+    const sar = buildRetentionSarPayload([invoice], "RT15");
+    expect(sar.rows[0]).toMatchObject({ retainedBase: 100, retainedBase15: 100, retainedBase18: 0 });
+  });
+
   it("maps fiscal invoice data into DMC columns", () => {
     const payload = buildDmcReportPayload(
       [
@@ -674,6 +694,23 @@ describe("DMC SAR 527 report mapper", () => {
 });
 
 describe("retention SAR workbooks", () => {
+  it("mantiene la base por línea y avisa si una RT15 carece de columna SAR", () => {
+    const invoice = sarInvoice({
+      items: [
+        { id: 1, itemName: "Alquiler", taxCode: "isv_15", subtotal: 1000 },
+        { id: 2, itemName: "Servicio 4%", taxCode: "isv_4", subtotal: 500 },
+      ],
+      retentions: [
+        { id: 1, invoiceItemId: 1, retentionCode: "RT15", baseAmount: 1000, amount: 150 },
+        { id: 2, invoiceItemId: 2, retentionCode: "RT15", baseAmount: 500, amount: 75 },
+      ],
+    });
+    const report = buildRetentionSarPayload([invoice], "RT15");
+    expect(report.canExport).toBe(false);
+    expect(report.rows[0]).toMatchObject({ retainedBase: 1500, retainedBase15: 1000, retainedBase18: 0 });
+    expect(report.issues).toContainEqual(expect.objectContaining({ message: expect.stringContaining("Servicio 4%") }));
+  });
+
   it("consolidates RT15 per invoice and reconciles 15%/18% cents", () => {
     const invoice = sarInvoice({
       retentionReceiptNumber: "001-001-11-00000001",

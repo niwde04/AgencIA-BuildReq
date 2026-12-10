@@ -1,3 +1,5 @@
+import { articleRt15Amount, isArticleRt15Retention, isRt15Code } from "@shared/article-isv-retention";
+
 export const MAX_PREPRINTED_RETENTION_CONCEPTS = 8;
 
 export function formatRetentionCalendarDate(
@@ -36,6 +38,7 @@ export type RetentionPrintInput = {
   description?: string | null;
   baseAmount?: string | number | null;
   percentage?: string | number | null;
+  amount?: string | number | null;
 };
 
 export type ConsolidatedRetentionPrintConcept = {
@@ -92,6 +95,18 @@ function getRetentionConceptKey(retention: RetentionPrintInput) {
   ].join(":");
 }
 
+function retentionAmountForPrint(retention: RetentionPrintInput) {
+  if (isRt15Code(retention.retentionCode)) {
+    if (retention.amount != null && retention.amount !== "") {
+      return toNumber(retention.amount);
+    }
+    if (isArticleRt15Retention({ taxCode: retention.retentionCode, ratePercent: retention.percentage })) {
+      return articleRt15Amount(retention.baseAmount);
+    }
+  }
+  return calculateRetentionPrintAmount(retention.baseAmount, retention.percentage);
+}
+
 export function consolidateRetentionsForPrint(
   retentions: RetentionPrintInput[]
 ): ConsolidatedRetentionPrintConcept[] {
@@ -100,10 +115,7 @@ export function consolidateRetentionsForPrint(
   retentions.forEach(retention => {
     const key = getRetentionConceptKey(retention);
     const baseAmount = toNumber(retention.baseAmount);
-    const amount = calculateRetentionPrintAmount(
-      retention.baseAmount,
-      retention.percentage
-    );
+    const amount = retentionAmountForPrint(retention);
     const current = concepts.get(key);
 
     if (current) {

@@ -157,22 +157,31 @@ function validateRequired(
 
 function splitRt15Base(
   invoice: DmcReportSourceInvoice,
-  base: number,
-  retentionItemIds: number[]
+  retentions: DmcReportSourceInvoice["retentions"],
+  issues: FiscalReportIssue[]
 ) {
-  const sourceItems =
-    retentionItemIds.length > 0
-      ? invoice.items.filter(item => retentionItemIds.includes(item.id))
-      : invoice.items;
-  const taxes = taxableBases(sourceItems);
-  const totalTaxable = money(taxes.base15 + taxes.base18);
-  if (totalTaxable <= 0) return { base15: 0, base18: 0 };
-  const roundedBase = cents(base);
-  const base15 = cents((roundedBase * taxes.base15) / totalTaxable);
-  return {
-    base15,
-    base18: cents(roundedBase - base15),
-  };
+  const items = new Map(invoice.items.map(item => [item.id, item]));
+  const documentTaxes = taxableBases(invoice.items);
+  let base15 = 0;
+  let supportedBase = 0;
+  for (const retention of retentions) {
+    const itemId = retention.invoiceItemId;
+    const item = itemId == null ? undefined : items.get(itemId);
+    const taxes = itemId == null ? documentTaxes : taxableBases(item ? [item] : []);
+    const taxable = taxes.base15 + taxes.base18;
+    const base = money(retention.baseAmount);
+    if (taxable <= 0 && base > 0) {
+      addIssue(issues, invoice, "taxBreakdown",
+        `El formato SAR de RT15 requiere base ISV 15 % o 18 %${itemId == null ? "" : " en la línea " + (item?.sapItemCode || item?.itemName || itemId)}.`);
+      continue;
+    }
+    if (taxable > 0) {
+      base15 += (base * taxes.base15) / taxable;
+      supportedBase += base;
+    }
+  }
+  const rounded15 = cents(base15);
+  return { base15: rounded15, base18: cents(cents(supportedBase) - rounded15) };
 }
 
 export function buildRetentionSarPayload(
@@ -192,7 +201,7 @@ export function buildRetentionSarPayload(
 
   for (const invoice of invoices) {
     const matching = invoice.retentions.filter(
-      retention => retention.retentionCode === type
+      retention => retention.retentionCode?.trim().toUpperCase() === type
     );
     if (matching.length === 0) continue;
     validateRequired(invoice, issues);
@@ -219,21 +228,7 @@ export function buildRetentionSarPayload(
       addIssue(issues, invoice, "baseAmount", "La base retenida debe ser mayor que cero");
     }
 
-    const itemIds = matching
-      .map(retention => retention.invoiceItemId)
-      .filter((id): id is number => typeof id === "number");
-    const split =
-      type === "RT15"
-        ? splitRt15Base(invoice, retainedBase, itemIds)
-        : { base15: 0, base18: 0 };
-    if (type === "RT15" && retainedBase > 0 && split.base15 + split.base18 === 0) {
-      addIssue(
-        issues,
-        invoice,
-        "taxBreakdown",
-        "No se puede distribuir RT15 sin bases ISV 15%/18%"
-      );
-    }
+    const split = type === "RT15" ? splitRt15Base(invoice, matching, issues) : { base15: 0, base18: 0 };
 
     const fiscal = invoice.isFiscalDocument !== false;
     rows.push({

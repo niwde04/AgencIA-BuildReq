@@ -100,6 +100,13 @@ import {
   isValidInvoiceNumber,
   canRevertAccountedInvoices,
 } from "@shared/invoices";
+import {
+  articleRt15Amount,
+  getArticleRt15Issue,
+  isArticleRt15Retention,
+  isRt15Code,
+  requiresArticleRt15,
+} from "@shared/article-isv-retention";
 import { getInvoiceReceiptFiscalDifferences } from "@shared/invoice-receipt-fiscal";
 import { roundDecimalAmount } from "@shared/money";
 import { calculateInvoiceSettlement } from "@shared/invoice-settlement";
@@ -112,7 +119,6 @@ import {
 } from "@shared/fixed-assets";
 import { QUALITY_RETENTION_RELEASE_STATUS_LABELS } from "@shared/quality-retention-releases";
 import {
-  isAccountPaymentAllowedRetention,
   isMissingCpcRequiredRetention,
   requiresMissingCpcRetention,
 } from "@shared/supplier-documents";
@@ -241,7 +247,6 @@ type RetentionOption = {
   ratePercent: string | number;
   isActive?: boolean;
   erpCode?: string | null;
-  disabledReason?: string | null;
 };
 
 type InvoiceAssetDraft = {
@@ -500,10 +505,19 @@ function InvoiceAssetUnitDetailsPanel({
   );
 }
 
+function formatRetentionLineMoney(value: string | number, currency: PurchaseCurrency) {
+  const amount = toNumber(value).toLocaleString("es-HN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 4,
+  });
+  return `${getPurchaseCurrencySymbol(currency)} ${amount}`;
+}
+
 function InvoiceLineRetentionCell({
   item,
   lineRetentions,
   availableRetentionOptions,
+  currency,
   canEditRetentions,
   canAddLineRetention,
   hasPendingRetentions,
@@ -515,6 +529,7 @@ function InvoiceLineRetentionCell({
   item: any;
   lineRetentions: RetentionDraft[];
   availableRetentionOptions: RetentionOption[];
+  currency: PurchaseCurrency;
   canEditRetentions: boolean;
   canAddLineRetention: boolean;
   hasPendingRetentions: boolean;
@@ -523,10 +538,19 @@ function InvoiceLineRetentionCell({
   onAddLineRetention: (item: any, retentionCatalogId: string) => void;
   onSaveRetentions: () => void;
 }) {
+  const needsRt15 = requiresArticleRt15(item);
+  const hasRt15 = lineRetentions.some(isRt15Draft);
   return (
     <td className="min-w-[300px] p-3">
-      {item.allowsTaxWithholding !== false ? (
+      {needsRt15 || lineRetentions.length > 0 || availableRetentionOptions.length > 0 ? (
         <div className="space-y-2">
+          {needsRt15 ? (
+            <p className={hasRt15 ? "text-xs font-medium" : "text-xs font-medium text-amber-700"}>
+              {hasRt15 ? "RT15 seleccionada" : "RT15 pendiente"}
+              {" · Base "}{formatRetentionLineMoney(item.subtotal, currency)}
+              {" · 15 % · Monto "}{formatRetentionLineMoney(articleRt15Amount(item.subtotal), currency)}
+            </p>
+          ) : null}
           {lineRetentions.length > 0 ? (
             <div className="flex flex-wrap gap-1.5">
               {lineRetentions.map(retention => (
@@ -556,7 +580,7 @@ function InvoiceLineRetentionCell({
                   .join("-")}`}
                 onValueChange={value => onAddLineRetention(item, value)}
               >
-                <SelectTrigger className="h-9">
+                <SelectTrigger className="h-9" aria-label={`Agregar retención a ${item.itemName}`}>
                   <SelectValue placeholder="Agregar retención" />
                 </SelectTrigger>
                 <SelectContent>
@@ -564,14 +588,12 @@ function InvoiceLineRetentionCell({
                     <SelectItem
                       key={option.id}
                       value={String(option.id)}
-                      disabled={Boolean(option.disabledReason)}
                     >
                       {option.taxCode} — {option.description} (
                       {Number(option.ratePercent).toLocaleString("es-HN", {
                         maximumFractionDigits: 4,
                       })}
                       %)
-                      {option.disabledReason ? " — No disponible" : ""}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -910,7 +932,17 @@ function formatInvoiceCreatedBy(row: any) {
   );
 }
 
+function isRt15Draft(draft: RetentionDraft) {
+  return isArticleRt15Retention({
+    taxCode: draft.retentionCode,
+    ratePercent: draft.percentage,
+  });
+}
+
 function getRetentionAmount(draft: RetentionDraft) {
+  if (isRt15Draft(draft)) {
+    return draft.amount ? toNumber(draft.amount) : articleRt15Amount(draft.baseAmount);
+  }
   return calculateRetentionPrintAmount(draft.baseAmount, draft.percentage);
 }
 
@@ -1711,7 +1743,9 @@ export default function Facturas() {
   const retentionPolicy =
     detail?.retentionPolicy ??
     (detail?.supplier?.allowsTaxWithholding !== false ? "manual" : "none");
-  const shouldShowRetentionFiscalData = retentionPolicy !== "none";
+  const hasArticleRt15 = (detail?.items ?? []).some(requiresArticleRt15);
+  const shouldShowRetentionFiscalData =
+    retentionPolicy === "manual" || hasArticleRt15 || Boolean(detail?.retentions?.length);
   const {
     data: expandedItemsDetail,
     isLoading: isLoadingExpandedItems,
@@ -2345,31 +2379,7 @@ export default function Facturas() {
     }
   }, [invoicesPage?.page, isPlaceholderData, page]);
 
-  const retentionOptions = useMemo(() => {
-    const optionMap = new Map<number, RetentionOption>();
-    ((activeRetentionOptions ?? []) as RetentionOption[]).forEach(option => {
-      optionMap.set(option.id, option);
-    });
-
-    retentionDrafts.forEach(draft => {
-      if (draft.retentionCatalogId === "none") return;
-      const id = Number(draft.retentionCatalogId);
-      if (!Number.isFinite(id) || optionMap.has(id)) return;
-      optionMap.set(id, {
-        id,
-        taxCode: draft.retentionCode || `RET-${id}`,
-        description: draft.description || "Retención guardada",
-        ratePercent: draft.percentage || "0",
-        isActive: false,
-        erpCode: draft.retentionErpCode ?? null,
-      });
-    });
-
-    return Array.from(optionMap.values()).sort((a, b) =>
-      a.taxCode.localeCompare(b.taxCode)
-    );
-  }, [activeRetentionOptions, retentionDrafts]);
-
+  const retentionOptions = (activeRetentionOptions ?? []) as RetentionOption[];
   const retentionTotal = retentionDrafts.reduce(
     (sum, retention) => sum + getRetentionAmount(retention),
     0
@@ -2520,37 +2530,23 @@ export default function Facturas() {
   const supplierSubjectToAccountPayments =
     hasValidAccountPaymentCertificate ||
     detail?.supplier?.subjectToAccountPayments !== false;
-  const hasAvailableRt15Retention = retentionOptions.some(option =>
-    isAccountPaymentAllowedRetention(option)
-  );
-  const hasAvailableRequiredCpcRetention = retentionOptions.some(option =>
-    isMissingCpcRequiredRetention(option)
-  );
+  const hasAvailableRt15Retention = retentionOptions.some(isArticleRt15Retention);
   const canRetainSelectedInvoice =
-    (retentionPolicy === "rt15_only"
-      ? hasAvailableRt15Retention
-      : isMissingCpcRetentionRequired
-        ? hasAvailableRequiredCpcRetention
-        : supplierAllowsTaxWithholding) && withholdingBase > 0;
-  const retentionDisabledReason =
-    retentionPolicy === "rt15_only" && !hasAvailableRt15Retention
-      ? "La retención RT15 (15%) no está disponible en el catálogo."
-      : isMissingCpcRetentionRequired && !hasAvailableRequiredCpcRetention
-        ? "La retención RT01 (1%) no está disponible en el catálogo."
-        : retentionPolicy !== "rt15_only" && !supplierAllowsTaxWithholding
-          ? "El proveedor no permite retención de impuestos."
-          : withholdingBase <= 0
-            ? "La factura no tiene líneas habilitadas para retención."
-            : "";
-  const incompatibleAccountPaymentRetentions = hasValidAccountPaymentCertificate
-    ? retentionDrafts.filter(
-        retention =>
-          !isAccountPaymentAllowedRetention({
-            taxCode: retention.retentionCode,
-            ratePercent: retention.percentage,
-          })
-      )
-    : [];
+    hasArticleRt15 || (supplierAllowsTaxWithholding && withholdingBase > 0);
+  const retentionDisabledReason = hasArticleRt15 && activeRetentionOptions && !hasAvailableRt15Retention
+    ? "Active la retención RT15 con tasa del 15 % en el catálogo de retenciones."
+    : !canRetainSelectedInvoice
+      ? "Esta factura no tiene líneas habilitadas para retención."
+      : "";
+  const articleRt15Issue = getArticleRt15Issue(
+    detail?.items ?? [],
+    retentionDrafts.map(draft => ({ ...draft, amount: getRetentionAmount(draft) }))
+  );
+  const incompatibleIncomeRetentions =
+    !supplierAllowsTaxWithholding && retentionDrafts.some(draft => !isRt15Draft(draft));
+  const retentionBaseIncludingRt15 = (detail?.items ?? [])
+    .filter(item => item.allowsTaxWithholding !== false || requiresArticleRt15(item))
+    .reduce((sum, item) => sum + toNumber(item.subtotal), 0);
   const accountPaymentCertificateLabel = !accountPaymentCertificate
     ? "Sin constancia para la emisión"
     : accountPaymentCertificate.status === "vigente"
@@ -3211,7 +3207,8 @@ export default function Facturas() {
   const isVoided = detail?.invoice.status === "anulada";
   const canEditSelectedInvoice =
     canEditInvoices && isDraft && !qualityOnlyReversal;
-  const canEditRetentions = canEditSelectedInvoice && canRetainSelectedInvoice;
+  const canEditRetentions =
+    canEditSelectedInvoice && (canRetainSelectedInvoice || retentionDrafts.length > 0);
   const canEditDocumentAdjustments =
     !qualityOnlyReversal &&
     ((canEditInvoices && isDraft) || (canAccountInvoices && isReviewed));
@@ -3580,22 +3577,15 @@ export default function Facturas() {
   const getLineRetentionDrafts = (itemId: number) =>
     retentionDrafts.filter(retention => retention.invoiceItemId === itemId);
 
-  const getAvailableLineRetentionOptions = (itemId: number) => {
-    const selectedRetentionIds = new Set(
-      getLineRetentionDrafts(itemId).map(
-        retention => retention.retentionCatalogId
-      )
-    );
-    return retentionOptions
-      .filter(option => !selectedRetentionIds.has(String(option.id)))
-      .map(option => ({
-        ...option,
-        disabledReason:
-          hasValidAccountPaymentCertificate &&
-          !isAccountPaymentAllowedRetention(option)
-            ? "No disponible: la constancia vigente solo permite RT15"
-            : null,
-      }));
+  const getAvailableLineRetentionOptions = (item: any) => {
+    const selected = new Set(getLineRetentionDrafts(item.id).map(draft => draft.retentionCatalogId));
+    return retentionOptions.filter(option => {
+      if (option.isActive === false || selected.has(String(option.id))) return false;
+      if (isRt15Code(option.taxCode)) {
+        return requiresArticleRt15(item) && isArticleRt15Retention(option);
+      }
+      return supplierAllowsTaxWithholding && item.allowsTaxWithholding !== false;
+    });
   };
 
   const sortRetentionDrafts = (drafts: RetentionDraft[]) =>
@@ -3620,19 +3610,10 @@ export default function Facturas() {
       return;
     }
 
-    const selectedOption = retentionOptions.find(
+    const selectedOption = getAvailableLineRetentionOptions(item).find(
       option => String(option.id) === value
     );
     if (!selectedOption) return;
-    if (
-      hasValidAccountPaymentCertificate &&
-      !isAccountPaymentAllowedRetention(selectedOption)
-    ) {
-      toast.error(
-        "La constancia de pagos a cuenta vigente solo permite RT15 (15%)"
-      );
-      return;
-    }
 
     updateRetentionDrafts(current => {
       const currentLineRetentions = current.filter(
@@ -3664,10 +3645,12 @@ export default function Facturas() {
 
   const handleSaveRetentions = () => {
     if (!selectedId) return;
-    if (incompatibleAccountPaymentRetentions.length > 0) {
-      toast.error(
-        "Retire las retenciones incompatibles; la constancia vigente solo permite RT15 (15%)"
-      );
+    if (articleRt15Issue) {
+      toast.error(articleRt15Issue);
+      return;
+    }
+    if (incompatibleIncomeRetentions) {
+      toast.error("Retire las retenciones de renta que no corresponden al perfil fiscal del proveedor.");
       return;
     }
     if (retentionDrafts.length > 0 && !canRetainSelectedInvoice) {
@@ -3718,7 +3701,7 @@ export default function Facturas() {
         }
         lineRetentionCatalogs.add(duplicateKey);
       }
-      if (lineItem && lineItem.allowsTaxWithholding === false) {
+      if (lineItem && lineItem.allowsTaxWithholding === false && !isRt15Draft(retention)) {
         toast.error(`La línea ${lineItem.itemName} no permite retención`);
         return;
       }
@@ -3749,7 +3732,7 @@ export default function Facturas() {
         return;
       }
     }
-    if (retentionTotal - withholdingBase > 0.000001) {
+    if (retentionTotal - retentionBaseIncludingRt15 > 0.000001) {
       toast.error("Las retenciones no pueden exceder la base imponible");
       return;
     }
@@ -4002,6 +3985,10 @@ export default function Facturas() {
       );
       return;
     }
+    if (articleRt15Issue || retentionsDirty) {
+      toast.error(articleRt15Issue || "Guarde las retenciones antes de enviar la factura a revisión.");
+      return;
+    }
     if (attachmentState.count === 0) {
       toast.error("Adjunte al menos un archivo antes de enviar a revisión");
       return;
@@ -4027,6 +4014,10 @@ export default function Facturas() {
       toast.error(
         "Guarde las retenciones y descuentos por documento antes de contabilizar"
       );
+      return;
+    }
+    if (articleRt15Issue) {
+      toast.error(articleRt15Issue);
       return;
     }
     submitAccountingMutation.mutate({
@@ -4616,6 +4607,13 @@ export default function Facturas() {
                   </div>
                 ) : null}
 
+                {(isDraft || isReviewed) && !qualityOnlyReversal && articleRt15Issue ? (
+                  <Alert>
+                    <AlertTriangle className="h-4 w-4" />
+                    <AlertDescription>{articleRt15Issue}</AlertDescription>
+                  </Alert>
+                ) : null}
+
                 {isMissingRequiredCpcRetention && !isVoided ? (
                   <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-800">
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -4767,20 +4765,16 @@ export default function Facturas() {
                         className={`text-xs ${
                           isMissingCpcRetentionRequired
                             ? "border-amber-300 text-amber-700"
-                            : retentionPolicy === "rt15_only"
-                              ? "border-blue-300 text-blue-700"
-                              : supplierAllowsTaxWithholding
-                                ? "border-emerald-300 text-emerald-700"
-                                : "border-amber-300 text-amber-700"
+                            : supplierAllowsTaxWithholding
+                              ? "border-emerald-300 text-emerald-700"
+                              : "border-slate-300 text-slate-600"
                         }`}
                       >
                         {isMissingCpcRetentionRequired
                           ? "Requiere RT01 (1%)"
-                          : retentionPolicy === "rt15_only"
-                            ? "Solo RT15 (15%)"
-                            : supplierAllowsTaxWithholding
-                              ? "Permite retención"
-                              : "No permite retención"}
+                          : supplierAllowsTaxWithholding
+                            ? "Permite retenciones de renta"
+                            : "Sin retención de renta"}
                       </Badge>
                       <Badge
                         variant="outline"
@@ -6056,7 +6050,7 @@ export default function Facturas() {
                             item.id
                           );
                           const availableRetentionOptions =
-                            getAvailableLineRetentionOptions(item.id);
+                            getAvailableLineRetentionOptions(item);
                           const canAddLineRetention =
                             canEditRetentions &&
                             lineRetentions.length < 2 &&
@@ -6188,6 +6182,7 @@ export default function Facturas() {
                                         </td>
                                         {index === 0 ? (
                                           <InvoiceLineRetentionCell
+                                            currency={selectedInvoiceCurrency}
                                             item={item}
                                             lineRetentions={lineRetentions}
                                             availableRetentionOptions={
@@ -6206,8 +6201,7 @@ export default function Facturas() {
                                               replaceRetentionsMutation.isPending
                                             }
                                             saveRetentionsDisabled={
-                                              incompatibleAccountPaymentRetentions.length >
-                                                0 ||
+                                              incompatibleIncomeRetentions ||
                                               (retentionDrafts.length > 0 &&
                                                 !canRetainSelectedInvoice)
                                             }
@@ -6312,6 +6306,7 @@ export default function Facturas() {
                                   {formatSelectedInvoiceCurrency(item.total)}
                                 </td>
                                 <InvoiceLineRetentionCell
+                                  currency={selectedInvoiceCurrency}
                                   item={item}
                                   lineRetentions={lineRetentions}
                                   availableRetentionOptions={
@@ -6324,8 +6319,7 @@ export default function Facturas() {
                                     replaceRetentionsMutation.isPending
                                   }
                                   saveRetentionsDisabled={
-                                    incompatibleAccountPaymentRetentions.length >
-                                      0 ||
+                                    incompatibleIncomeRetentions ||
                                     (retentionDrafts.length > 0 &&
                                       !canRetainSelectedInvoice)
                                   }
@@ -6408,17 +6402,15 @@ export default function Facturas() {
                         Hay cambios de retenciones pendientes de guardar.
                       </div>
                     ) : null}
-                    {!canRetainSelectedInvoice ? (
+                    {retentionDisabledReason && isDraft && !qualityOnlyReversal ? (
                       <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
                         {retentionDisabledReason}
                       </div>
                     ) : null}
 
-                    {incompatibleAccountPaymentRetentions.length > 0 ? (
+                    {incompatibleIncomeRetentions && isDraft && !qualityOnlyReversal ? (
                       <div className="rounded-lg border border-rose-300 bg-rose-50 p-3 text-sm text-rose-800">
-                        Esta factura contiene retenciones incompatibles con la
-                        constancia vigente. Retírelas antes de guardar; solo se
-                        permite RT15 (15%).
+                        Retire las retenciones de renta que no corresponden al perfil fiscal del proveedor.
                       </div>
                     ) : null}
 
@@ -6473,11 +6465,7 @@ export default function Facturas() {
                                   <Badge
                                     variant="outline"
                                     className={
-                                      hasValidAccountPaymentCertificate &&
-                                      !isAccountPaymentAllowedRetention({
-                                        taxCode: retention.retentionCode,
-                                        ratePercent: retention.percentage,
-                                      })
+                                      isDraft && !supplierAllowsTaxWithholding && !isRt15Draft(retention)
                                         ? "border-rose-300 text-rose-700"
                                         : "border-emerald-300 text-emerald-700"
                                     }
@@ -6543,7 +6531,7 @@ export default function Facturas() {
                         disabled={
                           replaceRetentionsMutation.isPending ||
                           retentionsSaveConfirmed ||
-                          incompatibleAccountPaymentRetentions.length > 0 ||
+                          incompatibleIncomeRetentions ||
                           (retentionDrafts.length > 0 &&
                             !canRetainSelectedInvoice)
                         }
@@ -6586,11 +6574,11 @@ export default function Facturas() {
                       : "Proveedor no sujeto a pagos a cuenta"}
                   </p>
                   <p className="mt-1">
-                    {retentionPolicy === "rt15_only"
-                      ? "La constancia vigente permite únicamente la retención RT15 (15%)."
-                      : supplierAllowsTaxWithholding
-                        ? "Permite aplicar retenciones según normativa vigente."
-                        : "No permite retenciones para este proveedor."}
+                    {supplierAllowsTaxWithholding
+                      ? "El perfil permite retenciones de renta."
+                      : hasValidAccountPaymentCertificate
+                        ? "Con la constancia vigente, el sistema omite las retenciones de renta."
+                        : "El proveedor no permite retenciones de renta."}
                   </p>
                 </section>
 
@@ -6933,25 +6921,17 @@ export default function Facturas() {
                     </div>
                     <div className="flex justify-between gap-3">
                       <span className="text-muted-foreground">
-                        {retentionPolicy === "rt15_only"
-                          ? "Retenciones permitidas"
-                          : "Permite retención"}
+                        Permite retenciones de renta
                       </span>
                       <Badge
                         variant="outline"
                         className={
-                          retentionPolicy === "rt15_only"
-                            ? "border-blue-300 text-blue-700"
-                            : supplierAllowsTaxWithholding
-                              ? "border-emerald-300 text-emerald-700"
-                              : "border-slate-300 text-slate-600"
+                          supplierAllowsTaxWithholding
+                            ? "border-emerald-300 text-emerald-700"
+                            : "border-slate-300 text-slate-600"
                         }
                       >
-                        {retentionPolicy === "rt15_only"
-                          ? "Solo RT15 (15%)"
-                          : supplierAllowsTaxWithholding
-                            ? "Sí"
-                            : "No"}
+                        {supplierAllowsTaxWithholding ? "Sí" : "No"}
                       </Badge>
                     </div>
                     <div className="flex justify-between gap-3">

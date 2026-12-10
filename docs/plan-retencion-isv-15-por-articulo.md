@@ -4,13 +4,13 @@
 
 Al revisar una factura, el equipo vio que con constancia de pagos a cuenta vigente solo podía escoger RT15, incluso para un artículo como cemento. Esto se observa entre 00:19:04 y 00:20:43. A partir de 00:47:30, Natiana y Edwin hablaron de quitar esa regla una vez que César confirmara los conceptos. Nuvia distinguió la retención de ISV, que depende del servicio facturado, de las retenciones de renta asociadas al proveedor. El equipo propuso una alerta obligatoria con revisión humana. El listado de artículos activos y el criterio definitivo quedaron para validación de César. [Transcripción de la reunión](https://docs.google.com/document/d/1hnIXFpGmGtatCdIyFB5yIdU8u47VnCf6fwEo_qdjW-I/edit?tab=t.qy4m02181jy)
 
-## Punto de partida en demo
+## Comportamiento anterior al cambio
 
 - **Artículo.** La casilla «Permite retención» guarda un permiso general. Las altas manuales e importadas lo traen activado por defecto. Ese permiso también determina qué líneas forman la base de otras retenciones, incluida RT01. [Pantalla de artículos](../client/src/pages/Articulos.tsx) · [Alta de artículos](../server/routers/articles.ts)
 - **Proveedor.** La constancia de pagos a cuenta (CPC) vigente a la fecha de emisión deja RT15 como única opción disponible. El usuario debe agregarla. En una factura fiscal con política manual, base positiva y sin CPC vigente, el flujo actual exige RT01 del 1 % para avanzar. [Política de proveedor](../shared/supplier-documents.ts) · [Validación contable](../server/invoiceAccountingValidation.ts)
-- **Cálculo.** Al agregar una retención a una línea, la pantalla propone el subtotal y el servidor aplica el porcentaje del catálogo a la base seleccionada. La reunión menciona el ISV causado, pero no documenta un ejemplo numérico aprobado. Antes de codificar el cálculo de RT15, pedir a César el monto esperado para un servicio de **L 1,000 de subtotal y L 150 de ISV** y el tratamiento de las líneas con otra tasa. [Factura](../client/src/pages/Facturas.tsx) · [Guardado de retenciones](../server/db.ts)
+- **Cálculo.** Al agregar una retención a una línea, la pantalla propone el subtotal y el servidor aplica el porcentaje del catálogo a la base seleccionada. El ejemplo confirmado para la regla nueva es un servicio marcado con subtotal de **L 1,000** e ISV de **L 150**. La retención RT15 es **L 150**, el 15 % del subtotal íntegro de la línea. La base de RT15 queda determinada por la factura. [Factura](../client/src/pages/Facturas.tsx) · [Guardado de retenciones](../server/db.ts)
 
-## Implementación propuesta en la rama demo
+## Regla en la rama demo
 
 1. **Preparar el catálogo.** Presentar para validación los códigos activos por servicio. Distinguir los sujetos, los excluidos y los que dependen del concepto de la factura o del contrato, por ejemplo un código de «Otros gastos». Conservar la resolución de los dudosos como parte del listado. Usar códigos de artículo para aplicar la configuración y comprobar cuántos registros cambiarían antes de cargarla.
 2. **Hacer explícita la marca del artículo.** Mostrar «Aplica retención de ISV del 15 %» en alta, edición, detalle, filtros y exportación. Usar un indicador específico para RT15 y mantener la configuración necesaria para las otras retenciones con una etiqueta diferenciada. Los artículos nuevos, incluidos los importados, empiezan con RT15 desmarcado. La carga inicial marca solo códigos aprobados. Evitar convertir en RT15 todos los permisos generales ya activos. Los códigos pendientes de clasificación quedan desmarcados hasta que se actualice su ficha en el catálogo.
@@ -28,6 +28,14 @@ Al revisar una factura, el equipo vio que con constancia de pagos a cuenta vigen
 | Artículo desmarcado, incluso con CPC vigente o permiso general de retención activo | RT15 queda fuera de las opciones de esa línea y la API rechaza asignársela. |
 | Factura con dos líneas sujetas y RT15 registrada solo en una | El sistema identifica la línea faltante al guardar retenciones o avanzar, tanto desde la pantalla como por la API. Un reintento conserva una sola RT15 por línea. |
 | Alta manual, importación y reapertura de un documento histórico | Los nuevos artículos quedan desmarcados, el catálogo aprobado conserva su marca y los documentos históricos mantienen sus importes. |
-| Ejemplo numérico aprobado por César | Factura, comprobante, DMC, Tesorería y SAR concilian con el importe esperado y el neto a pagar. |
+| Servicio marcado con subtotal L 1,000 e ISV de L 150 | RT15 asciende a L 150. Para una factura con esa única línea y sin otros ajustes, el neto es L 1,000. Comprobante, DMC, Tesorería y SAR concilian con lo guardado. |
 
-La entrega funcional se prueba y se integra en `demo`. Para activar la regla se requiere el listado y el ejemplo de cálculo validados, además de identificar la base del entorno donde se realizará el piloto.
+La prueba `pnpm test:article-isv-retention:db` crea y elimina una base de prueba en la instancia local indicada por `RT15_TEST_ADMIN_URL`. Comprueba el guardado, el neto, el comprobante y el paso a revisión.
+
+## Uso y despliegue
+
+La imagen aplica `pnpm db:migrate-article-isv-retention` antes de iniciar el servidor. Si el entorno usa una cuenta de aplicación sin permisos para crear columnas, ejecutar el mismo comando previamente con la cuenta de migraciones de ese entorno. Se puede repetir. La actualización añade una marca desactivada a los artículos y permite conservar las facturas anteriores con su clasificación histórica.
+
+En un primer despliegue que también incorpore el cambio anterior de grupos financieros, aplicar previamente la [migración de grupos secundarios](grupos-financieros-secundarios.md).
+
+En **Artículos**, editar el código aprobado y activar **Aplica retención de ISV del 15 %**. En la factura, confirmar RT15 en cada línea gravada que corresponda. Para cargar el catálogo en lote queda pendiente la validación de los códigos con César. La actualización del esquema por sí sola no marca artículos. Para corregir la elegibilidad en compras futuras, editar la ficha del artículo y conservar los comprobantes e importes ya emitidos.

@@ -52,6 +52,7 @@ COPY --from=builder /app/scripts/migrate-retention-documents.ts ./scripts/migrat
 COPY --from=builder /app/scripts/migrate-legacy-manual-advances.ts ./scripts/migrate-legacy-manual-advances.ts
 COPY --from=builder /app/scripts/enable-legacy-manual-advances.ts ./scripts/enable-legacy-manual-advances.ts
 COPY --from=builder /app/scripts/migrate-secondary-financial-groups.ts ./scripts/migrate-secondary-financial-groups.ts
+COPY --from=builder /app/scripts/migrate-article-isv-retention.ts ./scripts/migrate-article-isv-retention.ts
 COPY --from=builder /app/scripts/migrate-supplier-credits.ts ./scripts/migrate-supplier-credits.ts
 COPY --from=builder /app/scripts/migrate-invoice-settlement.ts ./scripts/migrate-invoice-settlement.ts
 COPY --from=builder /app/scripts/migrate-purchase-order-billing.ts ./scripts/migrate-purchase-order-billing.ts

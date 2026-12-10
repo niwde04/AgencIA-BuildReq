@@ -868,7 +868,7 @@ export default function Proveedores() {
                         Estado
                       </th>
                       <th className="p-3 text-left text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                        Retención
+                        Retención de renta
                       </th>
                       <th className="p-3 text-left text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                         Pagos a cuenta
@@ -1161,7 +1161,7 @@ export default function Proveedores() {
               {canManageSupplierFiscalProfile ? (
                 <>
                   <div className="flex items-center justify-between rounded-md border p-3">
-                    <Label className="text-sm">Permite retención</Label>
+                    <Label className="text-sm">Permite retenciones de renta</Label>
                     <Switch
                       checked={
                         hasValidAccountPaymentCertificate

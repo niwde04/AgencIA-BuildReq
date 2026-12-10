@@ -139,6 +139,7 @@ export const articlesRouter = router({
           tipoArticulo: articleTypeSchema.optional(),
           isActive: z.boolean().optional(),
           allowsTaxWithholding: z.boolean().optional(),
+          appliesIsvRetention15: z.boolean().optional(),
           fixedAssetStatus: z.enum(["pendiente", "resuelto"]).optional(),
           projectId: z.number().int().positive().optional(),
           temporaryOnly: z.boolean().optional(),
@@ -167,6 +168,7 @@ export const articlesRouter = router({
         projectId: z.number().int().positive().nullable().optional(),
         isActive: z.boolean(),
         allowsTaxWithholding: z.boolean(),
+        appliesIsvRetention15: z.boolean().optional(),
       })
     )
     .mutation(async ({ ctx, input }) => {
@@ -230,6 +232,9 @@ export const articlesRouter = router({
         allowsTaxWithholding: input.allowsTaxWithholding,
         updatedById: ctx.user.id,
       };
+      if (input.appliesIsvRetention15 !== undefined) {
+        updateData.appliesIsvRetention15 = input.appliesIsvRetention15;
+      }
       if ("financialGroupCode" in input) {
         updateData.financialGroupCode = input.financialGroupCode || null;
       }
@@ -280,6 +285,7 @@ export const articlesRouter = router({
         tipoArticulo: articleTypeSchema.default(1),
         projectId: z.number().int().positive().nullable().optional(),
         allowsTaxWithholding: z.boolean().default(true),
+        appliesIsvRetention15: z.boolean().default(false),
         isActive: z.boolean().default(true),
       })
     )
@@ -309,6 +315,7 @@ export const articlesRouter = router({
           tipoArticulo: input.tipoArticulo,
           projectId,
           allowsTaxWithholding: input.allowsTaxWithholding,
+          appliesIsvRetention15: input.appliesIsvRetention15,
           isActive: input.isActive,
           createdById: ctx.user.id,
           updatedById: ctx.user.id,

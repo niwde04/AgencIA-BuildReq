@@ -2169,6 +2169,7 @@ export const invoiceItems = pgTable(
       .default(sql`'[]'::jsonb`)
       .notNull(),
     lineObservation: text("lineObservation"),
+    appliesIsvRetention15: boolean("appliesIsvRetention15"),
     allowsTaxWithholding: boolean("allowsTaxWithholding")
       .default(true)
       .notNull(),
@@ -3112,6 +3113,7 @@ export const sapCatalog = pgTable(
       .default(false)
       .notNull(),
     fixedAssetObservation: text("fixedAssetObservation"),
+    appliesIsvRetention15: boolean("appliesIsvRetention15").default(false).notNull(),
     allowsTaxWithholding: boolean("allowsTaxWithholding")
       .default(true)
       .notNull(),

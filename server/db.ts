@@ -210,10 +210,16 @@ import {
   getEffectiveSupplierFiscalProfile,
   getSupplierAccountPaymentCertificateStatus,
   getSupplierRetentionPolicy,
-  isAccountPaymentAllowedRetention,
   resolveInvoiceItemAllowsTaxWithholding,
   SUPPLIER_ACCOUNT_PAYMENT_CERTIFICATE_CODES,
 } from "../shared/supplier-documents";
+import {
+  articleRt15Amount,
+  getArticleRt15Issue,
+  isArticleRt15Retention,
+  isRt15Code,
+  requiresArticleRt15,
+} from "@shared/article-isv-retention";
 import { ENV } from "./_core/env";
 import {
   buildEmailPreview,
@@ -12755,6 +12761,7 @@ async function createInvoiceFromPurchaseOrderReceipt(params: {
           .select({
             itemCode: sapCatalog.itemCode,
             allowsTaxWithholding: sapCatalog.allowsTaxWithholding,
+            appliesIsvRetention15: sapCatalog.appliesIsvRetention15,
           })
           .from(sapCatalog)
           .where(inArray(sapCatalog.itemCode, catalogCodes))
@@ -12870,6 +12877,9 @@ async function createInvoiceFromPurchaseOrderReceipt(params: {
               : [],
           lineObservation: receiptItem.notes ?? null,
           allowsTaxWithholding: catalogItem?.allowsTaxWithholding ?? true,
+          appliesIsvRetention15: catalogByCode.get(
+            currentSapItemCode || originalSapItemCode || ""
+          )?.appliesIsvRetention15 === true,
           subtotal: toMoneyString4(amounts.subtotal),
           taxAmount: toMoneyString4(amounts.taxAmount),
           total: toMoneyString4(amounts.total),
@@ -15906,6 +15916,7 @@ export async function getInvoiceById(id: number) {
       .select({
         item: invoiceItems,
         catalogAllowsTaxWithholding: sapCatalog.allowsTaxWithholding,
+        catalogAppliesIsvRetention15: sapCatalog.appliesIsvRetention15,
       })
       .from(invoiceItems)
       .leftJoin(
@@ -15988,8 +15999,14 @@ export async function getInvoiceById(id: number) {
         )
       ),
   ]);
-  const items = itemRows.map(({ item, catalogAllowsTaxWithholding }) => ({
+  const useCatalogForRt15 =
+    !rows[0].qualityOnlyReversal &&
+    (rows[0].invoice.status === "borrador" || rows[0].invoice.status === "rechazada");
+  const items = itemRows.map(({ item, catalogAllowsTaxWithholding, catalogAppliesIsvRetention15 }) => ({
     ...item,
+    appliesIsvRetention15: useCatalogForRt15
+      ? catalogAppliesIsvRetention15 === true
+      : item.appliesIsvRetention15,
     allowsTaxWithholding: resolveInvoiceItemAllowsTaxWithholding({
       invoiceStatus: rows[0].invoice.status,
       snapshotAllowsTaxWithholding: item.allowsTaxWithholding,
@@ -16334,19 +16351,51 @@ export async function updateInvoiceItemAssetDetails(
 
 function buildDraftInvoiceItemTaxWithholdingSync(invoiceId: number) {
   return sql`
-    update "invoiceItems" as item
-    set "allowsTaxWithholding" = catalog."allowsTaxWithholding"
-    from "invoices" as invoice, "sapCatalog" as catalog
-    where item."invoiceId" = ${invoiceId}
-      and invoice."id" = item."invoiceId"
-      and invoice."status" in ('borrador', 'rechazada')
-      and catalog."itemCode" = coalesce(
-        nullif(item."currentSapItemCode", ''),
-        nullif(item."originalSapItemCode", '')
+    with current_marks as (
+      select line.id,
+        coalesce(catalog."allowsTaxWithholding", line."allowsTaxWithholding") as general,
+        coalesce(catalog."appliesIsvRetention15", false) as rt15
+      from "invoiceItems" as line
+      join invoices as invoice on invoice.id = line."invoiceId"
+      left join "sapCatalog" as catalog on catalog."itemCode" = coalesce(
+        nullif(line."currentSapItemCode", ''), nullif(line."originalSapItemCode", '')
       )
-      and item."allowsTaxWithholding"
-        is distinct from catalog."allowsTaxWithholding"
+      where line."invoiceId" = ${invoiceId} and invoice.status in ('borrador', 'rechazada')
+    )
+    update "invoiceItems" as item
+    set "allowsTaxWithholding" = mark.general, "appliesIsvRetention15" = mark.rt15
+    from current_marks as mark
+    where item.id = mark.id
+      and (item."allowsTaxWithholding", item."appliesIsvRetention15")
+          is distinct from (mark.general, mark.rt15)
   `;
+}
+
+async function assertSavedArticleRt15(
+  db: Pick<NonNullable<Awaited<ReturnType<typeof getDb>>>, "select">,
+  invoiceId: number
+) {
+  const items = await db.select({
+    id: invoiceItems.id,
+    currentSapItemCode: invoiceItems.currentSapItemCode,
+    originalSapItemCode: invoiceItems.originalSapItemCode,
+    itemName: invoiceItems.itemName,
+    appliesIsvRetention15: invoiceItems.appliesIsvRetention15,
+    subtotal: invoiceItems.subtotal,
+    taxCode: invoiceItems.taxCode,
+    taxBreakdown: invoiceItems.taxBreakdown,
+    taxAmount: invoiceItems.taxAmount,
+  }).from(invoiceItems).where(eq(invoiceItems.invoiceId, invoiceId));
+  if (!items.some(item => item.appliesIsvRetention15 !== null)) return;
+  const retentions = await db.select({
+    invoiceItemId: invoiceRetentions.invoiceItemId,
+    retentionCode: invoiceRetentions.retentionCode,
+    percentage: invoiceRetentions.percentage,
+    baseAmount: invoiceRetentions.baseAmount,
+    amount: invoiceRetentions.amount,
+  }).from(invoiceRetentions).where(eq(invoiceRetentions.invoiceId, invoiceId));
+  const issue = getArticleRt15Issue(items, retentions);
+  if (issue) throw new TRPCError({ code: "BAD_REQUEST", message: issue });
 }
 
 export async function reviewInvoice(id: number, reviewedById: number) {
@@ -16366,6 +16415,7 @@ export async function reviewInvoice(id: number, reviewedById: number) {
     if (!correction.rows[0]?.active) {
       await tx.execute(buildDraftInvoiceItemTaxWithholdingSync(id));
     }
+    await assertSavedArticleRt15(tx, id);
 
     const [updated] = await tx
       .update(invoices)
@@ -16414,6 +16464,7 @@ export async function submitInvoiceForAccounting(params: {
       sql`select id from invoices where id=${params.id} for update`
     );
     await assertContractualInvoiceReady(tx, params.id);
+    await assertSavedArticleRt15(tx, params.id);
     const [updated] = await tx
       .update(invoices)
       .set({
@@ -16451,6 +16502,7 @@ export async function accountInvoice(params: {
     await lockInvoiceAdvanceOrder(tx, params.id);
     await tx.execute(sql`select id from invoices where id=${params.id} for update`);
     await assertContractualInvoiceReady(tx, params.id);
+    await assertSavedArticleRt15(tx, params.id);
     const now = new Date();
     const [currentInvoice] = await tx
       .select({
@@ -16983,6 +17035,9 @@ export async function replaceInvoiceRetentions(
       throw new Error("Factura no encontrada");
     }
     const invoice = invoiceRow.invoice;
+    if (invoice.status !== "borrador" && invoice.status !== "rechazada") {
+      throw new Error("Solo se pueden editar retenciones en facturas en borrador o rechazadas");
+    }
     const hasRetentions = retentions.length > 0;
     const accountPaymentCertificate = invoiceRow.supplier?.id
       ? await findSupplierAccountPaymentCertificate(
@@ -16997,9 +17052,6 @@ export async function replaceInvoiceRetentions(
       certificateStatus: accountPaymentCertificate?.status,
       allowsTaxWithholding: invoiceRow.supplier?.allowsTaxWithholding,
     });
-    if (hasRetentions && retentionPolicy === "none") {
-      throw new Error("El proveedor no permite retención de impuestos");
-    }
     const normalizedRetentionReceiptNumber =
       retentionReceiptNumber?.trim() ||
       invoice.retentionReceiptNumber?.trim() ||
@@ -17048,6 +17100,7 @@ export async function replaceInvoiceRetentions(
       .select({
         item: invoiceItems,
         catalogAllowsTaxWithholding: sapCatalog.allowsTaxWithholding,
+        catalogAppliesIsvRetention15: sapCatalog.appliesIsvRetention15,
       })
       .from(invoiceItems)
       .leftJoin(
@@ -17058,8 +17111,9 @@ export async function replaceInvoiceRetentions(
         )
       )
       .where(eq(invoiceItems.invoiceId, invoiceId));
-    const items = itemRows.map(({ item, catalogAllowsTaxWithholding }) => ({
+    const items = itemRows.map(({ item, catalogAllowsTaxWithholding, catalogAppliesIsvRetention15 }) => ({
       ...item,
+      appliesIsvRetention15: catalogAppliesIsvRetention15 === true,
       allowsTaxWithholding: resolveInvoiceItemAllowsTaxWithholding({
         invoiceStatus: invoice.status,
         snapshotAllowsTaxWithholding: item.allowsTaxWithholding,
@@ -17073,11 +17127,11 @@ export async function replaceInvoiceRetentions(
         .reduce((sum, item) => sum + parseDecimal(item.subtotal), 0)
     );
 
-    if (hasRetentions && withholdingBase <= 0) {
-      throw new Error(
-        "La factura no tiene líneas habilitadas para retención de impuestos"
-      );
-    }
+    const totalEligibleBase = roundMoney(
+      items
+        .filter(item => item.allowsTaxWithholding !== false || requiresArticleRt15(item))
+        .reduce((sum, item) => sum + parseDecimal(item.subtotal), 0)
+    );
 
     const lineRetentionCounts = new Map<number, number>();
     const lineRetentionCatalogs = new Set<string>();
@@ -17134,12 +17188,6 @@ export async function replaceInvoiceRetentions(
       if (invoiceItemId && !invoiceItem) {
         throw new Error("La línea de factura seleccionada no existe");
       }
-      if (invoiceItem && invoiceItem.allowsTaxWithholding === false) {
-        throw new Error(
-          "La línea seleccionada no permite retención de impuestos"
-        );
-      }
-
       const catalogRetention = catalogById.get(retention.retentionCatalogId);
       if (
         !catalogRetention ||
@@ -17148,19 +17196,36 @@ export async function replaceInvoiceRetentions(
       ) {
         throw new Error("La retención seleccionada no existe o está inactiva");
       }
-      if (
-        hasValidAccountPaymentCertificate &&
-        !isAccountPaymentAllowedRetention(catalogRetention)
-      ) {
-        throw new Error(
-          "La constancia de pagos a cuenta vigente solo permite la retención RT15 (15%)"
-        );
+      const isRt15 = isRt15Code(catalogRetention.taxCode);
+      if (isRt15) {
+        if (!catalogRetention.isActive || !isArticleRt15Retention(catalogRetention)) {
+          throw new Error("Configure la retención RT15 activa con una tasa del 15 % en el catálogo.");
+        }
+        if (!invoiceItem) {
+          throw new Error("Asigne RT15 a la línea del artículo que corresponda.");
+        }
+        if (!requiresArticleRt15(invoiceItem)) {
+          throw new Error(`El artículo ${invoiceItem.currentSapItemCode || invoiceItem.itemName} no admite RT15 en esta línea.`);
+        }
+      } else {
+        if (hasValidAccountPaymentCertificate) {
+          throw new Error("La constancia de pagos a cuenta vigente excluye las retenciones de renta.");
+        }
+        if (retentionPolicy !== "manual") {
+          throw new Error("El proveedor no permite retenciones de renta.");
+        }
+        if (invoiceItem?.allowsTaxWithholding === false || withholdingBase <= 0) {
+          throw new Error("La línea o la factura no permite esta retención de renta.");
+        }
       }
 
       const allowedBase = invoiceItem
         ? roundMoney(parseDecimal(invoiceItem.subtotal))
         : withholdingBase;
       const baseAmount = parseDecimal(retention.baseAmount ?? allowedBase);
+      if (isRt15 && baseAmount !== allowedBase) {
+        throw new Error("La base de RT15 debe coincidir con el subtotal de la línea.");
+      }
       if (baseAmount <= 0) {
         throw new Error("La base de retención debe ser mayor que cero");
       }
@@ -17172,7 +17237,9 @@ export async function replaceInvoiceRetentions(
         );
       }
       const percentage = parseDecimal(catalogRetention.ratePercent);
-      const amount = roundMoney((baseAmount * percentage) / 100);
+      const amount = isRt15
+        ? articleRt15Amount(allowedBase)
+        : roundMoney((baseAmount * percentage) / 100);
       if (amount <= 0) {
         throw new Error("El monto de la retención debe ser mayor que cero");
       }
@@ -17191,6 +17258,8 @@ export async function replaceInvoiceRetentions(
       };
     });
 
+    const rt15Issue = getArticleRt15Issue(items, normalizedRetentions);
+    if (rt15Issue) throw new Error(rt15Issue);
     const retentionTotal = roundMoney(
       normalizedRetentions.reduce(
         (sum, retention) => sum + parseDecimal(retention.amount),
@@ -17201,7 +17270,7 @@ export async function replaceInvoiceRetentions(
     if (retentionTotal - total > 0.000001) {
       throw new Error("El total de retenciones no puede exceder la factura");
     }
-    if (retentionTotal - withholdingBase > 0.000001) {
+    if (retentionTotal - totalEligibleBase > 0.000001) {
       throw new Error(
         "El total de retenciones no puede exceder la base imponible de la factura"
       );
@@ -24292,6 +24361,7 @@ export type ArticleListFilters = {
   tipoArticulo?: ArticleType;
   isActive?: boolean;
   allowsTaxWithholding?: boolean;
+  appliesIsvRetention15?: boolean;
   fixedAssetStatus?: "pendiente" | "resuelto";
   projectId?: number;
   temporaryOnly?: boolean;
@@ -24385,6 +24455,10 @@ function buildArticleWhere(filters?: ArticleListFilters) {
     conditions.push(
       eq(sapCatalog.allowsTaxWithholding, filters.allowsTaxWithholding)
     );
+  }
+
+  if (filters?.appliesIsvRetention15 !== undefined) {
+    conditions.push(eq(sapCatalog.appliesIsvRetention15, filters.appliesIsvRetention15));
   }
 
   if (filters?.fixedAssetStatus) {
@@ -24498,6 +24572,7 @@ export async function updateArticle(
     projectId?: number | null;
     isActive?: boolean;
     allowsTaxWithholding?: boolean;
+    appliesIsvRetention15?: boolean;
     updatedById?: number | null;
   }
 ) {
@@ -24663,6 +24738,7 @@ export async function createArticle(data: {
   tipoArticulo: ArticleType;
   projectId?: number | null;
   allowsTaxWithholding?: boolean;
+  appliesIsvRetention15?: boolean;
   isActive?: boolean;
   createdById?: number | null;
   updatedById?: number | null;
@@ -24690,6 +24766,7 @@ export async function createArticle(data: {
     tipoArticulo: data.tipoArticulo,
     projectId: data.tipoArticulo === 3 ? (data.projectId ?? null) : null,
     allowsTaxWithholding: data.allowsTaxWithholding ?? true,
+    appliesIsvRetention15: data.appliesIsvRetention15 ?? false,
     isActive: data.isActive ?? true,
     createdById: data.createdById ?? null,
     updatedById: data.updatedById ?? data.createdById ?? null,

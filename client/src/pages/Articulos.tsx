@@ -103,6 +103,7 @@ type ArticleRecord = {
   fixedAssetIsLeasing?: boolean | null;
   fixedAssetObservation?: string | null;
   allowsTaxWithholding: boolean;
+  appliesIsvRetention15: boolean;
   isActive: boolean;
   createdAt?: string | Date | null;
   updatedAt?: string | Date | null;
@@ -140,6 +141,7 @@ type ArticleCreateFormState = {
   tipoArticulo: ArticleType;
   projectId: string;
   allowsTaxWithholding: boolean;
+  appliesIsvRetention15: boolean;
   isActive: boolean;
 };
 
@@ -162,6 +164,7 @@ const EMPTY_CREATE_ARTICLE_FORM: ArticleCreateFormState = {
   tipoArticulo: 1,
   projectId: "none",
   allowsTaxWithholding: true,
+  appliesIsvRetention15: false,
   isActive: true,
 };
 
@@ -293,6 +296,7 @@ export default function Articulos() {
   const [editPartNumber, setEditPartNumber] = useState("");
   const [editActive, setEditActive] = useState(true);
   const [editProjectId, setEditProjectId] = useState("none");
+  const [editAppliesIsvRetention15, setEditAppliesIsvRetention15] = useState(false);
   const [editAllowsTaxWithholding, setEditAllowsTaxWithholding] =
     useState(true);
   const [realItemCode, setRealItemCode] = useState("");
@@ -394,9 +398,11 @@ export default function Articulos() {
             ? undefined
             : activeFilter === "active",
       allowsTaxWithholding:
-        withholdingFilter === "all"
-          ? undefined
-          : withholdingFilter === "withholding",
+        withholdingFilter === "withholding" ? true
+          : withholdingFilter === "no-withholding" ? false : undefined,
+      appliesIsvRetention15:
+        withholdingFilter === "rt15" ? true
+          : withholdingFilter === "no-rt15" ? false : undefined,
       fixedAssetStatus:
         isPendingFixedAssetsView
           ? "pendiente"
@@ -526,6 +532,7 @@ export default function Articulos() {
     setEditProjectId(article.projectId ? String(article.projectId) : "none");
     setEditActive(article.isActive);
     setEditAllowsTaxWithholding(article.allowsTaxWithholding);
+    setEditAppliesIsvRetention15(article.appliesIsvRetention15);
     setRealItemCode(article.fixedAssetStatus === "pendiente" ? "" : article.itemCode);
     setFixedAssetDetailDraft(buildFixedAssetDraft(article));
     setFixedAssetObservationDraft(article.fixedAssetObservation ?? "");
@@ -564,6 +571,7 @@ export default function Articulos() {
           ? selectedProjectId
           : null,
       allowsTaxWithholding: createForm.allowsTaxWithholding,
+      appliesIsvRetention15: createForm.appliesIsvRetention15,
       isActive: createForm.isActive,
     });
   };
@@ -652,6 +660,7 @@ export default function Articulos() {
       projectId: editType === 3 && selectedProjectId ? selectedProjectId : null,
       isActive: editActive,
       allowsTaxWithholding: editAllowsTaxWithholding,
+      appliesIsvRetention15: editAppliesIsvRetention15,
     });
   };
 
@@ -711,7 +720,12 @@ export default function Articulos() {
             value: row => (row.isActive ? "Activo" : "Inactivo"),
           },
           {
-            header: "Retención",
+            header: "Aplica retención de ISV del 15 %",
+            value: row => (row.appliesIsvRetention15 ? "Sí" : "No"),
+            width: 30,
+          },
+          {
+            header: "Permite otras retenciones",
             value: row => (row.allowsTaxWithholding ? "Permite" : "No permite"),
           },
           {
@@ -960,12 +974,14 @@ export default function Articulos() {
           <>
             <Select value={withholdingFilter} onValueChange={setWithholdingFilter}>
               <SelectTrigger>
-                <SelectValue placeholder="Retención" />
+                <SelectValue placeholder="Retenciones" />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="all">Todos</SelectItem>
-                <SelectItem value="withholding">Permiten retención</SelectItem>
-                <SelectItem value="no-withholding">No permiten retención</SelectItem>
+                <SelectItem value="all">Todas las retenciones</SelectItem>
+                <SelectItem value="rt15">Con retención ISV 15 %</SelectItem>
+                <SelectItem value="no-rt15">Sin retención ISV 15 %</SelectItem>
+                <SelectItem value="withholding">Permiten otras retenciones</SelectItem>
+                <SelectItem value="no-withholding">Sin otras retenciones</SelectItem>
               </SelectContent>
             </Select>
 
@@ -1042,7 +1058,10 @@ export default function Articulos() {
                         Estado
                       </th>
                       <th className="p-3 text-left text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                        Retención
+                        Retención ISV 15 %
+                      </th>
+                      <th className="p-3 text-left text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                        Otras retenciones
                       </th>
                       <th className="p-3 text-left text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                         Auditoría
@@ -1151,6 +1170,7 @@ export default function Articulos() {
                             {article.isActive ? "Activo" : "Inactivo"}
                           </Badge>
                         </td>
+                        <td className="p-3">{article.appliesIsvRetention15 ? "Sí" : "No"}</td>
                         <td className="p-3">
                           <Badge
                             variant="outline"
@@ -1404,9 +1424,20 @@ export default function Articulos() {
                   }
                 />
               </div>
-              <div className="flex items-center justify-between rounded-md border p-3">
-                <Label className="text-sm">Permite retención</Label>
+              <div className="flex items-center justify-between gap-3 rounded-md border p-3">
+                <Label htmlFor="create-article-rt15" className="text-sm">Aplica retención de ISV del 15 %</Label>
                 <Switch
+                  id="create-article-rt15"
+                  checked={createForm.appliesIsvRetention15}
+                  onCheckedChange={appliesIsvRetention15 =>
+                    setCreateForm(form => ({ ...form, appliesIsvRetention15 }))
+                  }
+                />
+              </div>
+              <div className="flex items-center justify-between gap-3 rounded-md border p-3">
+                <Label htmlFor="create-article-withholding" className="text-sm">Permite otras retenciones</Label>
+                <Switch
+                  id="create-article-withholding"
                   checked={createForm.allowsTaxWithholding}
                   onCheckedChange={(allowsTaxWithholding) =>
                     setCreateForm((form) => ({
@@ -1658,9 +1689,19 @@ export default function Articulos() {
                   />
                 </div>
 
-                <div className="flex items-center justify-between rounded-md border p-3">
-                  <Label className="text-sm">Permite retención</Label>
+                <div className="flex items-center justify-between gap-3 rounded-md border p-3">
+                  <Label htmlFor="edit-article-rt15" className="text-sm">Aplica retención de ISV del 15 %</Label>
                   <Switch
+                    id="edit-article-rt15"
+                    checked={editAppliesIsvRetention15}
+                    disabled={!canEditSelectedArticleCatalog}
+                    onCheckedChange={setEditAppliesIsvRetention15}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-3 rounded-md border p-3">
+                  <Label htmlFor="edit-article-withholding" className="text-sm">Permite otras retenciones</Label>
+                  <Switch
+                    id="edit-article-withholding"
                     checked={editAllowsTaxWithholding}
                     disabled={!canEditSelectedArticleCatalog}
                     onCheckedChange={setEditAllowsTaxWithholding}

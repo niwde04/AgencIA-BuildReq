@@ -1,5 +1,7 @@
 type TreasuryPaymentReportCurrency = "HNL" | "USD";
 
+import { isRt15Code } from "../../../shared/article-isv-retention";
+
 type TreasuryPaymentReportRetention = {
   retentionCode?: string | null;
   retentionErpCode?: string | null;
@@ -175,7 +177,7 @@ function retentionBreakdown(retentions: TreasuryPaymentReportRetention[] = []) {
       retention.description,
     ]).toLocaleUpperCase("es-HN");
     const percentage = toNumber(retention.percentage);
-    if (text.includes("ISV")) {
+    if (isRt15Code(retention.retentionCode) || text.includes("ISV")) {
       retIsv += amount;
     } else if (Math.abs(percentage - 1) < 0.0001 || text.includes("1%")) {
       retIsr1 += amount;

@@ -28,6 +28,7 @@ export type FixedAssetsExportFilters = {
   search?: string;
   isActive?: boolean;
   allowsTaxWithholding?: boolean;
+  appliesIsvRetention15?: boolean;
   fixedAssetStatus?: "pendiente" | "resuelto";
   projectId?: number;
   temporaryOnly?: boolean;
@@ -47,6 +48,7 @@ export async function collectFixedAssetsExport<T>(
     search: filters.search,
     isActive: filters.isActive,
     allowsTaxWithholding: filters.allowsTaxWithholding,
+    appliesIsvRetention15: filters.appliesIsvRetention15,
     fixedAssetStatus: filters.fixedAssetStatus,
     projectId: filters.projectId,
     temporaryOnly: filters.temporaryOnly,

@@ -47,10 +47,19 @@ describe("preprinted retention concepts", () => {
     expect(concepts[0]).toMatchObject({
       retentionCatalogId: "15",
       baseAmount: 300.01,
-      amount: 45.0014,
+      amount: 45.0016,
       sourceCount: 2,
     });
     expect(concepts[0]?.amount).not.toBe(45.0015);
+  });
+
+  it("preserves the original saved RT15 and calculates the amount only when it is missing", () => {
+    const [concept] = consolidateRetentionsForPrint([
+      retention({ baseAmount: "8.9370", amount: "1.3405" }),
+      retention({ baseAmount: "8.9370" }),
+      retention({ baseAmount: "8.9370", amount: 0 }),
+    ]);
+    expect(concept.amount).toBe(2.6811);
   });
 
   it("keeps different catalog concepts separate even with the same rate", () => {

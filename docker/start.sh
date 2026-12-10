@@ -6,4 +6,5 @@ if [ "${RUN_DB_PUSH:-false}" = "true" ]; then
   pnpm db:push
 fi
 
+pnpm db:migrate-article-isv-retention
 exec node dist/index.js

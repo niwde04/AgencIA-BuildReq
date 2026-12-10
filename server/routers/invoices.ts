@@ -26,7 +26,7 @@ import {
 } from "@shared/fixed-assets";
 import {
   assertInvoicePendingAccounting,
-  assertRequiredMissingCpcRetention,
+  assertInvoiceFiscalRetentions,
   assertReversalQualityRecorded,
   assertUnrestrictedInvoiceEdit,
 } from "../invoiceAccountingValidation";
@@ -268,7 +268,7 @@ function assertInvoiceReadyForReview(
       });
     }
   }
-  assertRequiredMissingCpcRetention(detail);
+  assertInvoiceFiscalRetentions(detail);
   if ((detail.retentions?.length ?? 0) > 0) {
     assertRetentionFiscalData(invoice, true);
   }
@@ -1162,7 +1162,7 @@ export const invoicesRouter = router({
           code: "BAD_REQUEST",
           message: "Solo se pueden enviar facturas revisadas",
         });
-      assertRequiredMissingCpcRetention(detail);
+      assertInvoiceFiscalRetentions(detail);
       return db.submitInvoiceForAccounting({
         id: input.id,
         submittedById: ctx.user.id,
@@ -1195,7 +1195,7 @@ export const invoicesRouter = router({
       }
       assertInvoicePendingAccounting(detail);
       assertReversalQualityRecorded(detail);
-      assertRequiredMissingCpcRetention(detail);
+      assertInvoiceFiscalRetentions(detail);
 
       return db.accountInvoice({
         id: input.id,

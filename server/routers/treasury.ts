@@ -23,7 +23,7 @@ import { listInvoiceAccountingQueue } from "../invoiceAccounting";
 import {
   assertInvoicePendingAccounting,
   assertReversalQualityRecorded,
-  assertRequiredMissingCpcRetention,
+  assertInvoiceFiscalRetentions,
 } from "../invoiceAccountingValidation";
 
 type User = treasury.TreasuryActor;
@@ -598,7 +598,7 @@ export const treasuryRouter = router({
       }
       assertInvoicePendingAccounting(detail);
       assertReversalQualityRecorded(detail);
-      assertRequiredMissingCpcRetention(detail);
+      assertInvoiceFiscalRetentions(detail);
       return db.accountInvoice({
         id: input.id,
         accountedById: ctx.user.id,

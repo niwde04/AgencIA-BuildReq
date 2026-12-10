@@ -2,6 +2,7 @@ import {
   getDocumentTypeCodeFromNumber,
   getDocumentTypeLabelFromNumber,
 } from "./invoices";
+import { isRt15Code } from "./article-isv-retention";
 import type { PurchaseOrderTaxBreakdownEntry } from "./purchase-orders";
 import { roundPurchaseOrderMoney } from "./purchase-orders";
 import type { InvoiceDocumentAdjustmentType } from "./invoice-document-adjustments";
@@ -445,7 +446,7 @@ function summarizeRetentions(retentions: DmcReportSourceRetention[]) {
     const percentage = toNumber(retention.percentage);
     summary.totalRetencion += amount;
 
-    if (text.includes("ISV")) {
+    if (isRt15Code(retention.retentionCode) || text.includes("ISV")) {
       summary.retIsv += amount;
       summary.criterioRetIsv.push(label);
     } else if (isRate(percentage, 1) || text.includes("1%")) {
@@ -688,9 +689,28 @@ function buildDetailRows(
         money(invoice.otherRetentionTotal) -
         money(invoice.documentDiscountTotal)
     );
+  const itemIds = new Set(invoice.items.map(item => item.id));
+  const lineRt15 = new Map<number, number>();
+  const lineLabels = new Map<number, string[]>();
+  const documentIsvLabels: string[] = [];
+  let assignedRt15 = 0;
+  for (const retention of invoice.retentions) {
+    const itemId = retention.invoiceItemId;
+    if (isRt15Code(retention.retentionCode) && itemId != null && itemIds.has(itemId)) {
+      const amount = money(retention.amount);
+      lineRt15.set(itemId, money((lineRt15.get(itemId) ?? 0) + amount));
+      const labels = lineLabels.get(itemId) ?? [];
+      labels.push(retentionLabel(retention));
+      lineLabels.set(itemId, labels);
+      assignedRt15 += amount;
+    } else if (isRt15Code(retention.retentionCode) || retentionText(retention).includes("ISV")) {
+      documentIsvLabels.push(retentionLabel(retention));
+    }
+  }
+  // Los importes históricos a nivel de documento siguen la distribución original.
   const totalFacturaByItem = allocateMoney(invoiceTotal, itemTotalWeights);
-  const totalRetentionByItem = allocateMoney(totalRetention, itemTotalWeights);
-  const netPayableByItem = allocateMoney(netPayable, itemTotalWeights);
+  const otherRetentionsByItem = allocateMoney(money(totalRetention - assignedRt15), itemTotalWeights);
+  const netBeforeLineRt15 = allocateMoney(money(netPayable + assignedRt15), itemTotalWeights);
   const retIsr1ByItem = allocateMoney(
     invoiceRetentions.retIsr1,
     itemSubtotalWeights
@@ -704,7 +724,7 @@ function buildDetailRows(
     itemSubtotalWeights
   );
   const retIsvByItem = allocateMoney(
-    invoiceRetentions.retIsv,
+    money(invoiceRetentions.retIsv - assignedRt15),
     itemSubtotalWeights
   );
   const oceBaseByItem = allocateMoney(
@@ -714,6 +734,7 @@ function buildDetailRows(
 
   return invoice.items.map((item, itemIndex) => {
     const taxes = summarizeTaxes([item]);
+    const itemRt15 = lineRt15.get(item.id) ?? 0;
     const baseIsv0 =
       invoice.hasOceExemption === true
         ? oceBaseByItem[itemIndex]
@@ -745,9 +766,10 @@ function buildDetailRows(
       retIsr1: retIsr1ByItem[itemIndex],
       retIsr12_5: retIsr12_5ByItem[itemIndex],
       retIsr25: retIsr25ByItem[itemIndex],
-      retIsv: retIsvByItem[itemIndex],
-      totalRetencion: totalRetentionByItem[itemIndex],
-      netoPagar: netPayableByItem[itemIndex],
+      criterioRetIsv: joinUnique([...documentIsvLabels, ...(lineLabels.get(item.id) ?? [])]),
+      retIsv: money(retIsvByItem[itemIndex] + itemRt15),
+      totalRetencion: money(otherRetentionsByItem[itemIndex] + itemRt15),
+      netoPagar: money(netBeforeLineRt15[itemIndex] - itemRt15),
     };
   });
 }

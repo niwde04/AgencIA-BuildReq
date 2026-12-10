@@ -5,8 +5,6 @@ export const SUPPLIER_ACCOUNT_PAYMENT_CERTIFICATE_CODES = [
   "constancia_de_pagos_a_cuenta",
 ] as const;
 
-export const ACCOUNT_PAYMENT_ALLOWED_RETENTION_TAX_CODE = "RT15";
-export const ACCOUNT_PAYMENT_ALLOWED_RETENTION_RATE_PERCENT = 15;
 export const MISSING_CPC_REQUIRED_RETENTION_TAX_CODE = "RT01";
 export const MISSING_CPC_REQUIRED_RETENTION_RATE_PERCENT = 1;
 const MISSING_CPC_REQUIRED_RETENTION_LEGACY_TAX_CODES = new Set([
@@ -19,7 +17,7 @@ export type SupplierAccountPaymentCertificateStatus =
   | "vencido"
   | "futuro"
   | "sin_vencimiento";
-export type SupplierRetentionPolicy = "rt15_only" | "manual" | "none";
+export type SupplierRetentionPolicy = "manual" | "none";
 export type InvoiceRetentionEligibilityStatus =
   | "borrador"
   | "revisada"
@@ -80,22 +78,6 @@ export function getSupplierAccountPaymentCertificateStatus(
   return "vigente";
 }
 
-export function isAccountPaymentAllowedRetention(value: {
-  taxCode?: string | null;
-  ratePercent?: string | number | null;
-}) {
-  const taxCode = String(value.taxCode ?? "")
-    .trim()
-    .toUpperCase();
-  const ratePercent = Number(value.ratePercent);
-  return (
-    taxCode === ACCOUNT_PAYMENT_ALLOWED_RETENTION_TAX_CODE &&
-    Number.isFinite(ratePercent) &&
-    Math.abs(ratePercent - ACCOUNT_PAYMENT_ALLOWED_RETENTION_RATE_PERCENT) <
-      0.000001
-  );
-}
-
 export function isMissingCpcRequiredRetention(value: {
   taxCode?: string | null;
   ratePercent?: string | number | null;
@@ -152,7 +134,7 @@ export function getSupplierRetentionPolicy(value: {
   certificateStatus?: SupplierAccountPaymentCertificateStatus | null;
   allowsTaxWithholding?: boolean | null;
 }): SupplierRetentionPolicy {
-  if (value.certificateStatus === "vigente") return "rt15_only";
+  if (value.certificateStatus === "vigente") return "none";
   return value.allowsTaxWithholding !== false ? "manual" : "none";
 }
 

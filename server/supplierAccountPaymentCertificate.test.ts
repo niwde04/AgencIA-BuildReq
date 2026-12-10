@@ -3,7 +3,6 @@ import {
   getEffectiveSupplierFiscalProfile,
   getSupplierAccountPaymentCertificateStatus,
   getSupplierRetentionPolicy,
-  isAccountPaymentAllowedRetention,
   isMissingCpcRequiredRetention,
   isSupplierAccountPaymentCertificateCode,
   normalizeSupplierDocumentTypeCode,
@@ -57,27 +56,6 @@ describe("supplier account payment certificates", () => {
     ).toBe("vencido");
   });
 
-  it("allows only the RT15 catalog entry with the exact 15 percent rate", () => {
-    expect(
-      isAccountPaymentAllowedRetention({
-        taxCode: "rt15",
-        ratePercent: "15.0000",
-      })
-    ).toBe(true);
-    expect(
-      isAccountPaymentAllowedRetention({
-        taxCode: "RT01",
-        ratePercent: "15.0000",
-      })
-    ).toBe(false);
-    expect(
-      isAccountPaymentAllowedRetention({
-        taxCode: "RT15",
-        ratePercent: "10.0000",
-      })
-    ).toBe(false);
-  });
-
   it("recognizes RT01 and the legacy RT1 code at one percent as the required retention without CPC", () => {
     expect(
       isMissingCpcRequiredRetention({
@@ -127,7 +105,7 @@ describe("supplier account payment certificates", () => {
       requiresMissingCpcRetention({
         isFiscalDocument: true,
         certificateStatus: null,
-        retentionPolicy: "rt15_only",
+        retentionPolicy: "none",
         withholdingBase: 100,
       })
     ).toBe(false);
@@ -194,7 +172,7 @@ describe("supplier account payment certificates", () => {
         certificateStatus: "vigente",
         allowsTaxWithholding: false,
       })
-    ).toBe("rt15_only");
+    ).toBe("none");
     expect(
       getSupplierRetentionPolicy({
         certificateStatus: "vencido",

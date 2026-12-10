@@ -982,6 +982,32 @@ describe("BuildReq - Articles catalog", () => {
     updateArticleSpy.mockRestore();
   });
 
+  it("Defaults new articles to no RT15 and can opt a service in independently of other retentions", async () => {
+    const caller = appRouter.createCaller(createAdminCentralContext().ctx);
+    const create = vi.spyOn(db, "createArticle")
+      .mockImplementation(async data => ({ id: 50, ...data }) as any);
+    const update = vi.spyOn(db, "updateArticle")
+      .mockImplementation(async (id, data) => ({ id, ...data }) as any);
+    try {
+      const article = {
+        description: "Alquiler de equipo", itemGroup: "0905", unit: "und",
+        tipoArticulo: 2 as const, isActive: true, allowsTaxWithholding: false,
+      };
+      const ordinary = await caller.articles.create(article);
+      expect(ordinary.appliesIsvRetention15).toBe(false);
+      const marked = await caller.articles.create({ ...article, appliesIsvRetention15: true });
+      expect(marked).toMatchObject({ appliesIsvRetention15: true, allowsTaxWithholding: false });
+      const legacyClient = { id: 50, tipoArticulo: 2 as const, isActive: true, allowsTaxWithholding: true };
+      await caller.articles.update(legacyClient);
+      expect(update.mock.lastCall?.[1]).not.toHaveProperty("appliesIsvRetention15");
+      await caller.articles.update({ ...legacyClient, appliesIsvRetention15: false });
+      expect(update.mock.lastCall?.[1]).toMatchObject({ appliesIsvRetention15: false });
+    } finally {
+      create.mockRestore();
+      update.mockRestore();
+    }
+  });
+
   it("Rejects inactive financial groups on articles", async () => {
     const caller = appRouter.createCaller(createAdminCentralContext().ctx);
     const financialGroupSpy = vi
@@ -1058,6 +1084,7 @@ describe("BuildReq - Articles catalog", () => {
         tipoArticulo: 2,
         isActive: true,
         allowsTaxWithholding: true,
+        appliesIsvRetention15: false,
         page: 1,
         pageSize: 25,
       })
@@ -1073,6 +1100,7 @@ describe("BuildReq - Articles catalog", () => {
       tipoArticulo: 2,
       isActive: true,
       allowsTaxWithholding: true,
+      appliesIsvRetention15: false,
       page: 1,
       pageSize: 25,
     });
@@ -17104,7 +17132,7 @@ describe("BuildReq - Invoices", () => {
       expirationDate: new Date("2026-12-31T12:00:00"),
       status: "vigente",
     },
-    retentionPolicy: "rt15_only",
+    retentionPolicy: "none",
   } as any;
 
   it.each([
