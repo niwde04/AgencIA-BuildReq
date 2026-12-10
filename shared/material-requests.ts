@@ -113,7 +113,33 @@ export type SapTranslationDuplicateCandidate = {
   quantity?: string | number | null;
   unit?: string | null;
   sapItemCode?: string | null;
+  sapItemDescription?: string | null;
 };
+
+export const TEMPORARY_FIXED_ASSET_SAP_NAME = "ACTIVO FIJO TEMPORAL";
+
+function normalizeSapPlaceholderText(value: unknown) {
+  return String(value ?? "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toUpperCase();
+}
+
+// "ACTIVO FIJO TEMPORAL" es un código comodín: varias líneas distintas de una
+// requisición lo comparten a propósito, y cada unidad recibe su propio código
+// OC-<proyecto>-NNNN en la orden de compra. Se reconoce por código o por
+// descripción, como en las pantallas de solicitudes y órdenes de compra.
+export function isTemporaryFixedAssetSapArticle(article: {
+  sapItemCode?: string | null;
+  sapItemDescription?: string | null;
+}) {
+  return (
+    normalizeSapPlaceholderText(article.sapItemCode) ===
+      TEMPORARY_FIXED_ASSET_SAP_NAME ||
+    normalizeSapPlaceholderText(article.sapItemDescription) ===
+      TEMPORARY_FIXED_ASSET_SAP_NAME
+  );
+}
 
 export function findOtherItemsWithSapCode(
   items: SapTranslationDuplicateCandidate[],
@@ -122,10 +148,12 @@ export function findOtherItemsWithSapCode(
 ) {
   const normalizedSapItemCode = sapItemCode.trim().toLowerCase();
   if (!normalizedSapItemCode) return [];
+  if (isTemporaryFixedAssetSapArticle({ sapItemCode })) return [];
 
   return items.filter(
     item =>
       item.id !== itemId &&
-      item.sapItemCode?.trim().toLowerCase() === normalizedSapItemCode
+      item.sapItemCode?.trim().toLowerCase() === normalizedSapItemCode &&
+      !isTemporaryFixedAssetSapArticle(item)
   );
 }
