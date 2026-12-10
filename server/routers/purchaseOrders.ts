@@ -6,6 +6,7 @@ import { listPurchaseOrdersPage } from "../paginatedLists";
 import { purchaseOrderDecisionError } from "../orderFinancialClassification";
 import {
   procurementProcedure as protectedProcedure,
+  transactionalProcurementProcedure,
   publicProcedure,
   router,
 } from "../_core/trpc";
@@ -862,7 +863,7 @@ export const purchaseOrdersRouter = router({
       });
     }),
 
-  createFromPurchaseRequest: protectedProcedure
+  createFromPurchaseRequest: transactionalProcurementProcedure
     .input(
       z
         .object({
@@ -1233,7 +1234,7 @@ export const purchaseOrdersRouter = router({
       };
     }),
 
-  createUnifiedFromPurchaseRequests: protectedProcedure
+  createUnifiedFromPurchaseRequests: transactionalProcurementProcedure
     .input(
       z
         .object({
@@ -1582,6 +1583,7 @@ export const purchaseOrdersRouter = router({
         throw new TRPCError({
           code: "BAD_REQUEST",
           message: purchaseOrderDecisionError(error, "No se pudo registrar la decisión"),
+          cause: error,
         });
       }
 
@@ -2746,6 +2748,7 @@ export const purchaseOrdersRouter = router({
         throw new TRPCError({
           code: "BAD_REQUEST",
           message: purchaseOrderDecisionError(error, "No se pudo emitir la orden de compra"),
+          cause: error,
         });
       }
     }),

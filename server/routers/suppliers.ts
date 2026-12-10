@@ -420,6 +420,21 @@ export const suppliersRouter = router({
       });
     }),
 
+  setActive: protectedProcedure
+    .input(z.object({ id: z.number().int().positive(), isActive: z.boolean() }))
+    .mutation(({ ctx, input }) => {
+      if (!canCreateSupplierCatalog(ctx.user)) {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "Solo el superadmin o Administración Central puede cambiar el estado del proveedor.",
+        });
+      }
+      return db.updateSupplier(input.id, {
+        isActive: input.isActive,
+        updatedById: ctx.user.id,
+      });
+    }),
+
   update: protectedProcedure
     .input(
       z.object({

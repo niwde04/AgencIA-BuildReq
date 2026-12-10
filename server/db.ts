@@ -447,6 +447,13 @@ export async function getDb(): Promise<ReturnType<typeof drizzle> | null> {
   return _db;
 }
 
+export async function withProcurementTransaction<T>(operation: () => Promise<T>): Promise<T> {
+  if (databaseTransactionScope.getStore()) return operation();
+  const db = await getDb();
+  if (!db) throw new Error("DB not available");
+  return db.transaction(tx => databaseTransactionScope.run(tx as any, operation));
+}
+
 export const DUPLICATE_SUPPLIER_FISCAL_INVOICE_MESSAGE =
   "El número de factura fiscal ya está registrado para este proveedor";
 
@@ -25517,8 +25524,10 @@ const supplierOptionsCache = new Map<
   { expiresAt: number; value: Supplier[] }
 >();
 const supplierOptionsPending = new Map<string, Promise<Supplier[]>>();
+let supplierOptionsGeneration = 0;
 
 function invalidateSupplierOptionsCache() {
+  supplierOptionsGeneration++;
   supplierOptionsCache.clear();
   supplierOptionsPending.clear();
 }
@@ -25556,7 +25565,7 @@ export async function listSupplierOptions(params?: {
   search?: string;
   limit?: number;
   cacheKey?: string;
-}) {
+}): Promise<Supplier[]> {
   const normalizedSearch = normalizeSearchInput(params?.search ?? "");
   const limit = Math.min(Math.max(params?.limit ?? 30, 1), 2_000);
   const cacheKey =
@@ -25570,6 +25579,7 @@ export async function listSupplierOptions(params?: {
   const pending = supplierOptionsPending.get(cacheKey);
   if (pending) return pending;
 
+  const generation = supplierOptionsGeneration;
   const load = (async () => {
     const db = await getDb();
     if (!db) return [];
@@ -25604,13 +25614,17 @@ export async function listSupplierOptions(params?: {
         asc(suppliers.name)
       )
       .limit(limit);
-    return rememberSupplierOptions(cacheKey, rows);
+    return generation === supplierOptionsGeneration
+      ? rememberSupplierOptions(cacheKey, rows)
+      : listSupplierOptions(params);
   })();
   supplierOptionsPending.set(cacheKey, load);
   try {
     return await load;
   } finally {
-    supplierOptionsPending.delete(cacheKey);
+    if (supplierOptionsPending.get(cacheKey) === load) {
+      supplierOptionsPending.delete(cacheKey);
+    }
   }
 }
 
@@ -25789,6 +25803,7 @@ export async function createSupplier(data: InsertSupplier) {
 export async function updateSupplier(
   id: number,
   data: {
+    isActive?: boolean;
     isLocal?: boolean | null;
     name?: string;
     email?: string | null;
@@ -25809,7 +25824,7 @@ export async function updateSupplier(
     .returning();
 
   if (!supplier) {
-    throw new Error("Proveedor no encontrado");
+    throw new TRPCError({ code: "NOT_FOUND", message: "Proveedor no encontrado" });
   }
 
   invalidateSupplierOptionsCache();
@@ -25868,7 +25883,6 @@ export async function importSupplierExcel(
     address: sql`excluded."address"`,
     allowsTaxWithholding: sql`excluded."allowsTaxWithholding"`,
     subjectToAccountPayments: sql`excluded."subjectToAccountPayments"`,
-    isActive: sql`excluded."isActive"`,
     demoBatchKey: sql`excluded."demoBatchKey"`,
     updatedAt: sql`excluded."updatedAt"`,
     ...(auditUserId !== null
@@ -26764,7 +26778,6 @@ export async function importDemoData(
           target: suppliers.supplierCode,
           set: {
             name: sql`excluded."name"`,
-            isActive: sql`excluded."isActive"`,
             demoBatchKey: sql`excluded."demoBatchKey"`,
             updatedAt: sql`excluded."updatedAt"`,
           },

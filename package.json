@@ -10,6 +10,7 @@
     "check": "tsc --noEmit",
     "format": "prettier --write .",
     "test": "vitest run",
+    "test:supplier-status:db": "tsx scripts/test-inactive-supplier-documents-db.ts",
     "test:internal-relocations:db": "tsx scripts/test-internal-relocations-db.ts",
     "test:inventory-pending:db": "tsx scripts/test-inventory-pending-db.ts",
     "test:inventory-unit-regularization:db": "tsx scripts/test-inventory-unit-regularization-db.ts",
