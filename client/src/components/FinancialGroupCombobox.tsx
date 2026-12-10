@@ -18,6 +18,7 @@ import { useMemo, useState } from "react";
 
 export type FinancialGroupOption = {
   financialGroupCode: string;
+  level4Code?: string | null;
   financialGroupDescription: string;
   codN2: string;
   nivel2: string;
@@ -57,8 +58,9 @@ export function FinancialGroupCombobox({
     () => options.find(option => option.financialGroupCode === value),
     [options, value]
   );
-  const label =
-    selectedOption?.financialGroupDescription ||
+  const label = selectedOption
+    ? `${selectedOption.codN2} / ${selectedOption.level4Code ?? selectedOption.financialGroupCode} · ${selectedOption.financialGroupDescription}`
+    :
     selectedDescription ||
     "Seleccione un grupo financiero";
 
@@ -80,9 +82,7 @@ export function FinancialGroupCombobox({
               !value && "text-muted-foreground"
             )}
           >
-            {showCode && value
-              ? `${value} · ${selectedOption?.financialGroupDescription || selectedDescription || "Grupo financiero"}`
-              : label}
+            {label}
           </span>
           <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 text-muted-foreground" />
         </Button>
@@ -127,7 +127,7 @@ export function FinancialGroupCombobox({
               {options.map(option => (
                 <CommandItem
                   key={option.financialGroupCode}
-                  value={`${option.financialGroupDescription} ${option.financialGroupCode} ${option.codN2} ${option.nivel2}`}
+                  value={`${option.financialGroupDescription} ${option.level4Code ?? option.financialGroupCode} ${option.codN2} ${option.nivel2} ${option.financialGroupCode}`}
                   onSelect={() => {
                     onChange(
                       option.financialGroupCode,
@@ -145,11 +145,9 @@ export function FinancialGroupCombobox({
                     )}
                   />
                   <span className="min-w-0">
-                    {showCode ? (
-                      <span className="block font-mono text-xs font-medium">
-                        {option.financialGroupCode}
-                      </span>
-                    ) : null}
+                    <span className="block font-mono text-xs font-medium">
+                      N2 {option.codN2} · N4 {option.level4Code ?? option.financialGroupCode}
+                    </span>
                     <span
                       className={
                         showCode

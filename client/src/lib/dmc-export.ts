@@ -513,6 +513,7 @@ function buildSystemPurchaseOrderSheet(
         row.deliveryDate ? new Date(row.deliveryDate) : null,
         row.destination,
         row.status,
+        row.financialLevel2Code ?? "",
       ])
     ),
   ];

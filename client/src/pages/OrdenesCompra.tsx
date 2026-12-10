@@ -1,4 +1,5 @@
 import { trpc } from "@/lib/trpc";
+import { LineFinancialClassification } from "@/components/LineFinancialClassification";
 import { DataPagination } from "@/components/DataPagination";
 import { CompactProcurementApprovalPanel } from "@/components/CompactProcurementApprovalPanel";
 import { ProjectFilterSelect } from "@/components/ProjectFilterSelect";
@@ -5924,6 +5925,7 @@ export default function OrdenesCompra() {
                           draft.itemName ??
                           getTemporaryFixedAssetRequestedName(item) ??
                           "";
+                        const classification = item.financialClassification ?? item.financialPreview?.classification;
                         const lineAmounts = calculatePurchaseOrderLineAmounts({
                           quantity: draft.quantity,
                           unitPrice: draft.unitPrice,
@@ -5980,6 +5982,8 @@ export default function OrdenesCompra() {
                                   Original: {item.originalSapItemCode}
                                 </div>
                               )}
+                              <LineFinancialClassification value={classification} preview={!item.financialClassification}
+                                problem={item.financialPreview?.problem} />
                               {item.receiptClosed ? (
                                 <div className="mt-2">
                                   <Badge

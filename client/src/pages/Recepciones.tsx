@@ -1,4 +1,5 @@
 import { trpc } from "@/lib/trpc";
+import { LineFinancialClassification } from "@/components/LineFinancialClassification";
 import { DataPagination } from "@/components/DataPagination";
 import { TransferReceiptSourceSelector } from "@/components/TransferReceiptSourceSelector";
 import {
@@ -8424,6 +8425,7 @@ export default function Recepciones() {
                                 <div className="font-semibold">
                                   {item.itemName}
                                 </div>
+                                <LineFinancialClassification value={item.financialClassification} />
                                 {receiptDetail.receipt.sourceType ===
                                 "purchase_order" ? (
                                   <div className="mt-2 grid gap-2 text-xs lg:grid-cols-2">

@@ -12,6 +12,7 @@ export type DmcCellValue = string | number | Date | null;
 
 export const DMC_COLUMNS = [
   { key: "numeroRegistro", header: "N° REGISTRO", width: 14, numFmt: "#,##0" },
+  { key: "financialLevel2Code", header: "Código financiero nivel 2", width: 20 },
   { key: "codFinanzas", header: "Cod_Finanzas", width: 16 },
   {
     key: "nombreGrupoFinanciero",
@@ -124,6 +125,7 @@ export type DmcReportSourceItem = {
   sapItemCode?: string | null;
   articleDescription?: string | null;
   subProjectLabel?: string | null;
+  financialGroupLevel2Code?: string | null;
   financialGroupCode?: string | null;
   financialGroupDescription?: string | null;
   taxCode?: string | null;
@@ -559,6 +561,7 @@ function buildInvoiceRow(
 
   return {
     numeroRegistro: index + 1,
+    financialLevel2Code: "",
     codFinanzas: "",
     nombreGrupoFinanciero: "",
     codigoSap: "",
@@ -721,6 +724,7 @@ function buildDetailRows(
 
     return {
       ...invoiceRow,
+      financialLevel2Code: item.financialGroupLevel2Code ?? "",
       codFinanzas: item.financialGroupCode ?? "",
       nombreGrupoFinanciero: item.financialGroupDescription ?? "",
       codigoSap: item.sapItemCode ?? "",

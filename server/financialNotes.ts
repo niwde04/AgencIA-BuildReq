@@ -47,7 +47,11 @@ export type NoteActor = ProjectScopedUser & { id: number };
 export type FinancialNote = typeof financialNotes.$inferSelect;
 export type NoteConcept = typeof financialNoteConcepts.$inferSelect & {
   financialGroupDescription?: string | null;
+  financialN2?: string | null;
+  financialN4?: string | null;
 };
+const conceptGroupFields = sql`g."financialGroupDescription", g."codN2" as "financialN2",
+  coalesce(g."level4Code", g."financialGroupCode") as "financialN4"`;
 export type NoteLine = typeof financialNoteLines.$inferSelect;
 type InvoiceRow = {
   id: number;
@@ -162,7 +166,7 @@ export async function listNoteConcepts(input: {
   const page = Math.min(input.page ?? 1, totalPages);
   const items = await noteRows<NoteConcept>(
     db,
-    sql`select c.*, g."financialGroupDescription" from "financialNoteConcepts" c left join "financialGroups" g on g."financialGroupCode" = c."financialGroupCode" where ${filter} order by c.code, c.id limit ${pageSize} offset ${(page - 1) * pageSize}`
+    sql`select c.*, ${conceptGroupFields} from "financialNoteConcepts" c left join "financialGroups" g on g."financialGroupCode" = c."financialGroupCode" where ${filter} order by c.code, c.id limit ${pageSize} offset ${(page - 1) * pageSize}`
   );
   return { items, total: total as number, page, pageSize, totalPages };
 }
@@ -580,7 +584,7 @@ async function prepareLines(
 ) {
   const concepts = await noteRows<NoteConcept>(
     tx,
-    sql`select c.*,g."financialGroupDescription" from "financialNoteConcepts" c left join "financialGroups" g on g."financialGroupCode"=c."financialGroupCode" where c.id=any(${sql.param(lines.map(l => l.conceptId))}::int[]) for share of c`
+    sql`select c.*, ${conceptGroupFields} from "financialNoteConcepts" c left join "financialGroups" g on g."financialGroupCode"=c."financialGroupCode" where c.id=any(${sql.param(lines.map(l => l.conceptId))}::int[]) for share of c`
   );
   const taxCodes = lines.flatMap(l => (l.taxCode ? [l.taxCode] : []));
   const taxes = await noteRows(
@@ -633,7 +637,7 @@ async function prepareLines(
       conceptId: concept.id,
       code: concept.code,
       description: concept.description,
-      financialGroupCode: concept.financialGroupCode,
+      financialGroupCode: concept.financialN4 ?? null,
       financialGroupDescription: concept.financialGroupDescription ?? null,
       baseAmount: noteMoneyString(noteMoneyUnits(line.baseAmount)),
       taxCode: line.taxCode || null,
@@ -1134,7 +1138,7 @@ export async function createSupplierReturnNote(
     );
   const [concept] = await noteRows<NoteConcept>(
     tx,
-    sql`select c.*,g."financialGroupDescription" from "financialNoteConcepts" c left join "financialGroups" g on g."financialGroupCode"=c."financialGroupCode" where c.type='credit' and c.code='NC-C01' and c."isActive"`
+    sql`select c.*, ${conceptGroupFields} from "financialNoteConcepts" c left join "financialGroups" g on g."financialGroupCode"=c."financialGroupCode" where c.type='credit' and c.code='NC-C01' and c."isActive"`
   );
   if (!concept) bad("Active el concepto NC-C01 para procesar devoluciones");
   const lines = rows.map(row => {
@@ -1155,7 +1159,7 @@ export async function createSupplierReturnNote(
       conceptId: concept.id,
       code: concept.code,
       description: concept.description,
-      financialGroupCode: concept.financialGroupCode,
+      financialGroupCode: concept.financialN4 ?? null,
       financialGroupDescription: concept.financialGroupDescription ?? null,
       baseAmount,
       taxCode: row.taxCode,

@@ -30,22 +30,27 @@ export function createTreasuryPaymentCostLevelResolver(
   }
   return (
     financialCode: string,
-    financialGroupLevel2Code?: string
+    financialGroupLevel2Code?: string,
+    hasSnapshot = false
   ): TreasuryPaymentCostLevels => {
     const code = financialCode.trim();
     if (!code) return emptyTreasuryPaymentCostLevels();
     const n2 = financialGroupLevel2Code?.trim();
     const matchingCode = byFinancialCode.get(code) ?? [];
+    const unresolved = {
+      ...emptyTreasuryPaymentCostLevels(),
+      ...(hasSnapshot ? { level2: n2 ?? "", level4: code } : {}),
+    };
     if (!matchingCode.length)
-      return { ...emptyTreasuryPaymentCostLevels(), level1: "SIN MATRIZ" };
+      return { ...unresolved, level1: "SIN MATRIZ" };
     // The financial code identifies a unique classification in most cases.
     // Consult codN2 only to disambiguate repeated codes; legacy group metadata can be stale.
-    const candidates =
-      matchingCode.length === 1
-        ? matchingCode
-        : matchingCode.filter(entry => !n2 || entry.n2 === n2);
+    const candidates = matchingCode.filter(entry => {
+      if (hasSnapshot) return entry.n2 === n2;
+      return matchingCode.length === 1 || !n2 || entry.n2 === n2;
+    });
     if (!candidates.length)
-      return { ...emptyTreasuryPaymentCostLevels(), level1: "REVISAR MATRIZ" };
+      return { ...unresolved, level1: "REVISAR MATRIZ" };
     const labels = candidates.map(entry => ({
       level1: entry.n1 + " · " + entry.nivel1,
       level2: entry.n2 + " · " + entry.nivel2,
@@ -56,7 +61,7 @@ export function createTreasuryPaymentCostLevelResolver(
     if (
       labels.some(value => JSON.stringify(value) !== JSON.stringify(labels[0]))
     )
-      return { ...emptyTreasuryPaymentCostLevels(), level1: "REVISAR MATRIZ" };
+      return { ...unresolved, level1: "REVISAR MATRIZ" };
     return labels[0];
   };
 }

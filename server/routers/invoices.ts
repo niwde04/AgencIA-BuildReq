@@ -127,7 +127,7 @@ function assertProjectScopedAccess(
 
 function assertAccountingAccess(
   user: { role: string; buildreqRole?: string | null },
-  detail: NonNullable<Awaited<ReturnType<typeof db.getInvoiceById>>>
+  detail: { invoice: { status: string } }
 ) {
   if (user.buildreqRole === "contable") return;
   const restrictedStatuses = [
@@ -143,6 +143,16 @@ function assertAccountingAccess(
         "Solo Contabilidad o Superusuario puede ver facturas revisadas o contabilizadas",
     });
   }
+}
+
+export function invoiceReadGuard(user: Parameters<typeof assertProjectScopedAccess>[0]) {
+  if (!canAccessInvoices(user)) {
+    throw new TRPCError({ code: "FORBIDDEN", message: "No tiene acceso a facturas" });
+  }
+  return (invoice: { projectId: number; status: string }) => {
+    assertProjectScopedAccess(user, invoice.projectId);
+    assertAccountingAccess(user, { invoice });
+  };
 }
 
 function assertInvoiceDraft(
@@ -604,13 +614,7 @@ export const invoicesRouter = router({
   getById: protectedProcedure
     .input(z.object({ id: z.number() }))
     .query(async ({ ctx, input }) => {
-      if (!canAccessInvoices(ctx.user)) {
-        throw new TRPCError({
-          code: "FORBIDDEN",
-          message: "No tiene acceso a facturas",
-        });
-      }
-
+      const assertVisible = invoiceReadGuard(ctx.user);
       const detail = await db.getInvoiceById(input.id);
       if (!detail) {
         throw new TRPCError({
@@ -618,8 +622,7 @@ export const invoicesRouter = router({
           message: "Factura no encontrada",
         });
       }
-      assertProjectScopedAccess(ctx.user, detail.invoice.projectId);
-      assertAccountingAccess(ctx.user, detail);
+      assertVisible(detail.invoice);
       return detail;
     }),
 

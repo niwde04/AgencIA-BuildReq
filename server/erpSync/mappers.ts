@@ -18,6 +18,11 @@ export type BrDocumentLine = {
   itemCode: string;
   financialGroupCode: string | null;
   financialGroupDescription: string | null;
+  level2Code?: string | null;
+  level4Code?: string | null;
+  sapAccountCode?: string | null;
+  classificationSource?: "legacy" | "principal" | "secondary";
+  hasSecondaryMapping?: boolean;
   taxCode: string;
   total: string;
 };

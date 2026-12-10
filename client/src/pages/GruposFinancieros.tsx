@@ -35,6 +35,10 @@ import { toast } from "sonner";
 
 type FinancialGroupRecord = {
   financialGroupCode: string;
+  level4Code: string | null;
+  secondaryFinancialGroupCode: string | null;
+  secondaryN2: string | null;
+  secondaryN4: string | null;
   financialGroupDescription: string;
   codN2: string;
   nivel2: string;
@@ -47,6 +51,10 @@ type FinancialGroupForm = FinancialGroupRecord;
 const PAGE_SIZE = 25;
 const EMPTY_FORM: FinancialGroupForm = {
   financialGroupCode: "",
+  level4Code: null,
+  secondaryFinancialGroupCode: null,
+  secondaryN2: null,
+  secondaryN4: null,
   financialGroupDescription: "",
   codN2: "",
   nivel2: "",
@@ -98,6 +106,19 @@ export default function GruposFinancieros() {
       placeholderData: previousData => previousData,
     });
 
+  const secondaryQuery = trpc.financialGroups.secondaryOptions.useQuery(undefined, {
+    enabled: canManage && dialogOpen,
+  });
+  const secondaryOptions = (secondaryQuery.data ?? []).filter(group =>
+    group.financialGroupCode !== selectedGroup?.financialGroupCode
+  );
+  const secondaryLevels = new Map(secondaryOptions.map(group => [group.codN2, group.nivel2]));
+  const matrix = trpc.financialGroups.matrixOptions.useQuery(undefined, {
+    enabled: canManage && dialogOpen && !selectedGroup,
+  });
+  const matrixRows = matrix.data ?? [];
+  const primaryLevels = new Map(matrixRows.map(row => [row.n2, row.nivel2]));
+
   useEffect(() => {
     if (data?.page && data.page !== page) setPage(data.page);
   }, [data?.page, page]);
@@ -105,6 +126,8 @@ export default function GruposFinancieros() {
   const invalidateCatalog = () => {
     void utils.financialGroups.list.invalidate();
     void utils.financialGroups.activeOptions.invalidate();
+    void utils.financialGroups.activeOptionsPage.invalidate();
+    void utils.financialGroups.secondaryOptions.invalidate();
     void utils.articles.list.invalidate();
   };
 
@@ -169,6 +192,7 @@ export default function GruposFinancieros() {
 
     const payload = {
       financialGroupCode: form.financialGroupCode.trim(),
+      secondaryFinancialGroupCode: form.secondaryFinancialGroupCode,
       financialGroupDescription: form.financialGroupDescription.trim(),
       codN2: form.codN2.trim(),
       nivel2: form.nivel2.trim(),
@@ -258,11 +282,12 @@ export default function GruposFinancieros() {
                   <thead>
                     <tr className="border-b border-border">
                       {[
-                        "Código Grupo Financiero",
+                        "Nivel 4",
                         "Descripción",
-                        "CodN2",
+                        "Código nivel 2",
                         "Nivel2",
                         "Cuenta SAP",
+                        "Grupo secundario (N2 / N4)",
                         "Estado",
                         "Acciones",
                       ].map(header => (
@@ -282,7 +307,7 @@ export default function GruposFinancieros() {
                         className="border-b border-border transition-colors last:border-0 hover:bg-muted/30"
                       >
                         <td className="p-3 font-mono text-xs">
-                          {group.financialGroupCode}
+                          {group.level4Code ?? group.financialGroupCode}
                         </td>
                         <td className="max-w-[460px] p-3 font-medium">
                           {group.financialGroupDescription}
@@ -290,6 +315,9 @@ export default function GruposFinancieros() {
                         <td className="p-3 font-mono text-xs">{group.codN2}</td>
                         <td className="p-3">{group.nivel2}</td>
                         <td className="p-3">{group.sapAccountCode || "—"}</td>
+                        <td className="p-3 font-mono text-xs">
+                          {group.secondaryN4 ? `${group.secondaryN2} / ${group.secondaryN4}` : "—"}
+                        </td>
                         <td className="p-3">
                           <Badge
                             variant="outline"
@@ -360,7 +388,7 @@ export default function GruposFinancieros() {
       </Card>
 
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent className="sm:max-w-2xl">
+        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
           <DialogHeader>
             <DialogTitle>
               {selectedGroup
@@ -370,10 +398,38 @@ export default function GruposFinancieros() {
           </DialogHeader>
           <div className="space-y-4 pt-2">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {!selectedGroup && <>
+                <div className="space-y-1">
+                  <Label htmlFor="primary-n2">Nivel 2 *</Label>
+                  <Select value={form.codN2} onValueChange={code =>
+                    setForm(current => ({ ...current, codN2: code, nivel2: primaryLevels.get(code) ?? "", financialGroupCode: "", financialGroupDescription: "" }))
+                  }>
+                    <SelectTrigger id="primary-n2"><SelectValue placeholder="Seleccione el nivel 2" /></SelectTrigger>
+                    <SelectContent>
+                      {Array.from(primaryLevels, ([code, label]) => <SelectItem key={code} value={code}>{code} · {label}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="primary-n4">Nivel 4 *</Label>
+                  <Select value={form.financialGroupCode} disabled={!form.codN2} onValueChange={code =>
+                    setForm(current => ({ ...current, financialGroupCode: code, financialGroupDescription: matrixRows.find(row => row.n2 === current.codN2 && row.n4 === code)?.nivel4 ?? "" }))
+                  }>
+                    <SelectTrigger id="primary-n4"><SelectValue placeholder="Seleccione el nivel 4" /></SelectTrigger>
+                    <SelectContent>
+                      {matrixRows.filter(row => row.n2 === form.codN2).map(row =>
+                        <SelectItem key={row.n4} value={row.n4}>{row.n4} · {row.nivel4}</SelectItem>
+                      )}
+                    </SelectContent>
+                  </Select>
+                </div>
+                {matrix.error && <p role="alert" className="text-sm text-destructive sm:col-span-2">{matrix.error.message}</p>}
+              </>}
+              {selectedGroup && <>
               <div className="space-y-1">
-                <Label className="text-xs">Código Grupo Financiero *</Label>
+                <Label className="text-xs">Código nivel 4 *</Label>
                 <Input
-                  value={form.financialGroupCode}
+                  value={form.level4Code ?? form.financialGroupCode}
                   disabled={Boolean(selectedGroup)}
                   onChange={event =>
                     setForm(current => ({
@@ -384,7 +440,7 @@ export default function GruposFinancieros() {
                 />
               </div>
               <div className="space-y-1">
-                <Label className="text-xs">CodN2 *</Label>
+                <Label className="text-xs">Código nivel 2 *</Label>
                 <Input
                   value={form.codN2}
                   onChange={event =>
@@ -395,6 +451,7 @@ export default function GruposFinancieros() {
                   }
                 />
               </div>
+              </>}
               <div className="space-y-1 sm:col-span-2">
                 <Label className="text-xs">Descripción *</Label>
                 <Input
@@ -408,7 +465,7 @@ export default function GruposFinancieros() {
                 />
               </div>
               <div className="space-y-1">
-                <Label className="text-xs">Nivel2 *</Label>
+                <Label className="text-xs">Descripción del nivel 2 *</Label>
                 <Input
                   value={form.nivel2}
                   onChange={event =>
@@ -441,6 +498,39 @@ export default function GruposFinancieros() {
                 <p id="sap-account-help" className="text-xs text-muted-foreground">Cuenta contable de SAP que usará ERP Sync para este grupo.</p>
               </div>
             </div>
+            <fieldset className="grid grid-cols-1 gap-3 rounded-md border p-3 sm:grid-cols-2">
+              <legend className="px-1 text-sm font-medium">Grupo secundario para compras centralizadas</legend>
+              <div className="space-y-1">
+                <Label htmlFor="secondary-n2">Nivel 2</Label>
+                <Select value={form.secondaryN2 ?? "none"} onValueChange={value =>
+                  setForm(current => ({ ...current, secondaryN2: value === "none" ? null : value, secondaryFinancialGroupCode: null, secondaryN4: null }))
+                }>
+                  <SelectTrigger id="secondary-n2"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="none">Sin grupo secundario</SelectItem>
+                    {Array.from(secondaryLevels, ([code, name]) =>
+                      <SelectItem key={code} value={code}>{code} · {name}</SelectItem>
+                    )}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="secondary-n4">Nivel 4</Label>
+                <Select disabled={!form.secondaryN2} value={form.secondaryFinancialGroupCode ?? ""} onValueChange={value =>
+                  setForm(current => ({ ...current, secondaryFinancialGroupCode: value }))
+                }>
+                  <SelectTrigger id="secondary-n4"><SelectValue placeholder="Seleccione el grupo" /></SelectTrigger>
+                  <SelectContent>
+                    {secondaryOptions.filter(group => group.codN2 === form.secondaryN2).map(group =>
+                      <SelectItem key={group.financialGroupCode} value={group.financialGroupCode}>
+                        {group.level4Code} · {group.financialGroupDescription}
+                      </SelectItem>
+                    )}
+                  </SelectContent>
+                </Select>
+              </div>
+              {secondaryQuery.error && <p role="alert" className="text-sm text-destructive sm:col-span-2">{secondaryQuery.error.message}</p>}
+            </fieldset>
             <div className="flex justify-end gap-2 border-t pt-4">
               <Button
                 type="button"
@@ -449,7 +539,7 @@ export default function GruposFinancieros() {
               >
                 Cancelar
               </Button>
-              <Button type="button" disabled={saving} onClick={submitForm}>
+              <Button type="button" disabled={saving || Boolean(form.secondaryN2 && !form.secondaryFinancialGroupCode)} onClick={submitForm}>
                 {saving ? "Guardando..." : "Guardar"}
               </Button>
             </div>

@@ -3051,6 +3051,7 @@ describe("BuildReq - Project subprojects", () => {
         name: "Proyecto AC",
         description: "Proyecto creado por Administración Central",
         location: "Tegucigalpa",
+        useSecondaryFinancialGroup: true,
         sapProjectCode: "SAP-AC-001",
         startDate: "2026-07-01",
         endDate: "2026-12-31",
@@ -3064,6 +3065,7 @@ describe("BuildReq - Project subprojects", () => {
         name: "Proyecto AC",
         description: "Proyecto creado por Administración Central",
         location: "Tegucigalpa",
+        useSecondaryFinancialGroup: true,
         sapProjectCode: "SAP-AC-001",
         startDate: expect.any(Date),
         endDate: expect.any(Date),
@@ -3294,6 +3296,7 @@ describe("BuildReq - Project subprojects", () => {
         id: 1,
         startDate: "2026-06-01",
         endDate: "2026-08-15",
+        useSecondaryFinancialGroup: false,
         status: "inactivo",
       })
     ).resolves.toEqual({ success: true });
@@ -3303,6 +3306,7 @@ describe("BuildReq - Project subprojects", () => {
       expect.objectContaining({
         startDate: expect.any(Date),
         endDate: expect.any(Date),
+        useSecondaryFinancialGroup: false,
         status: "inactivo",
       })
     );

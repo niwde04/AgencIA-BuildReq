@@ -172,6 +172,7 @@ export type TreasuryPaymentsSourceProduct = {
   financialCode: string;
   financialGroupDescription: string;
   financialGroupLevel2Code?: string;
+  hasFinancialSnapshot?: boolean;
 };
 
 export type TreasuryPaymentsSourceOtherCharge = {
@@ -300,7 +301,8 @@ export function buildTreasuryPaymentsReportRows(input: {
           report: {
             ...resolveCostLevels(
               product.financialCode,
-              product.financialGroupLevel2Code
+              product.financialGroupLevel2Code,
+              product.hasFinancialSnapshot
             ),
             detailType: "PRODUCTO" as const,
             itemCode,

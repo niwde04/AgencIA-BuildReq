@@ -37,6 +37,13 @@ describe("Payments: niveles de matriz", () => {
     expect(resolve("MISSING", "0106").level1).toBe("SIN MATRIZ");
     expect(resolve("")).toEqual(emptyTreasuryPaymentCostLevels());
   });
+  it("conserva los códigos congelados aun si cambia la matriz de costos", () => {
+    expect(resolve("11051001", "1105", true)).toEqual({
+      level1: "REVISAR MATRIZ", level2: "1105", level3: "", level4: "11051001",
+    });
+    expect(resolve("NOEXISTE", "1105", true)).toMatchObject({ level2: "1105", level4: "NOEXISTE" });
+  });
+
   it("usa la coincidencia única del código aunque el codN2 legado esté desactualizado", () => {
     expect(resolve("11051001", "1105")).toEqual({
       level1: "01 · Gastos administrativos Oficina Central",

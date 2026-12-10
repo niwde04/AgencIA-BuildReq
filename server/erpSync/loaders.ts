@@ -1,7 +1,8 @@
+import { alias } from "drizzle-orm/pg-core";
 import { asc, desc, eq, isNotNull, sql } from "drizzle-orm";
 import {
   financialGroups, invoiceItems, invoiceRetentions, invoices, projects,
-  salesTaxes, sapCatalog, suppliers, taxRetentions, treasuryPaymentItems,
+  purchaseOrderItems, salesTaxes, sapCatalog, suppliers, taxRetentions, treasuryPaymentItems,
 } from "../../drizzle/schema";
 import { financialNoteConcepts } from "../../drizzle/financial-notes-schema";
 import { retentionDocuments } from "../../drizzle/retention-documents-schema";
@@ -11,6 +12,7 @@ import {
   assembleRetentionBuild, assembleSupplierBuild, unsupportedBuild,
   type InvoiceSource, type LinkLookup, type PaymentSource, type RetentionSource,
 } from "./assemble";
+import { buildInvoiceClassificationPreview, invoiceErpGroup, isPilotClassification, PILOT_PREVIEW_MESSAGE } from "./invoiceClassificationPreview";
 import type { ErpSyncOperation } from "./policy";
 import type { BuildResult } from "./worker";
 
@@ -38,6 +40,58 @@ async function loadLinks(db: Database, keys: LinkKey[]): Promise<LinkLookup> {
   return (type, id) => links.get(JSON.stringify([type, id])) ?? null;
 }
 
+const appliedFinancialGroup = alias(financialGroups, "invoice_applied_financial_group");
+
+async function loadInvoiceFinancialLines(db: Database, id: number) {
+  const rows = await db.select({
+    itemCode: sql<string>`coalesce(${invoiceItems.currentSapItemCode}, ${invoiceItems.originalSapItemCode}, ${invoiceItems.itemName})`,
+    invoiceClassification: invoiceItems.financialClassification,
+    orderClassification: purchaseOrderItems.financialClassification,
+    appliedGroup: {
+      code: appliedFinancialGroup.financialGroupCode,
+      level2Code: appliedFinancialGroup.codN2,
+      level4Code: appliedFinancialGroup.level4Code,
+      account: appliedFinancialGroup.sapAccountCode,
+    },
+    group: {
+      code: financialGroups.financialGroupCode,
+      description: financialGroups.financialGroupDescription,
+      level2Code: financialGroups.codN2,
+      level4Code: financialGroups.level4Code,
+      account: financialGroups.sapAccountCode,
+    },
+    taxCode: invoiceItems.taxCode,
+    total: invoiceItems.total,
+  }).from(invoiceItems)
+    .leftJoin(purchaseOrderItems, eq(purchaseOrderItems.id, invoiceItems.purchaseOrderItemId))
+    .leftJoin(appliedFinancialGroup, eq(appliedFinancialGroup.financialGroupCode,
+      sql<string>`coalesce(${invoiceItems.financialClassification}, ${purchaseOrderItems.financialClassification})->>'appliedGroupCode'`
+    ))
+    .leftJoin(sapCatalog, eq(sapCatalog.itemCode, invoiceItems.currentSapItemCode))
+    .leftJoin(financialGroups, eq(financialGroups.financialGroupCode, sapCatalog.financialGroupCode))
+    .where(eq(invoiceItems.invoiceId, id)).orderBy(asc(invoiceItems.id));
+  return rows.map(row => {
+    const classification = row.invoiceClassification ?? row.orderClassification;
+    return {
+      itemCode: row.itemCode, taxCode: row.taxCode, total: row.total,
+      ...invoiceErpGroup(classification, row.group, row.appliedGroup),
+    };
+  });
+}
+
+export async function readInvoiceClassificationPreview(
+  invoiceId: number,
+  assertAccess: (invoice: { projectId: number; status: string }) => void
+) {
+  const db = await getDb();
+  if (!db) throw new Error("La base de datos de BuildReq no está disponible.");
+  const [invoice] = await db.select({ projectId: invoices.projectId, status: invoices.status, currency: invoices.currency }).from(invoices)
+    .where(eq(invoices.id, invoiceId)).limit(1);
+  if (!invoice) return null;
+  assertAccess(invoice);
+  return { currency: invoice.currency, ...buildInvoiceClassificationPreview(await loadInvoiceFinancialLines(db, invoiceId)) };
+}
+
 async function loadInvoice(db: Database, id: number): Promise<BuildResult> {
   const [row] = await db.select({
     invoice: invoices, supplier: supplierFields, projectCode: projects.sapProjectCode,
@@ -46,15 +100,7 @@ async function loadInvoice(db: Database, id: number): Promise<BuildResult> {
     .leftJoin(projects, eq(projects.id, invoices.projectId))
     .where(eq(invoices.id, id)).limit(1);
   if (!row) return assembleInvoiceBuild(null, noLinks);
-  const lines = await db.select({
-    itemCode: sql<string>`coalesce(${invoiceItems.currentSapItemCode}, ${invoiceItems.itemName})`,
-    financialGroupCode: financialGroups.financialGroupCode,
-    financialGroupDescription: financialGroups.financialGroupDescription,
-    taxCode: invoiceItems.taxCode, total: invoiceItems.total,
-  }).from(invoiceItems)
-    .leftJoin(sapCatalog, eq(sapCatalog.itemCode, invoiceItems.currentSapItemCode))
-    .leftJoin(financialGroups, eq(financialGroups.financialGroupCode, sapCatalog.financialGroupCode))
-    .where(eq(invoiceItems.invoiceId, id)).orderBy(asc(invoiceItems.id));
+  const lines = await loadInvoiceFinancialLines(db, id);
   const taxes = await db.select({ code: salesTaxes.taxCode, erpCode: salesTaxes.erpCode })
     .from(salesTaxes).where(isNotNull(salesTaxes.erpCode));
   const invoice = row.invoice;
@@ -85,6 +131,9 @@ async function loadRetention(db: Database, id: number): Promise<BuildResult> {
     .from(invoices).leftJoin(projects, eq(projects.id, invoices.projectId))
     .where(eq(invoices.id, id)).limit(1);
   if (!row) return assembleRetentionBuild(null, noLinks);
+  if ((await loadInvoiceFinancialLines(db, id)).some(isPilotClassification)) {
+    return { kind: "invalid", errors: [PILOT_PREVIEW_MESSAGE] };
+  }
   const lines = await db.select({
     retentionCode: invoiceRetentions.retentionCode,
     percentage: invoiceRetentions.percentage, amount: invoiceRetentions.amount,
@@ -147,6 +196,9 @@ async function loadPayment(db: Database, id: number): Promise<BuildResult> {
   if (!row.invoice) {
     return { kind: "invalid", errors: ["El pago no tiene una factura asociada en BuildReq."] };
   }
+  if ((await loadInvoiceFinancialLines(db, row.invoice.id)).some(isPilotClassification)) {
+    return { kind: "invalid", errors: [PILOT_PREVIEW_MESSAGE] };
+  }
   const source: PaymentSource = {
     id, code: `PAG-${String(id).padStart(8, "0")}`, currency: row.invoice.currency,
     cancelled: false, supplier: row.supplier, projectCode: row.projectCode,
@@ -176,6 +228,7 @@ export function createBuildPayload(): (op: ErpSyncOperation) => Promise<BuildRes
       case "item.upsert": {
         const [group] = await db.select({
           financialGroupCode: financialGroups.financialGroupCode,
+          level4Code: financialGroups.level4Code,
           financialGroupDescription: financialGroups.financialGroupDescription,
           isActive: financialGroups.isActive, sapAccountCode: financialGroups.sapAccountCode,
         }).from(financialGroups).where(eq(financialGroups.financialGroupCode, op.entityId)).limit(1);

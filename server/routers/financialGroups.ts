@@ -58,6 +58,7 @@ function assertCanManageFinancialGroups(user: {
 }
 
 const financialGroupFields = z.object({
+  secondaryFinancialGroupCode: z.string().trim().min(1).max(20).nullable().optional(),
   sapAccountCode: z
     .string()
     .trim()
@@ -79,6 +80,14 @@ function toBadRequest(error: unknown, fallback: string) {
 }
 
 export const financialGroupsRouter = router({
+  matrixOptions: protectedProcedure.query(({ ctx }) => {
+    assertCanManageFinancialGroups(ctx.user);
+    return db.listFinancialGroupMatrixOptions();
+  }),
+  secondaryOptions: protectedProcedure.query(({ ctx }) => {
+    assertCanManageFinancialGroups(ctx.user);
+    return db.listSecondaryFinancialGroupOptions();
+  }),
   list: protectedProcedure
     .input(
       z

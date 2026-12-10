@@ -199,7 +199,8 @@ export async function createInvoiceRetentionDocument(
     fail("La factura no permite imprimir retenciones en este estado");
   const lines = await noteRows<RetentionLineSnapshot>(
     tx,
-    sql`select r.*,c."financialGroupCode",g."financialGroupDescription"
+    sql`select r.*,coalesce(g."level4Code",g."financialGroupCode") as "financialGroupCode",
+      g."codN2" as "financialGroupLevel2Code",g."financialGroupDescription"
     from "invoiceRetentions" r left join "financialNoteConcepts" c on c."retentionCatalogId"=r."retentionCatalogId"
     left join "financialGroups" g on g."financialGroupCode"=c."financialGroupCode"
     where r."invoiceId"=${invoiceId} order by r.id`

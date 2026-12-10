@@ -88,6 +88,34 @@ function serviceRows(
 }
 
 describe("import-article-financial-groups", () => {
+  it("requires N2 for a repeated N4 and applies the selected stable identity", () => {
+    const n4 = "02020301";
+    const regular = group(n4);
+    const central = { ...group("G-0123456789abcdef01"), codN2: "0010", level4Code: n4 };
+    const items = [article(1, "A01", regular.financialGroupCode)];
+    const groups = [regular, central];
+    const ambiguous = parseFinancialGroupSheetRows([...headerRows, ["A01", "Diésel", n4]]);
+    const blocked = buildFinancialGroupImportPlan(ambiguous, items, groups);
+    expect(blocked.validationErrors.join(" ")).toContain("CodN2");
+    expect(blocked.updates).toEqual([]);
+    const rows = [headerRows[0], [...headerRows[1], "CodN2"], ["A01", "Diésel", n4, central.codN2]];
+    const plan = buildFinancialGroupImportPlan(parseFinancialGroupSheetRows(rows), items, groups);
+    expect(plan.validationErrors).toEqual([]);
+    expect(plan.updates[0]?.financialGroupCode).toBe(central.financialGroupCode);
+    expect(plan.requestedGroupKeys).toEqual([central.financialGroupCode]);
+  });
+
+  it("requires manual creation of a new N2 variant even with missing-group creation enabled", () => {
+    const n4 = "02050501";
+    const parsed = parseServiceFinancialGroupSheetRows(serviceRows([
+      { itemCode: "A01", financialGroupCode: n4, codN2: "0010" },
+    ]));
+    const plan = buildFinancialGroupImportPlan(parsed, [article(1, "A01", null)], [group(n4)], { createMissingGroups: true });
+    expect(plan.validationErrors.join(" ")).toContain("manualmente");
+    expect(plan.groupsToCreate).toEqual([]);
+    expect(plan.updates).toEqual([]);
+  });
+
   it("reads the second header row and keeps leading zero codes", () => {
     const result = parseFinancialGroupSheetRows([
       ...headerRows,

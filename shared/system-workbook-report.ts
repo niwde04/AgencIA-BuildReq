@@ -30,11 +30,13 @@ export const SYSTEM_ORDER_HEADERS = [
   "F Entrega",
   "Destino",
   "Estado",
+  "Código financiero nivel 2",
 ] as const;
 
 export const SYSTEM_INVOICE_HEADERS = [
   "N° Registro",
   "Cod_Finanzas",
+  "Código financiero nivel 2",
   "Rtn",
   "Razón Social",
   "Sistema_De_Pago",
@@ -124,6 +126,7 @@ export type SystemPurchaseOrderLine = {
   job: string;
   project: string;
   financialCode: string;
+  financialLevel2Code?: string;
   date: Date | string | null;
   supplierRtn: string;
   supplierName: string;
@@ -399,6 +402,7 @@ export function buildSystemWorkbookPayload(
       registration += 1;
       return {
         "N° Registro": registration,
+        "Código financiero nivel 2": invoiceItem?.financialGroupLevel2Code ?? "",
         Cod_Finanzas: String(
           invoiceItem?.financialGroupCode ?? row.codFinanzas ?? ""
         ),

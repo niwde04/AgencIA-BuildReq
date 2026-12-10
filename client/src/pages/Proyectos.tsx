@@ -52,6 +52,7 @@ type ProjectRecord = {
   startDate?: Date | string | null;
   endDate?: Date | string | null;
   sapProjectCode?: string | null;
+  useSecondaryFinancialGroup?: boolean;
   subprojectsCount?: number;
   warehouseCount?: number;
   totalStock?: string | null;
@@ -88,6 +89,7 @@ type ProjectFormState = {
   description: string;
   location: string;
   sapProjectCode: string;
+  useSecondaryFinancialGroup: boolean;
   startDate: string;
   endDate: string;
   isActive: boolean;
@@ -108,6 +110,7 @@ const EMPTY_PROJECT_FORM: ProjectFormState = {
   description: "",
   location: "",
   sapProjectCode: "",
+  useSecondaryFinancialGroup: false,
   startDate: "",
   endDate: "",
   isActive: true,
@@ -170,6 +173,7 @@ function projectToForm(project: ProjectRecord): ProjectFormState {
     description: project.description ?? "",
     location: project.location ?? "",
     sapProjectCode: project.sapProjectCode ?? "",
+    useSecondaryFinancialGroup: Boolean(project.useSecondaryFinancialGroup),
     startDate: formatDateInput(project.startDate),
     endDate: formatDateInput(project.endDate),
     isActive: project.status === "activo",
@@ -318,6 +322,7 @@ export default function Proyectos() {
               description: projectForm.description || null,
               location: projectForm.location || null,
               sapProjectCode: projectForm.sapProjectCode || null,
+              useSecondaryFinancialGroup: projectForm.useSecondaryFinancialGroup,
               startDate: projectForm.startDate || null,
               endDate: projectForm.endDate || null,
               status: projectForm.isActive ? "activo" : "inactivo",
@@ -451,6 +456,7 @@ export default function Proyectos() {
       description: createForm.description.trim() || null,
       location: createForm.location.trim() || null,
       sapProjectCode: createForm.sapProjectCode.trim() || null,
+      useSecondaryFinancialGroup: createForm.useSecondaryFinancialGroup,
       startDate: createForm.startDate || null,
       endDate: createForm.endDate || null,
       status: createForm.isActive ? "activo" : "inactivo",
@@ -466,6 +472,7 @@ export default function Proyectos() {
       description: projectForm.description.trim() || null,
       location: projectForm.location.trim() || null,
       sapProjectCode: projectForm.sapProjectCode.trim() || null,
+      useSecondaryFinancialGroup: projectForm.useSecondaryFinancialGroup,
       startDate: projectForm.startDate || null,
       endDate: projectForm.endDate || null,
       status: projectForm.isActive ? "activo" : "inactivo",
@@ -611,6 +618,14 @@ export default function Proyectos() {
                       }
                     />
                   </div>
+                </div>
+                <div className="flex items-center justify-between gap-3 rounded-md border p-3">
+                  <Label htmlFor="createForm-secondary-group" className="text-sm">Usar grupo financiero secundario</Label>
+                  <Switch
+                    id="createForm-secondary-group"
+                    checked={createForm.useSecondaryFinancialGroup}
+                    onCheckedChange={(checked) => setCreateForm((form) => ({ ...form, useSecondaryFinancialGroup: checked }))}
+                  />
                 </div>
                 <div className="flex items-center justify-between rounded-md border p-3">
                   <Label className="text-sm">Proyecto activo</Label>
@@ -916,6 +931,14 @@ export default function Proyectos() {
                       />
                     </div>
                   </div>
+                  <div className="flex items-center justify-between gap-3 rounded-md border p-3">
+                    <Label htmlFor="projectForm-secondary-group" className="text-sm">Usar grupo financiero secundario</Label>
+                    <Switch
+                      id="projectForm-secondary-group"
+                      checked={projectForm.useSecondaryFinancialGroup}
+                      onCheckedChange={(checked) => setProjectForm((form) => ({ ...form, useSecondaryFinancialGroup: checked }))}
+                    />
+                  </div>
                   <div className="flex items-center justify-between rounded-md border p-3">
                     <Label className="text-sm">Proyecto activo</Label>
                     <Switch
@@ -953,6 +976,7 @@ export default function Proyectos() {
                     )}
                   />
                   <DetailRow label="Código SAP" value={selectedProject.sapProjectCode} />
+                  <DetailRow label="Usar grupo financiero secundario" value={selectedProject.useSecondaryFinancialGroup ? "Sí" : "No"} />
                 </div>
               )}
 

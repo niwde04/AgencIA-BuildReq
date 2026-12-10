@@ -869,6 +869,7 @@ describe("internal BuildReq workbook", () => {
               itemName: "Descripción capturada A",
               articleDescription: "ARTÍCULO DE CATÁLOGO A",
               financialGroupCode: "02010101",
+              financialGroupLevel2Code: "0201",
               taxCode: "exe",
               subtotal: "40.0000",
               taxAmount: "0.0000",
@@ -942,15 +943,18 @@ describe("internal BuildReq workbook", () => {
     expect(
       payload.invoices.map(row => ({
         code: row.Cod_Finanzas,
+        level2: row["Código financiero nivel 2"],
         description: row["Descripcion_Fac."],
       }))
     ).toEqual([
       {
         code: "02010101",
+        level2: "0201",
         description: "ARTÍCULO DE CATÁLOGO A",
       },
       {
         code: "02020202",
+        level2: "",
         description: "ARTÍCULO DE CATÁLOGO B",
       },
     ]);

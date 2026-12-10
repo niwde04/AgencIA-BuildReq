@@ -3,6 +3,7 @@ import type { TrpcContext } from "../_core/context";
 import * as db from "../db";
 import { appRouter } from "../routers";
 import * as admin from "./admin";
+import * as loaders from "./loaders";
 import { revalidatedStatus } from "./admin";
 
 const ctx = (buildreqRole: string | null, role = "user") =>
@@ -30,6 +31,19 @@ describe("permisos del router erpSync", () => {
       await expect(caller(role, base).erpSync.status()).resolves.toEqual(status);
     }
     expect(spy).toHaveBeenCalledTimes(4);
+  });
+
+  it("la consulta local exige acceso a integración SAP y a la factura", async () => {
+    const view = { currency: "HNL", groups: [], messages: [], pilot: false };
+    const read = vi.spyOn(loaders, "readInvoiceClassificationPreview").mockImplementation(async (_id, assertAccess) => {
+      assertAccess({ projectId: 7, status: "registrada" });
+      return view;
+    });
+    for (const role of ["financiero", "bodeguero_proyecto", "administrador_proyecto"]) {
+      await expect(caller(role).erpSync.invoiceClassificationPreview({ invoiceId: 1 })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    }
+    expect(read).not.toHaveBeenCalled();
+    await expect(caller("contable").erpSync.invoiceClassificationPreview({ invoiceId: 1 })).resolves.toEqual(view);
   });
 
   it("otros roles no pueden ver", async () => {

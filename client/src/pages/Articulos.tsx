@@ -82,6 +82,8 @@ type ArticleRecord = {
   unit?: string | null;
   financialGroupCode?: string | null;
   financialGroupDescription?: string | null;
+  financialN2?: string | null;
+  financialN4?: string | null;
   brand?: string | null;
   partNumber?: string | null;
   tipoArticulo: number;
@@ -686,6 +688,8 @@ export default function Articulos() {
           { header: "Descripción", value: row => row.description, width: 42 },
           { header: "Grupo", value: row => row.itemGroup || "" },
           { header: "Unidad base", value: row => row.unit || "" },
+          { header: "Código nivel 2", value: row => row.financialN2 ?? "" },
+          { header: "Código nivel 4", value: row => row.financialN4 ?? "" },
           {
             header: "Grupo financiero",
             value: row => row.financialGroupDescription || "",
@@ -1128,6 +1132,7 @@ export default function Articulos() {
                         </td>
                         <td className="max-w-[360px] p-3 text-xs text-muted-foreground">
                           {article.financialGroupDescription || "-"}
+                          {article.financialN4 && <div className="font-mono">N2 {article.financialN2} · N4 {article.financialN4}</div>}
                         </td>
                         <td className="p-3">
                           <Badge variant="outline">

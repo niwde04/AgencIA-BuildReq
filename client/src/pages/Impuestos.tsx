@@ -39,6 +39,8 @@ type SalesTaxRecord = {
   note?: string | null;
   erpCode?: string | null;
   financialGroupCode?: string | null;
+  financialN2?: string | null;
+  financialN4?: string | null;
   financialGroupDescription?: string | null;
 };
 
@@ -457,7 +459,7 @@ export default function Impuestos() {
                           {tax.financialGroupCode ? (
                             <>
                               <span className="font-mono text-xs">
-                                {tax.financialGroupCode}
+                                N2 {tax.financialN2} · N4 {tax.financialN4}
                               </span>
                               <p className="text-xs text-muted-foreground">
                                 {tax.financialGroupDescription}

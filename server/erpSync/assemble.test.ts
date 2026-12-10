@@ -13,6 +13,7 @@ import {
   type PaymentSource,
   type RetentionSource,
 } from "./assemble";
+import { buildInvoiceClassificationPreview, invoiceErpGroup } from "./invoiceClassificationPreview";
 import { captureAccountedInvoice, captureAccountedPayment } from "./capture";
 
 const SUP = "3f2b8c1e-5a6d-4e7f-9a0b-1c2d3e4f5a6b";
@@ -89,6 +90,40 @@ describe("assembleSupplierBuild y assembleFinancialGroupBuild", () => {
 });
 
 describe("assembleInvoiceBuild", () => {
+  it("mantiene la compra de obra del piloto en vista previa aunque aplique el principal", () => {
+    const data = invoice();
+    const lines = data.lines.map(line => ({ ...line, classificationSource: "principal" as const, hasSecondaryMapping: true }));
+    const result = assembleInvoiceBuild({ ...data, lines }, allLinks);
+    expect(result.kind).toBe("invalid");
+    if (result.kind === "invalid") expect(result.errors.join(" ")).toContain("piloto");
+  });
+  it("completa solo la cuenta SAP faltante desde la identidad aplicada, sin reclasificar el artículo", () => {
+    const captured = { projectId: 1, articleCode: "A", principalGroupCode: "P", appliedGroupCode: "S",
+      level2Code: "02", level4Code: "004", description: "Secundario", sapAccountCode: null, source: "secondary" as const };
+    const principal = { code: "P", description: "Principal", level2Code: "01", level4Code: "004", account: "P-111" };
+    const secondary = { code: "S", account: "S-200", level2Code: "02", level4Code: "004" };
+    expect(invoiceErpGroup(captured, principal, secondary)).toMatchObject({ financialGroupCode: "S", level2Code: "02", sapAccountCode: "S-200" });
+    expect(invoiceErpGroup({ ...captured, sapAccountCode: "S-100" }, principal, secondary).sapAccountCode).toBe("S-100");
+    expect(invoiceErpGroup(captured, principal, principal).sapAccountCode).toBeNull();
+    expect(invoiceErpGroup(captured, principal, { ...secondary, level2Code: "03" }).sapAccountCode).toBeNull();
+    expect(invoiceErpGroup({ ...captured, appliedGroupCode: null }, principal, null).financialGroupCode).toBeNull();
+  });
+  it("previsualiza el mismo N4 e impuesto por identidad y bloquea envíos del piloto aun con vínculos", () => {
+    const common = { ...invoice().lines[0], level4Code: "11060101", total: "10.0000" };
+    const first = { ...common, financialGroupCode: "11060101", level2Code: "0106", sapAccountCode: "6000" };
+    const second = { ...common, financialGroupCode: "1106-11060101", level2Code: "1106", sapAccountCode: null, classificationSource: "secondary" as const };
+    const data = invoice({ lines: [first, second, first] });
+    const preview = buildInvoiceClassificationPreview(data.lines);
+    expect(preview.pilot).toBe(true);
+    expect(preview.groups.map(group => [group.level2Code, group.level4Code, group.sapAccountCode, group.total])).toEqual([
+      ["0106", "11060101", "6000", "20.00"], ["1106", "11060101", null, "10.00"],
+    ]);
+    expect(preview.messages).toEqual([expect.stringContaining("N2 1106, N4 11060101")]);
+    expect(assembleInvoiceBuild(data, () => GRP)).toMatchObject({ kind: "invalid", errors: [expect.stringContaining("piloto")] });
+    expect(assembleFinancialGroupBuild({ financialGroupCode: "1106-11060101", level4Code: "11060101",
+      financialGroupDescription: "Inventario", sapAccountCode: "6001", isActive: true })).toMatchObject({ kind: "invalid" });
+  });
+
   it("con todo vinculado queda lista", () => {
     const r = assembleInvoiceBuild(invoice(), allLinks);
     expect(r.kind).toBe("ready");

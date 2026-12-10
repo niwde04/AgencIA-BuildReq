@@ -8,6 +8,7 @@ import {
   type PublicUser,
 } from "./userPublicProjection";
 import * as purchaseOrderBilling from "./purchaseOrderBilling";
+import { getOrderFinancialPreview } from "./orderFinancialClassification";
 import { getContractBillingDecision } from "../shared/purchase-order-billing";
 import { getFixedAssetExportDescription } from "./fixedAssetExportDescriptions";
 import { createHash, randomBytes } from "node:crypto";
@@ -9215,6 +9216,9 @@ export async function getPurchaseOrderById(id: number) {
   const fixedAssetArticleIds = itemRows
     .map(row => row.item.fixedAssetArticleId)
     .filter((value): value is number => typeof value === "number");
+  const draftClassification = ["borrador", "pendiente_aprobacion"].includes(rows[0].purchaseOrder.status)
+    ? await getOrderFinancialPreview(db, id)
+    : null;
   const fixedAssetArticleRows =
     itemIds.length > 0 || fixedAssetArticleIds.length > 0
       ? await db
@@ -9288,6 +9292,7 @@ export async function getPurchaseOrderById(id: number) {
 
     return {
       ...row.item,
+      financialPreview: draftClassification?.get(row.item.id) ?? null,
       fixedAssetArticleId:
         row.item.fixedAssetArticleId ?? fixedAssetArticles[0]?.id ?? null,
       fixedAssetStatus: computedFixedAssetStatus,
@@ -14348,6 +14353,8 @@ function defaultSalesTaxRows() {
     erpCode: null,
     financialGroupCode: null,
     financialGroupDescription: null,
+    financialN2: null,
+    financialN4: null,
     createdAt: new Date(0),
     updatedAt: new Date(0),
   }));
@@ -14382,6 +14389,8 @@ function buildSalesTaxWhere(filters?: SalesTaxListFilters) {
         ilike(salesTaxes.erpCode, search),
         ilike(salesTaxes.note, search),
         ilike(salesTaxes.financialGroupCode, search),
+        ilike(financialGroups.level4Code, search),
+        ilike(financialGroups.codN2, search),
         ilike(financialGroups.financialGroupDescription, search)
       )!
     );
@@ -14425,7 +14434,11 @@ export async function listSalesTaxes(filters?: SalesTaxListFilters) {
   const offset = (page - 1) * pageSize;
 
   const items = await db
-    .select({ ...getTableColumns(salesTaxes), financialGroupDescription: financialGroups.financialGroupDescription })
+    .select({
+      ...getTableColumns(salesTaxes), financialGroupDescription: financialGroups.financialGroupDescription,
+      financialN2: financialGroups.codN2,
+      financialN4: sql<string | null>`coalesce(${financialGroups.level4Code}, ${financialGroups.financialGroupCode})`,
+    })
     .from(salesTaxes)
     .leftJoin(financialGroups, eq(financialGroups.financialGroupCode, salesTaxes.financialGroupCode))
     .where(where)
@@ -14768,6 +14781,8 @@ function buildTaxRetentionWhere(filters?: TaxRetentionListFilters) {
         ilike(taxRetentions.erpCode, search),
         ilike(taxRetentions.note, search),
         ilike(financialNoteConcepts.financialGroupCode, search),
+        ilike(financialGroups.level4Code, search),
+        ilike(financialGroups.codN2, search),
         ilike(financialGroups.financialGroupDescription, search)
       )!
     );
@@ -14818,6 +14833,8 @@ export async function listTaxRetentions(filters?: TaxRetentionListFilters) {
       ...getTableColumns(taxRetentions),
       financialGroupCode: financialNoteConcepts.financialGroupCode,
       financialGroupDescription: financialGroups.financialGroupDescription,
+      financialN2: financialGroups.codN2,
+      financialN4: sql<string | null>`coalesce(${financialGroups.level4Code}, ${financialGroups.financialGroupCode})`,
     })
     .from(taxRetentions)
     .leftJoin(
@@ -15227,10 +15244,13 @@ export async function listDmcReportSourceInvoices(filters?: {
       .select({
         item: invoiceItems,
         articleDescription: sapCatalog.description,
-        financialGroupCode: sapCatalog.financialGroupCode,
+        orderClassification: purchaseOrderItems.financialClassification,
+        financialGroupCode: sql<string | null>`coalesce(${financialGroups.level4Code}, ${sapCatalog.financialGroupCode})`,
+        financialLevel2Code: financialGroups.codN2,
         financialGroupDescription: financialGroups.financialGroupDescription,
       })
       .from(invoiceItems)
+      .leftJoin(purchaseOrderItems, eq(purchaseOrderItems.id, invoiceItems.purchaseOrderItemId))
       .leftJoin(
         sapCatalog,
         eq(
@@ -15588,22 +15608,26 @@ export async function listDmcReportSourceInvoices(filters?: {
       supplierCode: supplier?.supplierCode ?? null,
       supplierName: supplier?.name ?? null,
       supplierRtn: supplier?.rtn ?? null,
-      items: (itemsByInvoiceId.get(invoice.id) ?? []).map(row => ({
-        id: row.item.id,
-        itemName: row.item.itemName,
-        sapItemCode:
-          row.item.currentSapItemCode ?? row.item.originalSapItemCode,
-        articleDescription: row.articleDescription,
-        subProjectLabel: subprojectLabelsByItemId.get(row.item.id) ?? "",
-        financialGroupCode: row.financialGroupCode,
-        financialGroupDescription: row.financialGroupDescription,
-        taxCode: row.item.taxCode,
-        subtotal: row.item.subtotal,
-        taxAmount: row.item.taxAmount,
-        total: row.item.total,
-        taxBreakdown: row.item.taxBreakdown,
-        dmcDestination: row.item.dmcDestination,
-      })),
+      items: (itemsByInvoiceId.get(invoice.id) ?? []).map(row => {
+        const classification = row.item.financialClassification ?? row.orderClassification;
+        return {
+          id: row.item.id,
+          itemName: row.item.itemName,
+          sapItemCode:
+            row.item.currentSapItemCode ?? row.item.originalSapItemCode,
+          articleDescription: row.articleDescription,
+          subProjectLabel: subprojectLabelsByItemId.get(row.item.id) ?? "",
+          financialGroupCode: classification ? classification.level4Code : row.financialGroupCode,
+          financialGroupLevel2Code: classification ? classification.level2Code : row.financialLevel2Code,
+          financialGroupDescription: classification ? classification.description : row.financialGroupDescription,
+          taxCode: row.item.taxCode,
+          subtotal: row.item.subtotal,
+          taxAmount: row.item.taxAmount,
+          total: row.item.total,
+          taxBreakdown: row.item.taxBreakdown,
+          dmcDestination: row.item.dmcDestination,
+        };
+      }),
       retentions: (retentionsByInvoiceId.get(invoice.id) ?? []).map(
         retention => ({
           id: retention.id,
@@ -15711,7 +15735,8 @@ export async function listSystemReportPurchaseOrderLines(filters?: {
       purchaseRequestNumber: systemPurchaseRequestRequests.requestNumber,
       directRequesterName: systemDirectRequesters.name,
       purchaseRequestCreatorName: systemPurchaseRequestCreators.name,
-      financialGroupCode: sapCatalog.financialGroupCode,
+      financialGroupCode: sql<string | null>`coalesce(${financialGroups.level4Code}, ${sapCatalog.financialGroupCode})`,
+      financialLevel2Code: financialGroups.codN2,
     })
     .from(purchaseOrderItems)
     .innerJoin(
@@ -15751,6 +15776,7 @@ export async function listSystemReportPurchaseOrderLines(filters?: {
         sql<string>`coalesce(${purchaseOrderItems.currentSapItemCode}, ${purchaseOrderItems.originalSapItemCode})`
       )
     )
+    .leftJoin(financialGroups, eq(financialGroups.financialGroupCode, sapCatalog.financialGroupCode))
     .where(conditions.length > 0 ? and(...conditions) : undefined)
     .orderBy(
       asc(purchaseOrders.createdAt),
@@ -15781,7 +15807,8 @@ export async function listSystemReportPurchaseOrderLines(filters?: {
       project: [row.project?.code, row.project?.name]
         .filter(Boolean)
         .join(" — "),
-      financialCode: row.financialGroupCode ?? "",
+      financialCode: (row.item.financialClassification ? row.item.financialClassification.level4Code : row.financialGroupCode) ?? "",
+      financialLevel2Code: (row.item.financialClassification ? row.item.financialClassification.level2Code : row.financialLevel2Code) ?? "",
       date: row.order.issuedAt,
       supplierRtn: row.supplier?.rtn ?? "",
       supplierName: row.supplier?.name ?? "",
@@ -24037,6 +24064,7 @@ function buildFinancialGroupWhere(filters?: FinancialGroupListFilters) {
     conditions.push(
       or(
         ilike(financialGroups.financialGroupCode, search),
+        ilike(financialGroups.level4Code, search),
         ilike(financialGroups.financialGroupDescription, search),
         ilike(financialGroups.codN2, search),
         ilike(financialGroups.nivel2, search)
@@ -24076,9 +24104,15 @@ export async function listFinancialGroups(filters?: FinancialGroupListFilters) {
   const page = Math.min(requestedPage, totalPages);
   const offset = (page - 1) * pageSize;
 
+  const secondary = alias(financialGroups, "secondary_group");
   const items = await db
-    .select()
+    .select({
+      ...getTableColumns(financialGroups),
+      secondaryN2: secondary.codN2,
+      secondaryN4: sql<string | null>`coalesce(${secondary.level4Code}, ${secondary.financialGroupCode})`,
+    })
     .from(financialGroups)
+    .leftJoin(secondary, eq(secondary.financialGroupCode, financialGroups.secondaryFinancialGroupCode))
     .where(where)
     .orderBy(asc(financialGroups.financialGroupCode))
     .limit(pageSize)
@@ -24098,6 +24132,36 @@ export async function listActiveFinancialGroups() {
     .orderBy(asc(financialGroups.financialGroupDescription));
 }
 
+export async function listSecondaryFinancialGroupOptions() {
+  const db = await getDb();
+  if (!db) throw new Error("No se pudo consultar el catálogo de grupos financieros.");
+  return db.select({
+    financialGroupCode: financialGroups.financialGroupCode,
+    level4Code: sql<string>`coalesce(${financialGroups.level4Code}, ${financialGroups.financialGroupCode})`,
+    codN2: financialGroups.codN2,
+    nivel2: financialGroups.nivel2,
+    financialGroupDescription: financialGroups.financialGroupDescription,
+  }).from(financialGroups).where(and(
+    eq(financialGroups.isActive, true),
+    sql`exists (
+      select 1 from "costMatrixEntries" m where m."isActive"
+        and m.n2 = ${financialGroups.codN2} and m.n4 = coalesce(${financialGroups.level4Code}, ${financialGroups.financialGroupCode})
+      group by m.n2, m.n4 having count(distinct (m.n1,m.n3,m."nivel1",m."nivel2",m."nivel3",m."nivel4")) = 1
+    )`
+  )).orderBy(asc(financialGroups.codN2), asc(financialGroups.financialGroupDescription));
+}
+
+export async function listFinancialGroupMatrixOptions() {
+  const db = await getDb();
+  if (!db) throw new Error("No se pudo consultar la matriz de costos.");
+  const result = await db.execute(sql`
+    select n2, min("nivel2") as "nivel2", n4, min("nivel4") as "nivel4"
+    from "costMatrixEntries" where "isActive" group by n2, n4
+    having count(distinct (n1,n3,"nivel1","nivel2","nivel3","nivel4")) = 1 order by n2, n4
+  `);
+  return result.rows as Array<{ n2: string; nivel2: string; n4: string; nivel4: string }>;
+}
+
 export async function getFinancialGroupByCode(financialGroupCode: string) {
   const db = await getDb();
   if (!db) return undefined;
@@ -24110,56 +24174,86 @@ export async function getFinancialGroupByCode(financialGroupCode: string) {
   return financialGroup;
 }
 
+type GroupWriteFields = Pick<InsertFinancialGroup,
+  "financialGroupDescription" | "codN2" | "nivel2" | "isActive" | "sapAccountCode" | "secondaryFinancialGroupCode">;
+type GroupReadConnection = Pick<NonNullable<Awaited<ReturnType<typeof getDb>>>, "execute" | "select">;
+
+async function requireActiveMatrixPair(db: GroupReadConnection, n2: string, n4: string) {
+  const result = await db.execute(sql`
+    select distinct n1, n3, "nivel1", "nivel2", "nivel3", "nivel4"
+    from "costMatrixEntries" where "isActive" and n2 = ${n2} and n4 = ${n4} limit 2
+  `);
+  if (result.rows.length !== 1) {
+    throw new Error("La combinación de niveles 2 y 4 debe identificar una clasificación activa única en la matriz de costos.");
+  }
+}
+
+async function validateSecondaryGroup(db: GroupReadConnection, primary: string, secondary?: string | null) {
+  if (!secondary) return;
+  const [target] = await db.select().from(financialGroups)
+    .where(eq(financialGroups.financialGroupCode, secondary));
+  if (!target?.isActive) throw new Error("Seleccione un grupo secundario activo.");
+  if (secondary === primary) throw new Error("El grupo no puede asignarse como su propio secundario.");
+  await requireActiveMatrixPair(db, target.codN2, target.level4Code ?? target.financialGroupCode);
+}
+
 export async function createFinancialGroup(
-  data: Pick<
-    InsertFinancialGroup,
-    | "financialGroupCode"
-    | "financialGroupDescription"
-    | "codN2"
-    | "nivel2"
-    | "isActive"
-    | "sapAccountCode"
-  >
+  data: GroupWriteFields & { financialGroupCode: string }
 ) {
   const db = await getDb();
   if (!db) throw new Error("DB not available");
 
-  const financialGroupCode = data.financialGroupCode.trim();
-  const [existing] = await db
-    .select({ financialGroupCode: financialGroups.financialGroupCode })
-    .from(financialGroups)
-    .where(eq(financialGroups.financialGroupCode, financialGroupCode))
-    .limit(1);
-  if (existing) {
-    throw new Error("Ya existe un grupo financiero con ese código");
-  }
-
-  const [created] = await db
-    .insert(financialGroups)
-    .values({
-      ...data,
-      financialGroupCode,
+  const n4 = data.financialGroupCode.trim();
+  const n2 = data.codN2.trim();
+  return db.transaction(async tx => {
+    await tx.execute(sql`lock table "financialGroups" in share row exclusive mode`);
+    const matches = await tx.select().from(financialGroups)
+      .where(sql`coalesce(${financialGroups.level4Code}, ${financialGroups.financialGroupCode}) = ${n4}`);
+    if (matches.some(group => group.codN2 === n2)) {
+      throw new Error("Ya existe un grupo con esta combinación de niveles 2 y 4.");
+    }
+    const variant = matches.length > 0;
+    await requireActiveMatrixPair(tx, n2, n4);
+    const key = variant ? `G-${randomBytes(9).toString("hex")}` : n4;
+    await validateSecondaryGroup(tx, key, data.secondaryFinancialGroupCode);
+    const [created] = await tx.insert(financialGroups).values({
+      ...data, financialGroupCode: key, level4Code: variant ? n4 : null,
+      codN2: n2, nivel2: data.nivel2.trim(),
       financialGroupDescription: data.financialGroupDescription.trim(),
-      codN2: data.codN2.trim(),
-      nivel2: data.nivel2.trim(),
-    })
-    .returning();
-  return created;
+    }).returning();
+    return created;
+  });
 }
 
 export async function updateFinancialGroup(
   financialGroupCode: string,
-  data: Pick<
-    InsertFinancialGroup,
-    "financialGroupDescription" | "codN2" | "nivel2" | "isActive" | "sapAccountCode"
-  >
+  data: GroupWriteFields
 ) {
   const db = await getDb();
   if (!db) throw new Error("DB not available");
 
-  const [updated] = await db
-    .update(financialGroups)
-    .set({
+  return db.transaction(async tx => {
+    await tx.execute(sql`lock table "financialGroups" in share row exclusive mode`);
+    const [current] = await tx.select().from(financialGroups)
+      .where(eq(financialGroups.financialGroupCode, financialGroupCode.trim()));
+    if (!current) throw new Error("Grupo financiero no encontrado");
+    if (current.codN2 !== data.codN2.trim()) {
+      const level4 = current.level4Code ?? current.financialGroupCode;
+      await requireActiveMatrixPair(tx, data.codN2.trim(), level4);
+      const [duplicate] = await tx.select({ code: financialGroups.financialGroupCode }).from(financialGroups)
+        .where(and(eq(financialGroups.codN2, data.codN2.trim()),
+          sql`coalesce(${financialGroups.level4Code}, ${financialGroups.financialGroupCode}) = ${level4}`)).limit(1);
+      if (duplicate) throw new Error("Ya existe un grupo con esta combinación de niveles 2 y 4.");
+    }
+    if (data.isActive === false || current.codN2 !== data.codN2.trim()) {
+      const [linked] = await tx.select({ code: financialGroups.financialGroupCode }).from(financialGroups)
+        .where(eq(financialGroups.secondaryFinancialGroupCode, current.financialGroupCode)).limit(1);
+      if (linked) throw new Error("Quite primero las asignaciones que utilizan este grupo como secundario.");
+    }
+    if (data.secondaryFinancialGroupCode !== current.secondaryFinancialGroupCode) {
+      await validateSecondaryGroup(tx, current.financialGroupCode, data.secondaryFinancialGroupCode);
+    }
+    const [updated] = await tx.update(financialGroups).set({
       ...data,
       financialGroupDescription: data.financialGroupDescription.trim(),
       codN2: data.codN2.trim(),
@@ -24168,20 +24262,24 @@ export async function updateFinancialGroup(
     })
     .where(eq(financialGroups.financialGroupCode, financialGroupCode.trim()))
     .returning();
-  if (!updated) throw new Error("Grupo financiero no encontrado");
-  return updated;
+    return updated;
+  });
 }
 
 export async function removeFinancialGroup(financialGroupCode: string) {
   const db = await getDb();
   if (!db) throw new Error("DB not available");
 
-  const [removed] = await db
-    .delete(financialGroups)
-    .where(eq(financialGroups.financialGroupCode, financialGroupCode.trim()))
-    .returning();
-  if (!removed) throw new Error("Grupo financiero no encontrado");
-  return removed;
+  return db.transaction(async tx => {
+    await tx.execute(sql`lock table "financialGroups" in share row exclusive mode`);
+    const code = financialGroupCode.trim();
+    const [linked] = await tx.select({ code: financialGroups.financialGroupCode }).from(financialGroups)
+      .where(eq(financialGroups.secondaryFinancialGroupCode, code)).limit(1);
+    if (linked) throw new Error("Quite primero las asignaciones que utilizan este grupo como secundario.");
+    const [removed] = await tx.delete(financialGroups).where(eq(financialGroups.financialGroupCode, code)).returning();
+    if (!removed) throw new Error("Grupo financiero no encontrado");
+    return removed;
+  });
 }
 
 // ============================================================
@@ -24337,6 +24435,8 @@ export async function listArticles(filters?: ArticleListFilters) {
     .select({
       article: sapCatalog,
       financialGroupDescription: financialGroups.financialGroupDescription,
+      financialN2: financialGroups.codN2,
+      financialN4: sql<string | null>`coalesce(${financialGroups.level4Code}, ${financialGroups.financialGroupCode})`,
       projectCode: projects.code,
       projectName: projects.name,
       createdBy: selectPublicUserColumns(articleCreatedByUsers),
@@ -24367,6 +24467,8 @@ export async function listArticles(filters?: ArticleListFilters) {
         ? getFixedAssetExportDescription(row.article)
         : undefined,
     financialGroupDescription: row.financialGroupDescription,
+    financialN2: row.financialN2,
+    financialN4: row.financialN4,
     projectCode: row.projectCode,
     projectName: row.projectName,
     createdBy: toAuditUser(row.createdBy),

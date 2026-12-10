@@ -6,6 +6,7 @@ import {
   isInternalRelocationLine,
 } from "@shared/internal-relocations";
 import { z } from "zod";
+import { financialClassificationErrorMessage } from "../orderFinancialClassification";
 import * as db from "../db";
 import { listReceiptsPage } from "../paginatedLists";
 import { protectedProcedure, router } from "../_core/trpc";
@@ -73,7 +74,9 @@ function canAccessReceipts(user: {
   );
 }
 
-function rethrowDuplicateSupplierFiscalInvoice(error: unknown): never {
+function rethrowReceiptRegistrationError(error: unknown): never {
+  const classificationError = financialClassificationErrorMessage(error);
+  if (classificationError) throw new TRPCError({ code: "BAD_REQUEST", message: classificationError });
   if (db.isDuplicateSupplierFiscalInvoiceError(error)) {
     throw new TRPCError({
       code: "BAD_REQUEST",
@@ -1870,7 +1873,7 @@ export const receiptsRouter = router({
           ? db.registerReceipt(receiptData, receiptItems, otherCharges)
           : db.registerReceipt(receiptData, receiptItems));
       } catch (error) {
-        rethrowDuplicateSupplierFiscalInvoice(error);
+        rethrowReceiptRegistrationError(error);
       }
     }),
 });

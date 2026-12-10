@@ -254,6 +254,7 @@ export default function ConceptosNotas({ type }: { type: FinancialNoteType }) {
                     </td>
                     <td className="max-w-72 px-4 py-3">
                       {row.financialGroupDescription || "Sin grupo financiero"}
+                      {row.financialN4 && <div className="font-mono text-xs">N2 {row.financialN2} · N4 {row.financialN4}</div>}
                     </td>
                     <td className="px-4 py-3">
                       <Badge variant={row.isActive ? "secondary" : "outline"}>

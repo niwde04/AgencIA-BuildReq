@@ -29,6 +29,7 @@ import {
   projects,
   purchaseOrderAdvanceApplications,
   purchaseOrderAdvances,
+  purchaseOrderItems,
   purchaseOrders,
   sapCatalog,
   suppliers,
@@ -1623,6 +1624,8 @@ export async function getTreasuryPaymentsReport(
           invoiceId: invoiceItems.invoiceId,
           currentSapItemCode: invoiceItems.currentSapItemCode,
           originalSapItemCode: invoiceItems.originalSapItemCode,
+          invoiceClassification: invoiceItems.financialClassification,
+          orderClassification: purchaseOrderItems.financialClassification,
           quantity: invoiceItems.quantity,
           itemName: invoiceItems.itemName,
           unit: invoiceItems.unit,
@@ -1634,6 +1637,7 @@ export async function getTreasuryPaymentsReport(
           taxBreakdown: invoiceItems.taxBreakdown,
         })
         .from(invoiceItems)
+        .leftJoin(purchaseOrderItems, eq(purchaseOrderItems.id, invoiceItems.purchaseOrderItemId))
         .where(inArray(invoiceItems.invoiceId, uniqueInvoiceIds))
         .orderBy(asc(invoiceItems.invoiceId), asc(invoiceItems.id)),
       db
@@ -1692,7 +1696,7 @@ export async function getTreasuryPaymentsReport(
     ? await db
         .select({
           itemCode: sapCatalog.itemCode,
-          financialCode: sapCatalog.financialGroupCode,
+          financialCode: sql<string | null>`coalesce(${financialGroups.level4Code}, ${sapCatalog.financialGroupCode})`,
           financialGroupLevel2Code: financialGroups.codN2,
           financialGroupDescription: financialGroups.financialGroupDescription,
         })
@@ -1719,10 +1723,14 @@ export async function getTreasuryPaymentsReport(
       currentSapItemCode: item.currentSapItemCode?.trim() ?? "",
       originalSapItemCode: item.originalSapItemCode?.trim() ?? "",
     };
-    const financialGroup = resolveTreasuryPaymentFinancialGroup(
-      codes,
-      catalogByCode
-    );
+    const classification = item.invoiceClassification ?? item.orderClassification;
+    const financialGroup = classification
+      ? {
+          financialCode: classification.level4Code ?? "",
+          financialGroupLevel2Code: classification.level2Code ?? "",
+          financialGroupDescription: classification.description ?? "",
+        }
+      : resolveTreasuryPaymentFinancialGroup(codes, catalogByCode);
     return {
       id: item.id,
       invoiceId: item.invoiceId,
@@ -1736,6 +1744,7 @@ export async function getTreasuryPaymentsReport(
       total: Number(item.total ?? 0),
       taxCode: item.taxCode?.trim() || "exe",
       taxBreakdown: item.taxBreakdown,
+      hasFinancialSnapshot: Boolean(classification),
       financialCode: financialGroup.financialCode,
       financialGroupLevel2Code: financialGroup.financialGroupLevel2Code,
       financialGroupDescription: financialGroup.financialGroupDescription,

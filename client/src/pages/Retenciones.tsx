@@ -34,6 +34,8 @@ type TaxRetentionRecord = {
   note?: string | null;
   erpCode?: string | null;
   financialGroupCode?: string | null;
+  financialN2?: string | null;
+  financialN4?: string | null;
   financialGroupDescription?: string | null;
 };
 
@@ -426,7 +428,7 @@ export default function Retenciones() {
                           {retention.financialGroupCode ? (
                             <>
                               <span className="font-mono text-xs">
-                                {retention.financialGroupCode}
+                                N2 {retention.financialN2} · N4 {retention.financialN4}
                               </span>
                               <p className="text-xs text-muted-foreground">
                                 {retention.financialGroupDescription}

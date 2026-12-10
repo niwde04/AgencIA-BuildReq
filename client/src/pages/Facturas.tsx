@@ -3,12 +3,14 @@ import {
   canReadRetentionDocuments,
 } from "@shared/retention-documents";
 import { buildRetentionPrintHtml } from "@/lib/retention-document-print";
+import { LineFinancialClassification } from "@/components/LineFinancialClassification";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   FiscalDocumentDialogContent,
   FiscalDocumentInput,
 } from "@/components/FiscalDocument";
 import { InvoiceSupplierCredits } from "@/components/SupplierCreditActions";
+import { InvoiceFinancialPreview } from "@/components/erp-sync/InvoiceFinancialPreview";
 import { InvoiceFinancialNotes } from "@/components/InvoiceFinancialNotes";
 import { trpc } from "@/lib/trpc";
 import { DataPagination } from "@/components/DataPagination";
@@ -6116,6 +6118,7 @@ export default function Facturas() {
                                       <tr className="border-b border-border">
                                         <td className="p-3 font-medium">
                                           <div>{item.itemName}</div>
+                                          <LineFinancialClassification value={item.financialClassification} />
                                           <div className="mt-2 flex flex-wrap gap-1.5">
                                             <Badge
                                               variant="outline"
@@ -6243,6 +6246,7 @@ export default function Facturas() {
                               <tr className="border-b border-border">
                                 <td className="p-3 font-medium">
                                   <div>{item.itemName}</div>
+                                  <LineFinancialClassification value={item.financialClassification} />
                                   {item.isFixedAsset ||
                                   item.isLeasing ||
                                   itemAssetDetails.length > 0 ? (
@@ -6998,6 +7002,9 @@ export default function Facturas() {
 
                 <section className="rounded-lg border border-border/70 p-4">
                   {detail.invoice.status === "registrada" && <InvoiceSupplierCredits invoiceId={detail.invoice.id} />}
+                  {(canAccountInvoices || userRole === "administracion_central") && (
+                    <InvoiceFinancialPreview key={detail.invoice.id} invoiceId={detail.invoice.id} />
+                  )}
                   <InvoiceFinancialNotes invoiceId={detail.invoice.id} />
                   <h3 className="mt-4 font-semibold">Historial</h3>
                   {reversalHistory.error && (

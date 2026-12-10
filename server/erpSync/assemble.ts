@@ -4,6 +4,7 @@ import {
   mapSupplier, mapFinancialGroupItem, mapInvoice, mapRetention, mapPayment,
   type BrDocumentLine, type BrFiscalData,
 } from "./mappers";
+import { isPilotClassification, PILOT_PREVIEW_MESSAGE } from "./invoiceClassificationPreview";
 import { formatCents, normalizePercentage, toTenThousandths } from "./money";
 
 export const PENDING_REMOTE_ID = "00000000-0000-0000-0000-000000000000";
@@ -18,6 +19,7 @@ export type SupplierSource = {
   isActive: boolean; isLocal: boolean | null;
 };
 export type FinancialGroupSource = {
+  level4Code?: string | null;
   financialGroupCode: string; financialGroupDescription: string;
   isActive: boolean; sapAccountCode: string | null;
 };
@@ -87,6 +89,9 @@ export function assembleSupplierBuild(src: SupplierSource | null): BuildResult {
 
 export function assembleFinancialGroupBuild(src: FinancialGroupSource | null): BuildResult {
   if (!src) return invalid("El grupo financiero ya no existe en BuildReq.");
+  if (src.level4Code && src.level4Code !== src.financialGroupCode) {
+    return invalid("Este grupo financiero con nivel 4 compartido está en piloto. El envío a SAP está pendiente de autorización.");
+  }
   const result = mapFinancialGroupItem(src);
   return result.ok
     ? withReview({ kind: "ready", body: result.payload, lookupCode: result.payload.code }, { warnings: [] })
@@ -96,6 +101,9 @@ export function assembleFinancialGroupBuild(src: FinancialGroupSource | null): B
 export function assembleInvoiceBuild(src: InvoiceSource | null, links: LinkLookup): BuildResult {
   if (!src) return invalid("La factura ya no existe en BuildReq.");
   if (src.cancelled) return invalid("La factura está anulada en BuildReq.");
+  if (src.lines.some(isPilotClassification)) {
+    return invalid(PILOT_PREVIEW_MESSAGE);
+  }
   if (!src.supplier) return invalid("La factura no tiene proveedor.");
   const supplierErpId = links("supplier", String(src.supplier.id));
   const result = mapInvoice({

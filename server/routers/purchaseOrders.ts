@@ -3,6 +3,7 @@ import { canAuthorizePurchaseOrderBilling, billingDate } from "@shared/purchase-
 import { z } from "zod";
 import * as db from "../db";
 import { listPurchaseOrdersPage } from "../paginatedLists";
+import { purchaseOrderDecisionError } from "../orderFinancialClassification";
 import {
   procurementProcedure as protectedProcedure,
   publicProcedure,
@@ -497,6 +498,13 @@ function assertPurchaseOrderStructureEditable(
 }
 
 function validatePurchaseOrderApprovalReadiness(detail: any) {
+  const invalidLine = detail.items?.find((item: {financialPreview?: {problem: string | null} | null}) => item.financialPreview?.problem);
+  if (invalidLine) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: `${invalidLine.itemName} (línea ${invalidLine.id}): ${invalidLine.financialPreview.problem}`,
+    });
+  }
   const error = getPurchaseOrderApprovalReadinessError({
     ...detail.purchaseOrder,
     directPurchasePaymentMethod: detail.directPurchasePaymentMethod,
@@ -1573,10 +1581,7 @@ export const purchaseOrdersRouter = router({
       } catch (error) {
         throw new TRPCError({
           code: "BAD_REQUEST",
-          message:
-            error instanceof Error
-              ? error.message
-              : "No se pudo registrar la decisión",
+          message: purchaseOrderDecisionError(error, "No se pudo registrar la decisión"),
         });
       }
 
@@ -2740,10 +2745,7 @@ export const purchaseOrdersRouter = router({
       } catch (error) {
         throw new TRPCError({
           code: "BAD_REQUEST",
-          message:
-            error instanceof Error
-              ? error.message
-              : "No se pudo emitir la orden de compra",
+          message: purchaseOrderDecisionError(error, "No se pudo emitir la orden de compra"),
         });
       }
     }),

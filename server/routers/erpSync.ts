@@ -2,6 +2,8 @@ import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { protectedProcedure, router } from "../_core/trpc";
 import * as admin from "../erpSync/admin";
+import { readInvoiceClassificationPreview } from "../erpSync/loaders";
+import { invoiceReadGuard } from "./invoices";
 
 type User = { role?: string | null; buildreqRole?: string | null };
 
@@ -103,6 +105,15 @@ export const erpSyncRouter = router({
     assertCanView(ctx.user);
     return admin.listErpSyncOperations(input);
   }),
+
+  invoiceClassificationPreview: protectedProcedure
+    .input(z.object({ invoiceId: z.number().int().positive() }))
+    .query(async ({ ctx, input }) => {
+      assertCanView(ctx.user);
+      const preview = await readInvoiceClassificationPreview(input.invoiceId, invoiceReadGuard(ctx.user));
+      if (!preview) throw new TRPCError({ code: "NOT_FOUND", message: "Factura no encontrada." });
+      return preview;
+    }),
 
   detail: protectedProcedure
     .input(z.object({ id: z.number().int().positive() }))

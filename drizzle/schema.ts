@@ -24,6 +24,7 @@ import type {
   PurchaseOrderTaxBreakdownEntry,
 } from "../shared/purchase-orders";
 import type { PurchaseOrderSealType } from "../shared/purchase-order-seals";
+import type { OrderFinancialClassification } from "../shared/order-financial-classification";
 import type { FixedAssetDetail } from "../shared/fixed-assets";
 import type { InvoiceDocumentAdjustmentType } from "../shared/invoice-document-adjustments";
 import type { QualityRetentionReleaseStatus } from "../shared/quality-retention-releases";
@@ -430,6 +431,7 @@ export const projects = pgTable(
     warehouseId: integer("warehouseId").references(() => warehouses.id, {
       onDelete: "set null",
     }),
+    useSecondaryFinancialGroup: boolean("useSecondaryFinancialGroup").default(false).notNull(),
     /** SAP B1 project code for future integration */
     sapProjectCode: varchar("sapProjectCode", { length: 50 }),
     demoBatchKey: varchar("demoBatchKey", { length: 64 }),
@@ -1046,6 +1048,7 @@ export const purchaseOrderItems = pgTable(
   "purchaseOrderItems",
   {
     id: serial("id").primaryKey(),
+    financialClassification: jsonb("financialClassification").$type<OrderFinancialClassification>(),
     purchaseOrderId: integer("purchaseOrderId").notNull(),
     purchaseRequestItemId: integer("purchaseRequestItemId"),
     materialRequestItemId: integer("materialRequestItemId"),
@@ -1424,6 +1427,7 @@ export const receiptItems = pgTable(
   "receiptItems",
   {
     id: serial("id").primaryKey(),
+    financialClassification: jsonb("financialClassification").$type<OrderFinancialClassification>(),
     receiptId: integer("receiptId").notNull(),
     sourceItemId: integer("sourceItemId"),
     sapItemCode: varchar("sapItemCode", { length: 50 }),
@@ -2141,6 +2145,7 @@ export const invoiceItems = pgTable(
   "invoiceItems",
   {
     id: serial("id").primaryKey(),
+    financialClassification: jsonb("financialClassification").$type<OrderFinancialClassification>(),
     invoiceId: integer("invoiceId").notNull(),
     receiptItemId: integer("receiptItemId").notNull(),
     purchaseOrderItemId: integer("purchaseOrderItemId"),
@@ -3030,6 +3035,8 @@ export const financialGroups = pgTable(
     financialGroupCode: varchar("financialGroupCode", {
       length: 20,
     }).primaryKey(),
+    level4Code: varchar("level4Code", { length: 20 }),
+    secondaryFinancialGroupCode: varchar("secondaryFinancialGroupCode", { length: 20 }),
     financialGroupDescription: varchar("financialGroupDescription", {
       length: 500,
     }).notNull(),
@@ -3044,6 +3051,16 @@ export const financialGroups = pgTable(
     descriptionIdx: index("financial_group_description_idx").on(
       table.financialGroupDescription
     ),
+    classification: uniqueIndex("financial_group_n2_n4_unique").on(
+      table.codN2, sql`coalesce(${table.level4Code}, ${table.financialGroupCode})`
+    ),
+    secondaryFk: foreignKey({
+      name: "financial_group_secondary_fk",
+      columns: [table.secondaryFinancialGroupCode],
+      foreignColumns: [table.financialGroupCode],
+    }).onDelete("restrict"),
+    secondaryNotSelf: check("financial_group_secondary_not_self",
+      sql`${table.secondaryFinancialGroupCode} <> ${table.financialGroupCode}`),
     codN2Idx: index("financial_group_cod_n2_idx").on(table.codN2),
     activeIdx: index("financial_group_active_idx").on(table.isActive),
   })

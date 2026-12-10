@@ -18,6 +18,8 @@
     "db:reset-demo-clean": "tsx scripts/reset-demo-clean.ts",
     "db:reset-movements": "tsx scripts/reset-operational-movements.ts",
     "db:audit-receipt-inventory": "tsx scripts/audit-receipt-inventory-corrections.ts",
+    "db:migrate-secondary-financial-groups": "tsx scripts/migrate-secondary-financial-groups.ts",
+    "test:secondary-financial-groups:db": "tsx scripts/test-secondary-financial-groups-db.ts",
     "db:migrate-supplier-credits": "tsx scripts/migrate-supplier-credits.ts",
     "db:migrate-financial-notes": "tsx scripts/migrate-financial-notes.ts",
     "test:financial-notes:db": "tsx scripts/test-financial-notes-db.ts",

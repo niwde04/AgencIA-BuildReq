@@ -1,3 +1,4 @@
+import { InvoiceFinancialPreview } from "@/components/erp-sync/InvoiceFinancialPreview";
 import { useAuth } from "@/_core/hooks/useAuth";
 import {
   PreparedDocument,
@@ -615,6 +616,9 @@ export default function IntegracionSap() {
                 <Badge variant="outline">
                   {erpSyncStatusLabel(operation.status)}
                 </Badge>
+                {operation.kind === "invoice.create" &&
+                  (user?.role === "admin" || ["contable", "administracion_central"].includes(user?.buildreqRole ?? "")) &&
+                  <InvoiceFinancialPreview invoiceId={Number(operation.entityId)} />}
                 {operation.preparedPayload == null ? (
                   <p>Este documento todavía no se pudo armar.</p>
                 ) : (

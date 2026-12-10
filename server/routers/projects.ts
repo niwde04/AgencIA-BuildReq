@@ -256,6 +256,7 @@ export const projectsRouter = router({
         description: z.string().trim().optional().nullable(),
         location: z.string().trim().optional().nullable(),
         sapProjectCode: z.string().trim().optional().nullable(),
+        useSecondaryFinancialGroup: z.boolean().optional(),
         status: z.enum(["activo", "inactivo"]).default("activo"),
         ...projectDateFieldsSchema,
       })
@@ -272,6 +273,9 @@ export const projectsRouter = router({
         description: input.description?.trim() || null,
         location: input.location?.trim() || null,
         sapProjectCode: input.sapProjectCode?.trim() || null,
+        ...(input.useSecondaryFinancialGroup !== undefined
+          ? { useSecondaryFinancialGroup: input.useSecondaryFinancialGroup }
+          : {}),
         status: input.status,
         ...(startDate !== undefined ? { startDate } : {}),
         ...(endDate !== undefined ? { endDate } : {}),
@@ -288,6 +292,7 @@ export const projectsRouter = router({
         location: z.string().trim().optional().nullable(),
         status: z.enum(["activo", "inactivo"]).optional(),
         sapProjectCode: z.string().trim().optional().nullable(),
+        useSecondaryFinancialGroup: z.boolean().optional(),
         ...projectDateFieldsSchema,
       })
     )
@@ -306,6 +311,9 @@ export const projectsRouter = router({
           ? { location: input.location?.trim() || null }
           : {}),
         ...(input.status !== undefined ? { status: input.status } : {}),
+        ...(input.useSecondaryFinancialGroup !== undefined
+          ? { useSecondaryFinancialGroup: input.useSecondaryFinancialGroup }
+          : {}),
         ...(input.sapProjectCode !== undefined
           ? { sapProjectCode: input.sapProjectCode?.trim() || null }
           : {}),

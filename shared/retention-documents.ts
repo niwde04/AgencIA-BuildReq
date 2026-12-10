@@ -31,6 +31,7 @@ export type RetentionLineSnapshot = {
   percentage: string | null;
   amount: string;
   financialGroupCode?: string | null;
+  financialGroupLevel2Code?: string | null;
   financialGroupDescription?: string | null;
 };
 export type RetentionSnapshot = {

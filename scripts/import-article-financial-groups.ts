@@ -34,6 +34,7 @@ export type ParsedFinancialGroupRow = {
   rowNumber: number;
   itemCode: string;
   financialGroupCode: string;
+  codN2?: string;
 };
 
 export type ParsedFinancialGroupDefinition = {
@@ -48,6 +49,7 @@ export type ParsedFinancialGroupDefinition = {
 type GroupedFinancialGroupRow = {
   itemCode: string;
   financialGroupCode: string;
+  codN2?: string;
   sourceRows: number[];
   duplicateRows: number[];
 };
@@ -97,6 +99,7 @@ export type ExistingFinancialGroupArticle = {
 
 export type ExistingFinancialGroup = {
   financialGroupCode: string;
+  level4Code?: string | null;
   financialGroupDescription: string;
   codN2: string;
   nivel2: string;
@@ -114,6 +117,7 @@ type PlannedFinancialGroupUpdate = {
 type UnchangedFinancialGroup = PlannedFinancialGroupUpdate;
 
 export type FinancialGroupImportPlan = {
+  requestedGroupKeys: string[];
   updates: PlannedFinancialGroupUpdate[];
   unchanged: UnchangedFinancialGroup[];
   missingCatalogCodes: GroupedFinancialGroupRow[];
@@ -300,13 +304,14 @@ function groupFinancialGroupRows(
     groupedRows.push({
       itemCode,
       financialGroupCode: selected.financialGroupCode,
+      ...(selected.codN2 && { codN2: selected.codN2 }),
       sourceRows: bucket.map(row => row.rowNumber),
       duplicateRows: bucket.slice(1).map(row => row.rowNumber),
     });
     if (bucket.length <= 1) continue;
 
     const hasConflict = bucket.some(
-      row => row.financialGroupCode !== selected.financialGroupCode
+      row => row.financialGroupCode !== selected.financialGroupCode || row.codN2 !== selected.codN2
     );
     const duplicate = {
       itemCode,
@@ -350,6 +355,7 @@ export function parseFinancialGroupSheetRows(
   );
   const itemCodeIndex = headerIndex.get(normalizeHeader("CODIGO"));
   const financialGroupCodeIndex = headerIndex.get(normalizeHeader("CodN4"));
+  const n2Index = headerIndex.get(normalizeHeader("CodN2"));
   const missingHeaders = [
     itemCodeIndex === undefined ? "CODIGO" : null,
     financialGroupCodeIndex === undefined ? "CodN4" : null,
@@ -422,7 +428,8 @@ export function parseFinancialGroupSheetRows(
       continue;
     }
 
-    parsedRows.push({ rowNumber, itemCode, financialGroupCode });
+    const codN2 = n2Index === undefined ? "" : normalizeCell(row[n2Index]);
+    parsedRows.push({ rowNumber, itemCode, financialGroupCode, ...(codN2 && { codN2 }) });
   }
 
   const { groupedRows, duplicateGroups, conflictingDuplicateGroups } =
@@ -556,8 +563,9 @@ export function parseServiceFinancialGroupSheetRows(
       continue;
     }
 
-    parsedRows.push({ rowNumber, itemCode, financialGroupCode });
-    const existingDefinition = definitionsByCode.get(financialGroupCode);
+    parsedRows.push({ rowNumber, itemCode, financialGroupCode, codN2 });
+    const pair = JSON.stringify([codN2, financialGroupCode]);
+    const existingDefinition = definitionsByCode.get(pair);
     const candidate = {
       financialGroupCode,
       financialGroupDescription,
@@ -567,7 +575,7 @@ export function parseServiceFinancialGroupSheetRows(
       sourceRows: [rowNumber],
     };
     if (!existingDefinition) {
-      definitionsByCode.set(financialGroupCode, candidate);
+      definitionsByCode.set(pair, candidate);
     } else if (
       existingDefinition.financialGroupDescription !==
         candidate.financialGroupDescription ||
@@ -669,16 +677,18 @@ async function loadCatalogRows(
 
 async function loadFinancialGroups(
   client: Client | PoolClient,
-  financialGroupCodes: string[]
+  financialGroupCodes: string[],
+  byLevel4 = false
 ) {
   const result = await client.query<ExistingFinancialGroup>(
     `select "financialGroupCode",
+            "level4Code",
             "financialGroupDescription",
             "codN2",
             "nivel2",
             "isActive"
        from "financialGroups"
-      where "financialGroupCode" = any($1::text[])
+      where ${byLevel4 ? 'coalesce("level4Code","financialGroupCode")' : '"financialGroupCode"'} = any($1::text[])
       order by "financialGroupCode"`,
     [Array.from(new Set(financialGroupCodes))]
   );
@@ -691,12 +701,33 @@ export function buildFinancialGroupImportPlan(
   existingGroups: ExistingFinancialGroup[],
   options: BuildPlanOptions = {}
 ): FinancialGroupImportPlan {
+  // Spreadsheets carry business codes; article assignments store stable catalog keys.
+  const validationErrors = [...parseResult.validationErrors];
+  const byLevel4 = new Map<string, ExistingFinancialGroup[]>();
+  for (const group of existingGroups) {
+    const code = group.level4Code ?? group.financialGroupCode;
+    const variants = byLevel4.get(code) ?? [];
+    variants.push(group);
+    byLevel4.set(code, variants);
+  }
+  const resolvedRows: GroupedFinancialGroupRow[] = [];
+  for (const row of parseResult.groupedRows) {
+    const variants = byLevel4.get(row.financialGroupCode) ?? [];
+    const candidates = variants.filter(group => !row.codN2 || group.codN2 === row.codN2);
+    if (candidates.length > 1) {
+      validationErrors.push(`Artículo ${row.itemCode}: el nivel 4 ${row.financialGroupCode} requiere una columna CodN2 para distinguir sus variantes.`);
+    } else if (variants.length && !candidates.length) {
+      validationErrors.push(`Artículo ${row.itemCode}: cree manualmente el grupo N2 ${row.codN2} / N4 ${row.financialGroupCode} y vuelva a importar.`);
+    } else {
+      resolvedRows.push({ ...row, financialGroupCode: candidates[0]?.financialGroupCode ?? row.financialGroupCode });
+    }
+  }
   const existingByCode = new Map(existingRows.map(row => [row.itemCode, row]));
   const groupsByCode = new Map(
     existingGroups.map(group => [group.financialGroupCode, group])
   );
   const requestedGroupCodes = Array.from(
-    new Set(parseResult.groupedRows.map(row => row.financialGroupCode))
+    new Set(resolvedRows.map(row => row.financialGroupCode))
   );
   const missingFinancialGroups = requestedGroupCodes.filter(
     code => !groupsByCode.has(code)
@@ -716,6 +747,11 @@ export function buildFinancialGroupImportPlan(
         return definition ? [definition] : [];
       })
     : [];
+  for (const code of missingFinancialGroups) {
+    if (parseResult.financialGroupDefinitions.filter(group => group.financialGroupCode === code).length > 1) {
+      validationErrors.push(`Cree manualmente las variantes de nivel 4 ${code} antes de importar.`);
+    }
+  }
   const creatableCodes = new Set(
     groupsToCreate.map(group => group.financialGroupCode)
   );
@@ -727,7 +763,7 @@ export function buildFinancialGroupImportPlan(
   const unchanged: UnchangedFinancialGroup[] = [];
   const missingCatalogCodes: GroupedFinancialGroupRow[] = [];
 
-  for (const row of parseResult.groupedRows) {
+  for (const row of resolvedRows) {
     const existing = existingByCode.get(row.itemCode);
     if (!existing) {
       missingCatalogCodes.push(row);
@@ -749,7 +785,6 @@ export function buildFinancialGroupImportPlan(
     }
   }
 
-  const validationErrors = [...parseResult.validationErrors];
   if (missingFinancialGroups.length > 0 && !options.createMissingGroups) {
     validationErrors.push(
       `Hay ${missingFinancialGroups.length} grupos financieros inexistentes`
@@ -775,6 +810,7 @@ export function buildFinancialGroupImportPlan(
   }
 
   return {
+    requestedGroupKeys: requestedGroupCodes,
     updates,
     unchanged,
     missingCatalogCodes,
@@ -1057,11 +1093,14 @@ export async function applyFinancialGroupImportPlan(
   groupsToCreate: ParsedFinancialGroupDefinition[] = [],
   requestedFinancialGroupCodes: string[] = Array.from(
     new Set(updates.map(update => update.financialGroupCode))
-  )
+  ),
+  revalidate?: () => Promise<void>
 ) {
   await client.query("BEGIN");
   try {
     await client.query("SET LOCAL statement_timeout = '30s'");
+    await client.query('LOCK TABLE "financialGroups" IN SHARE ROW EXCLUSIVE MODE');
+    await revalidate?.();
     const lockedRows = await loadCatalogRows(
       client,
       updates.map(update => update.itemCode),
@@ -1252,7 +1291,7 @@ async function loadPlan(
   const groupCodes = parseResult.groupedRows.map(row => row.financialGroupCode);
   const [articles, groups] = await Promise.all([
     loadCatalogRows(client, itemCodes),
-    loadFinancialGroups(client, groupCodes),
+    loadFinancialGroups(client, groupCodes, true),
   ]);
   return buildFinancialGroupImportPlan(parseResult, articles, groups, {
     createMissingGroups: options.createMissingGroups,
@@ -1319,9 +1358,7 @@ export async function main(args = process.argv.slice(2)) {
         client,
         backupDir: options.backupDir,
         itemCodes: parseResult.groupedRows.map(row => row.itemCode),
-        financialGroupCodes: Array.from(
-          new Set(parseResult.groupedRows.map(row => row.financialGroupCode))
-        ),
+        financialGroupCodes: plan.requestedGroupKeys,
         sourceFile: options.file,
         sourceSha256,
         groupsToCreate: plan.groupsToCreate,
@@ -1342,14 +1379,19 @@ export async function main(args = process.argv.slice(2)) {
           "La validacion posterior al backup fallo; no se aplicaron cambios"
         );
       }
-      const requestedFinancialGroupCodes = Array.from(
-        new Set(parseResult.groupedRows.map(row => row.financialGroupCode))
-      );
       const applied = await applyFinancialGroupImportPlan(
         client,
         plan.updates,
         plan.groupsToCreate,
-        requestedFinancialGroupCodes
+        plan.requestedGroupKeys,
+        async () => {
+          const checked = await loadPlan(client, parseResult, options);
+          if (checked.validationErrors.length || JSON.stringify(checked.requestedGroupKeys) !== JSON.stringify(plan.requestedGroupKeys) ||
+              checked.updates.some((row, index) => row.financialGroupCode !== plan.updates[index]?.financialGroupCode) ||
+              checked.updates.length !== plan.updates.length) {
+            throw new Error("La clasificación financiera cambió después de la revisión. Repita la importación.");
+          }
+        }
       );
       applyResult = {
         updated: applied.updated,
