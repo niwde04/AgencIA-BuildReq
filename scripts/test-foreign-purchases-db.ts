@@ -409,6 +409,7 @@ async function exercise(client: Client) {
   const physicalStock = await stock();
   const approved = await ops.getShipment(accounting, id);
   assert.equal(approved.status, "approved");
+  assert.equal(approved.legacyInvoices, false);
   assert.deepEqual(approved.totals, saved.totals);
   assert.equal(approved.invoices.totals.totalHnl, approved.totals.totalHnl);
   assert.deepEqual(approved.lines[0].allocations, [
@@ -424,6 +425,29 @@ async function exercise(client: Client) {
     approved.invoices
   );
   assert.deepEqual(await stock(), physicalStock);
+  // Legacy approved shipments have a frozen snapshot without supplier invoices.
+  await client.query(
+    `UPDATE "foreignShipments" SET snapshot = snapshot - 'invoices' WHERE id=$1`,
+    [id]
+  );
+  await client.query(
+    'DELETE FROM "foreignShipmentInvoices" WHERE "shipmentId"=$1',
+    [id]
+  );
+  const legacyApproved = await ops.getShipment(accounting, id);
+  assert.equal(legacyApproved.status, "approved");
+  assert.equal(legacyApproved.legacyInvoices, true);
+  assert.equal(legacyApproved.invoiceRegistrationRequired, false);
+  assert.deepEqual(legacyApproved.invoices.supplier, []);
+  assert.deepEqual(legacyApproved.invoices.charges, approved.invoices.charges);
+  assert.deepEqual(legacyApproved.invoices.totals, approved.invoices.totals);
+  assert.equal(
+    legacyApproved.invoices.totals.totalHnl,
+    legacyApproved.totals.totalHnl
+  );
+  assert.deepEqual(legacyApproved.rates, approved.rates);
+  assert.deepEqual(legacyApproved.lines, approved.lines);
+  assert.deepEqual(legacyApproved.totals, approved.totals);
   const confirmation = {
     id,
     revision: approved.revision,
@@ -436,6 +460,11 @@ async function exercise(client: Client) {
     ops.transition(accounting, confirmation),
   ]);
   assert(posted.every(r => r.status === "posted"));
+  const legacyPosted = await ops.getShipment(accounting, id);
+  assert.equal(legacyPosted.status, "posted");
+  assert.equal(legacyPosted.legacyInvoices, true);
+  assert.deepEqual(legacyPosted.invoices, legacyApproved.invoices);
+  assert.deepEqual(legacyPosted.lines, legacyApproved.lines);
   await client.query(`
     INSERT INTO "treasuryPaymentBatches"(id,"batchNumber","projectId",currency,"requestedPaymentDate","createdById") VALUES(1,'TRANSFER-1',1,'HNL','2026-12-10',1);
     INSERT INTO "treasuryPaymentItems"(id,"batchId","invoiceId","supplierCode","supplierName","invoiceDocumentNumber",currency,"invoiceNetPayable","requestedAmount")

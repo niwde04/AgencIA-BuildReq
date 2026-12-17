@@ -10,7 +10,10 @@ import {
   decimalUnits,
   netChargeHnl,
 } from "@shared/foreign-purchases";
-import { SUPPLIER_INVOICE_REQUIRED } from "@shared/foreign-shipment-invoices";
+import {
+  formatExchangeRate,
+  SUPPLIER_INVOICE_REQUIRED,
+} from "@shared/foreign-shipment-invoices";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import {
@@ -88,48 +91,66 @@ function ProjectTotals({ s }: { s: Shipment }) {
     </div>
   );
 }
-function InvoiceDetails({ invoices }: { invoices: Shipment["invoices"] }) {
+function InvoiceDetails({ s }: { s: Shipment }) {
+  const { invoices } = s;
   return (
     <Contents title="Facturas del embarque">
-      <div className="overflow-x-auto">
-        <table className="w-full text-left text-sm [&_th]:p-2 [&_td]:p-2">
-          <caption className="mb-2 text-left font-semibold">
-            Facturas del proveedor
-          </caption>
-          <thead>
-            <tr>
-              {[
-                "Factura",
-                "Orden y recepción",
-                "Fecha",
-                "Monto",
-                "Tasa",
-                "En L",
-              ].map(label => (
-                <th key={label} scope="col">
-                  {label}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {invoices.supplier.map(i => (
-              <tr key={i.receiptId} className="border-t">
-                <td>{i.reference}</td>
-                <td>
-                  {i.orderNumber} · {i.receiptNumber}
-                </td>
-                <td>{i.documentDate}</td>
-                <td>
-                  {i.currency} {i.amountCurrency}
-                </td>
-                <td>{i.exchangeRate}</td>
-                <td>{i.amountHnl}</td>
-              </tr>
+      {s.legacyInvoices ? (
+        <>
+          <p className="text-sm text-muted-foreground">
+            Este embarque se calculó antes de registrar las facturas del
+            proveedor por separado. Se muestran las tasas con las que se
+            calculó.
+          </p>
+          <ul className="space-y-1 text-sm">
+            {s.rates.map(r => (
+              <li key={r.receiptId}>
+                {r.receiptNumber} · tasa {formatExchangeRate(r.exchangeRate)}
+              </li>
             ))}
-          </tbody>
-        </table>
-      </div>
+          </ul>
+        </>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-sm [&_th]:p-2 [&_td]:p-2">
+            <caption className="mb-2 text-left font-semibold">
+              Facturas del proveedor
+            </caption>
+            <thead>
+              <tr>
+                {[
+                  "Factura",
+                  "Orden y recepción",
+                  "Fecha",
+                  "Monto",
+                  "Tasa",
+                  "En L",
+                ].map(label => (
+                  <th key={label} scope="col">
+                    {label}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {invoices.supplier.map(i => (
+                <tr key={i.receiptId} className="border-t">
+                  <td>{i.reference}</td>
+                  <td>
+                    {i.orderNumber} · {i.receiptNumber}
+                  </td>
+                  <td>{i.documentDate.split("-").reverse().join("/")}</td>
+                  <td>
+                    {i.currency} {money(i.amountCurrency).slice(2)}
+                  </td>
+                  <td>{formatExchangeRate(i.exchangeRate)}</td>
+                  <td>{money(i.amountHnl)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
       <div className="overflow-x-auto">
         <table className="w-full text-left text-sm [&_th]:p-2 [&_td]:p-2">
           <caption className="mb-2 text-left font-semibold">
@@ -157,9 +178,9 @@ function InvoiceDetails({ invoices }: { invoices: Shipment["invoices"] }) {
                 <td>{c.document}</td>
                 <td>{c.tagName}</td>
                 <td>{c.orderNumber ?? "Todo el embarque"}</td>
-                <td>{c.amount}</td>
-                <td>{c.recoverableTax}</td>
-                <td>{c.costHnl}</td>
+                <td>{money(c.amount)}</td>
+                <td>{money(c.recoverableTax)}</td>
+                <td>{money(c.costHnl)}</td>
               </tr>
             ))}
           </tbody>
@@ -291,7 +312,9 @@ function ReceiptPicker({
                     inputMode="decimal"
                     disabled={r.currency === "HNL"}
                     value={
-                      r.currency === "HNL" ? "1" : invoiceFor(r).exchangeRate
+                      r.currency === "HNL"
+                        ? formatExchangeRate("1")
+                        : invoiceFor(r).exchangeRate
                     }
                     onChange={e =>
                       updateInvoice(r, { exchangeRate: e.target.value })
@@ -380,7 +403,10 @@ function ShipmentForm({
   const [reference, setReference] = useState(saved?.reference ?? "");
   const [invoices, setInvoices] = useState<Record<number, InvoiceDraft>>(() =>
     Object.fromEntries(
-      (saved?.receiptInvoices ?? []).map(i => [i.receiptId, i])
+      (saved?.receiptInvoices ?? []).map(i => [
+        i.receiptId,
+        { ...i, exchangeRate: formatExchangeRate(i.exchangeRate) },
+      ])
     )
   );
   const invoiceFor = (r: ReceiptOption): InvoiceDraft =>
@@ -389,7 +415,11 @@ function ShipmentForm({
       reference: r.suggestedReference,
       documentDate: r.suggestedDocumentDate ?? "",
       exchangeRate:
-        r.currency === "HNL" ? "1" : (r.suggestedExchangeRate ?? ""),
+        r.currency === "HNL"
+          ? formatExchangeRate("1")
+          : r.suggestedExchangeRate
+            ? formatExchangeRate(r.suggestedExchangeRate)
+            : "",
     };
   const updateInvoice = (r: ReceiptOption, patch: Partial<InvoiceDraft>) =>
     setInvoices(prev => ({ ...prev, [r.id]: { ...invoiceFor(r), ...patch } }));
@@ -679,7 +709,7 @@ function CostDetails({ s }: { s: Shipment }) {
         <p role="alert">{SUPPLIER_INVOICE_REQUIRED}</p>
       ) : (
         <>
-          <InvoiceDetails invoices={s.invoices} />
+          <InvoiceDetails s={s} />
           <Contents title="Costo nacionalizado">
             <dl className="grid gap-3 sm:grid-cols-3">
               {[
@@ -760,7 +790,7 @@ function CostDetails({ s }: { s: Shipment }) {
               {rates.has(r.id) && (
                 <span className="block text-muted-foreground">
                   Factura {rates.get(r.id)?.reference} · tasa{" "}
-                  {rates.get(r.id)?.exchangeRate}
+                  {formatExchangeRate(rates.get(r.id)!.exchangeRate)}
                 </span>
               )}
             </li>
@@ -938,6 +968,16 @@ function StateActions({ s, onEdit }: { s: Shipment; onEdit: () => void }) {
                     Importes del embarque que se contabilizarán
                   </p>
                   <div className="grid gap-1">
+                    {s.legacyInvoices &&
+                      s.rates.map(r => (
+                        <div
+                          key={r.receiptId}
+                          className="flex justify-between gap-3"
+                        >
+                          <span>{r.receiptNumber} · tasa</span>
+                          <span>{formatExchangeRate(r.exchangeRate)}</span>
+                        </div>
+                      ))}
                     {s.invoices.supplier.map(r => (
                       <div
                         key={r.receiptId}
@@ -946,7 +986,7 @@ function StateActions({ s, onEdit }: { s: Shipment; onEdit: () => void }) {
                         <span>
                           {r.receiptNumber} · Factura {r.reference} · tasa
                         </span>
-                        <span>{r.exchangeRate}</span>
+                        <span>{formatExchangeRate(r.exchangeRate)}</span>
                       </div>
                     ))}
                     <div className="flex justify-between gap-3">

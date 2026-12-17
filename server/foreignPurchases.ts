@@ -130,7 +130,11 @@ type Snapshot = {
   charges: Charge[];
   receipts: Receipt[];
 };
-type HeadRow = Header & { snapshot: Snapshot | null };
+type HeadRow = Header & {
+  snapshot:
+    | (Omit<Snapshot, "invoices"> & { invoices?: ConsolidatedShipmentInvoices })
+    | null;
+};
 type ConsumptionChange = {
   lineId: number;
   itemName: string;
@@ -634,8 +638,31 @@ function calculate(
     }),
   };
 }
-async function shipmentData(q: Executor, user: Actor, s: HeadRow) {
-  if (s.snapshot?.invoices) return s.snapshot;
+async function shipmentData(
+  q: Executor,
+  user: Actor,
+  s: HeadRow
+): Promise<Snapshot> {
+  if (s.snapshot) {
+    const snapshot = s.snapshot;
+    const invoices = snapshot.invoices ?? {
+      ...consolidateShipmentInvoices(
+        [],
+        snapshot.charges.map(c => ({
+          ...c,
+          orderNumber:
+            snapshot.receipts.find(r => r.orderId === c.orderId)?.orderNumber ??
+            null,
+        }))
+      ),
+      totals: {
+        merchandiseHnl: snapshot.totals.baseHnl,
+        chargesHnl: snapshot.totals.chargesHnl,
+        totalHnl: snapshot.totals.totalHnl,
+      },
+    };
+    return { ...snapshot, invoices };
+  }
   const linked = await shipmentReceiptIds(q, s.id);
   const charges = await rows<Charge>(
     q,
@@ -770,6 +797,7 @@ export async function getShipment(user: Actor, id: number) {
         events,
         projects,
         receiptInvoices,
+        legacyInvoices: !!snapshot && !snapshot.invoices,
         invoiceRegistrationRequired,
         receiptIds: data.receipts.map(r => r.id),
         capabilities,

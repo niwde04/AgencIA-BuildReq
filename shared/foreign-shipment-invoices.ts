@@ -29,6 +29,11 @@ export type ConsolidatedShipmentInvoices = {
 export const SUPPLIER_INVOICE_REQUIRED =
   "Registre la factura del proveedor de cada recepción: número, fecha y tasa.";
 
+export function formatExchangeRate(value: string): string {
+  const [integer, fraction = ""] = value.split(".");
+  return integer + "." + fraction.replace(/0+$/, "").padEnd(4, "0");
+}
+
 const zero = BigInt(0);
 const hundred = BigInt(100);
 const scale = (places: number) => BigInt("1" + "0".repeat(places));
