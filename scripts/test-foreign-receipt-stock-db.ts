@@ -40,6 +40,7 @@ async function exercise(db: Client) {
     "20261210000600_foreign_return_allocations.sql",
     "20261210000700_foreign_consumption_allocations.sql",
     "20261217000100_foreign_shipment_invoices.sql",
+    "20261217000300_retire_virtual_invoice_review.sql",
   ]) {
     const migration = await readFile(
       new URL("../drizzle/" + filename, import.meta.url),

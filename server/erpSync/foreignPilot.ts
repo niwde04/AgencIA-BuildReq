@@ -41,6 +41,7 @@ export async function isForeignPurchasePilot(
     db,
     sql`SELECT EXISTS(SELECT 1 FROM public.invoices i WHERE i.id=${invoiceId} AND
     (EXISTS(SELECT 1 FROM public."foreignShipmentReceipts" sr WHERE sr."receiptId"=i."receiptId")
+     OR EXISTS(SELECT 1 FROM public."invoiceItems" ii JOIN public."foreignServiceAllocations" a ON a."invoiceItemId"=ii.id WHERE ii."invoiceId"=i.id)
      OR EXISTS(SELECT 1 FROM public."receiptItems" ri JOIN public."foreignReceiptAllocations" a ON a."receiptItemId"=ri.id WHERE ri."receiptId"=i."receiptId") ${reviewedInvoice}))
     ${advance} AS found`
   );

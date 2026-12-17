@@ -34,6 +34,7 @@ async function exercise(client: Client) {
     "20261210000400_foreign_purchases.sql",
     "20261210000700_foreign_consumption_allocations.sql",
     "20261217000100_foreign_shipment_invoices.sql",
+    "20261217000300_retire_virtual_invoice_review.sql",
   ]) {
     const migration = await readFile(
       new URL("../drizzle/" + name, import.meta.url),
@@ -474,7 +475,10 @@ async function exercise(client: Client) {
   const { isForeignPurchasePilot } = await import(
     "../server/erpSync/foreignPilot"
   );
-  assert.equal(await isForeignPurchasePilot(database, "invoice", 3), false);
+  // La factura 3 es un servicio de una orden local repartido por porcentaje. Desde el 16 de
+  // diciembre su costo por proyecto puede cambiar en el cierre de mes, así que queda dentro
+  // del piloto y no se envía sola a SAP (encargo 03).
+  assert.equal(await isForeignPurchasePilot(database, "invoice", 3), true);
   const { captureAccountedInvoice, captureAccountedPayment } = await import(
     "../server/erpSync/capture"
   );
@@ -715,10 +719,10 @@ async function exercise(client: Client) {
     false
   );
   assert.deepEqual(await stock(), physicalStock);
-  const { exerciseVirtualInvoiceConsumption } = await import(
+  const { exerciseServiceInvoicesWithoutReview } = await import(
     "./test-virtual-invoice-consumption-db"
   );
-  await exerciseVirtualInvoiceConsumption(client);
+  await exerciseServiceInvoicesWithoutReview(client);
 }
 async function main() {
   const source = process.env.FOREIGN_TEST_ADMIN_URL;

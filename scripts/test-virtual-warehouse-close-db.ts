@@ -45,6 +45,7 @@ async function exercise(client: Client) {
     "20261210000800_virtual_invoice_consumption.sql",
     "20261217000100_foreign_shipment_invoices.sql",
     "20261217000200_virtual_warehouse_close.sql",
+    "20261217000300_retire_virtual_invoice_review.sql",
   ];
   await test("Migraciones idempotentes y RLS", async () => {
     for (let pass = 0; pass < 2; pass++)

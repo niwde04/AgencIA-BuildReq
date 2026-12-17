@@ -44,10 +44,8 @@ import { qualityRetentionReleasesRouter } from "./routers/qualityRetentionReleas
 
 import { financialNotesRouter, noteConceptsRouter } from "./routers/financialNotes";
 
-import { virtualConsumptionRouter } from "./routers/virtualConsumption";
 
 export const appRouter = router({
-  virtualConsumption: virtualConsumptionRouter,
   virtualWarehouseClose: virtualWarehouseCloseRouter,
   financialNotes: financialNotesRouter,
   noteConcepts: noteConceptsRouter,

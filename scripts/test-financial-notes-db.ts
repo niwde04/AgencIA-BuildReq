@@ -71,7 +71,7 @@ async function main() {
       await fixture.query(readFileSync(new URL(path,import.meta.url),"utf8"));
     await installSupplierCreditSchema(fixture);
     await installSupplierCreditSchema(fixture);
-    for (const name of ["20261210000400_foreign_purchases.sql", "20261210000600_foreign_return_allocations.sql"]) {
+    for (const name of ["20261210000400_foreign_purchases.sql", "20261210000600_foreign_return_allocations.sql", "20261217000300_retire_virtual_invoice_review.sql"]) {
       await fixture.query(readFileSync(new URL(`../drizzle/${name}`, import.meta.url), "utf8"));
     }
     await fixture.end();

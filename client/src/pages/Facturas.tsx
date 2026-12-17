@@ -10,8 +10,6 @@ import {
   FiscalDocumentInput,
 } from "@/components/FiscalDocument";
 import { InvoiceSupplierCredits } from "@/components/SupplierCreditActions";
-import { InvoiceConsumptionLink } from "@/components/foreign-purchases/VirtualInvoiceReview";
-import { foreignPurchaseCapabilities } from "@shared/foreign-purchases";
 import { InvoiceFinancialPreview } from "@/components/erp-sync/InvoiceFinancialPreview";
 import { InvoiceFinancialNotes } from "@/components/InvoiceFinancialNotes";
 import { trpc } from "@/lib/trpc";
@@ -82,7 +80,7 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
-import { Link, useLocation } from "wouter";
+import { useLocation } from "wouter";
 import {
   formatPurchaseOrderCurrency,
   getPurchaseCurrencyLabel,
@@ -1494,8 +1492,6 @@ export default function Facturas() {
   const utils = trpc.useUtils();
   const [location, setLocation] = useLocation();
   const { user } = useAuth();
-  const consumptionAccess = foreignPurchaseCapabilities(user);
-  const canViewConsumption = consumptionAccess.prepare || consumptionAccess.review || consumptionAccess.post;
   const userRole = (user as any)?.buildreqRole;
   const isAccountant = userRole === "contable";
   const canAccountInvoices = isAccountant || user?.role === "admin";
@@ -4111,11 +4107,6 @@ export default function Facturas() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {canViewConsumption && (
-            <Button asChild variant="outline">
-              <Link href="/compras-extranjeras?consumo=1">Consumo por proyecto</Link>
-            </Button>
-          )}
           {canExportInternalReport ? (
             <Button
               type="button"
@@ -6991,7 +6982,6 @@ export default function Facturas() {
 
                 <section className="rounded-lg border border-border/70 p-4">
                   {detail.invoice.status === "registrada" && <InvoiceSupplierCredits invoiceId={detail.invoice.id} />}
-                  {canViewConsumption && <InvoiceConsumptionLink id={detail.invoice.id} />}
                   {(canAccountInvoices || userRole === "administracion_central") && (
                     <InvoiceFinancialPreview key={detail.invoice.id} invoiceId={detail.invoice.id} />
                   )}

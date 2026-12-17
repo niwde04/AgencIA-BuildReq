@@ -19,6 +19,7 @@ async function main() {
     "20261210000800_virtual_invoice_consumption.sql",
     "20261217000100_foreign_shipment_invoices.sql",
     "20261217000200_virtual_warehouse_close.sql",
+    "20261217000300_retire_virtual_invoice_review.sql",
   ];
   const client = new Client({ connectionString: url });
   await client.connect();

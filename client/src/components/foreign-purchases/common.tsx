@@ -24,9 +24,9 @@ export const money = (n: string | number, unit = false) =>
 export function ShipmentStatus({ value }: { value: string }) {
   const labels: Record<string, string> = {
     draft: "Borrador",
-    review: "En revisión de Costos",
-    approved: "Aprobada",
-    posted: "Contabilizada",
+    review: "En revisión (anterior)",
+    approved: "Enviado a Contabilidad",
+    posted: "Contabilizado",
   };
   return (
     <Badge variant={value === "posted" ? "default" : "secondary"}>
