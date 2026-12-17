@@ -11,6 +11,7 @@ import {
   date,
   timestamp,
   primaryKey,
+  foreignKey,
   uniqueIndex,
   index,
   check,
@@ -136,9 +137,7 @@ export const foreignShipments = pgTable(
       .$type<ShipmentStatus>()
       .notNull()
       .default("draft"),
-    rateSource: varchar("rateSource", { length: 12 })
-      .$type<"receipt" | "transit">()
-      .notNull(),
+    rateSource: varchar("rateSource", { length: 12 }),
     revision: integer("revision").notNull().default(1),
     snapshot: jsonb("snapshot"),
     createdById: integer("createdById")
@@ -159,10 +158,6 @@ export const foreignShipments = pgTable(
     check(
       "foreignShipments_status_check",
       sql`${t.status} IN ('draft','review','approved','posted')`
-    ),
-    check(
-      "foreignShipments_rateSource_check",
-      sql`${t.rateSource} IN ('receipt','transit')`
     ),
     check("foreignShipments_revision_check", sql`${t.revision}>0`),
     check(
@@ -188,6 +183,38 @@ export const foreignShipmentReceipts = pgTable(
       columns: [t.shipmentId, t.receiptId],
     }),
     unique("foreignShipmentReceipts_receiptId_key").on(t.receiptId),
+  ]
+).enableRLS();
+
+export const foreignShipmentInvoices = pgTable(
+  "foreignShipmentInvoices",
+  {
+    shipmentId: integer("shipmentId").notNull(),
+    receiptId: integer("receiptId").notNull(),
+    reference: varchar("reference", { length: 100 }).notNull(),
+    documentDate: date("documentDate").notNull(),
+    exchangeRate: numeric("exchangeRate", {
+      precision: 18,
+      scale: 8,
+    }).notNull(),
+  },
+  t => [
+    primaryKey({ columns: [t.shipmentId, t.receiptId] }),
+    foreignKey({
+      columns: [t.shipmentId, t.receiptId],
+      foreignColumns: [
+        foreignShipmentReceipts.shipmentId,
+        foreignShipmentReceipts.receiptId,
+      ],
+    }).onDelete("cascade"),
+    check(
+      "foreignShipmentInvoices_reference_check",
+      sql`btrim(${t.reference})<>''`
+    ),
+    check(
+      "foreignShipmentInvoices_exchangeRate_check",
+      sql`${t.exchangeRate}>0`
+    ),
   ]
 ).enableRLS();
 

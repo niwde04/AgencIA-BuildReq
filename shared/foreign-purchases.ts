@@ -79,47 +79,25 @@ export const shipmentInput = z.object({
       })
     )
     .max(200),
-  rateSource: z.enum(["receipt", "transit"]),
+  invoices: z
+    .array(
+      z.object({
+        receiptId: foreignId,
+        reference: z.string().trim().min(1).max(100),
+        documentDate: date,
+        exchangeRate: positive(9, 8),
+      })
+    )
+    .min(1)
+    .max(80),
 });
 export const shipmentAction = z.object({
   id: foreignId,
   revision: foreignId,
-  action: z.enum(["submit", "approve", "return", "post"]),
+  action: z.enum(["submit", "return", "post"]),
   confirmAmounts: z.boolean().optional(),
   note: z.string().trim().max(1000),
 });
-export const consumptionInput = z
-  .object({
-    id: foreignId,
-    revision: foreignId,
-    note: z.string().trim().min(1, "Indique el motivo del ajuste.").max(1000),
-    lines: z
-      .array(
-        z.object({
-          lineId: foreignId,
-          mode: z.enum(["quantity", "percentage"]),
-          allocations: z
-            .array(
-              z.object({
-                projectId: foreignId,
-                value: positive(12, 4),
-              })
-            )
-            .min(1)
-            .max(4000),
-        })
-      )
-      .min(1)
-      .max(4000),
-  })
-  .refine(
-    input =>
-      input.lines.reduce((count, line) => count + line.allocations.length, 0) <=
-      4000,
-    {
-      message: "El ajuste excede el máximo de 4000 asignaciones.",
-    }
-  );
 export type ShipmentStatus = "draft" | "review" | "approved" | "posted";
 export type ShipmentCharge = z.infer<typeof shipmentInput>["charges"][number];
 export function decimalUnits(value: string, scale: number): bigint {

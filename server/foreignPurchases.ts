@@ -1,16 +1,12 @@
-import { createHash } from "node:crypto";
 import { TRPCError } from "@trpc/server";
 import { sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import {
-  calculateConsumptionDistribution,
   calculateForeignPurchaseCost,
   type ConsumptionDistribution,
-  type ConsumptionMode,
 } from "../shared/foreign-purchase-cost";
 import {
   allocationInput,
-  consumptionInput,
   costTagInput,
   decimalUnits,
   foreignPurchaseCapabilities,
@@ -21,6 +17,11 @@ import {
   validateForeignAllocations,
   type ShipmentStatus,
 } from "../shared/foreign-purchases";
+import {
+  consolidateShipmentInvoices,
+  SUPPLIER_INVOICE_REQUIRED,
+  type ConsolidatedShipmentInvoices,
+} from "../shared/foreign-shipment-invoices";
 import { getDb } from "./db";
 import {
   canAccessProject,
@@ -62,6 +63,10 @@ type Tag = {
   active: boolean;
 };
 type Receipt = {
+  currency: "USD" | "HNL";
+  suggestedReference: string;
+  suggestedDocumentDate: string | null;
+  suggestedExchangeRate: string | null;
   id: number;
   receiptNumber: string;
   orderId: number;
@@ -82,7 +87,6 @@ type Header = {
   reference: string;
   status: ShipmentStatus;
   revision: number;
-  rateSource: "receipt" | "transit";
 };
 type Charge = z.infer<typeof shipmentInput>["charges"][number] & {
   tagName: string;
@@ -93,7 +97,9 @@ type Charge = z.infer<typeof shipmentInput>["charges"][number] & {
 type Source = {
   receiptId: number;
   receiptNumber: string;
-  currency: string;
+  currency: "USD" | "HNL";
+  reference: string | null;
+  documentDate: string | null;
   lineId: number;
   orderId: number;
   itemName: string;
@@ -112,6 +118,7 @@ type Costed = ReturnType<
   sapItemCode: string;
 };
 type Snapshot = {
+  invoices: ConsolidatedShipmentInvoices;
   rates: {
     receiptId: number;
     receiptNumber: string;
@@ -119,7 +126,7 @@ type Snapshot = {
     exchangeRate: string;
   }[];
   totals: { baseHnl: string; chargesHnl: string; totalHnl: string };
-  lines: (Costed & { consumption?: ConsumptionDistribution })[];
+  lines: Costed[];
   charges: Charge[];
   receipts: Receipt[];
 };
@@ -129,13 +136,6 @@ type ConsumptionChange = {
   itemName: string;
   before: ConsumptionDistribution;
   after: ConsumptionDistribution;
-};
-type StoredConsumption = {
-  lineId: number;
-  projectId: number;
-  mode: ConsumptionMode;
-  value: string;
-  sourceHash: string;
 };
 
 function fail(message: string): never {
@@ -203,8 +203,12 @@ export async function foreignResult<T>(fn: () => Promise<T>): Promise<T> {
 }
 const receivedStatuses = sql`('parcial','completa','cierre_incompleto')`;
 const receiptSelect = sql`SELECT r.id,r."receiptNumber",o.id AS "orderId",o."orderNumber",coalesce(r."projectId",o."projectId") AS "projectId",
+  r.currency,coalesce(r."invoiceNumber",t.reference,'') AS "suggestedReference",
+  coalesce(r."documentDate"::date,t."documentDate")::text AS "suggestedDocumentDate",
+  CASE WHEN r.currency='HNL' THEN 1 ELSE coalesce(t."exchangeRate",r."exchangeRate") END::text AS "suggestedExchangeRate",
   i.id AS "invoiceId",i.status::text AS "invoiceStatus",r.status::text AS status,sr."shipmentId" FROM public.receipts r
   JOIN public."purchaseOrders" o ON r."sourceType"='purchase_order' AND o.id=r."sourceId"
+  LEFT JOIN public."foreignTransitDocuments" t ON t."orderId"=o.id
   LEFT JOIN public.invoices i ON i."receiptId"=r.id LEFT JOIN public."foreignShipmentReceipts" sr ON sr."receiptId"=r.id`;
 const modeColumn = sql`CASE WHEN c."tipoArticulo"=2 THEN 'percentage' ELSE 'quantity' END`;
 const allowedLine = sql`(c."tipoArticulo"=2 OR (o."purchaseType"='extranjera' AND coalesce(c."tipoArticulo",1) NOT IN (2,3)
@@ -256,9 +260,7 @@ function canSeeShipment(user: Actor, id: SQL) {
   return sql`NOT EXISTS(SELECT 1 FROM public."foreignShipmentReceipts" sr JOIN public.receipts r ON r.id=sr."receiptId"
    JOIN public."purchaseOrders" o ON o.id=r."sourceId" WHERE sr."shipmentId"=${id} AND (NOT (${scope(user, sql`o."projectId"`)})
     OR NOT (${scope(user, sql`coalesce(r."projectId",o."projectId")`)}) OR EXISTS(SELECT 1 FROM public."receiptItems" ri JOIN public."foreignReceiptAllocations" ra
-    ON ra."receiptItemId"=ri.id WHERE ri."receiptId"=r.id AND NOT (${scope(user, sql`ra."projectId"`)}))))
-    AND NOT EXISTS(SELECT 1 FROM public."foreignConsumptionAllocations" ca
-      WHERE ca."shipmentId"=${id} AND NOT (${scope(user, sql`ca."projectId"`)}))`;
+    ON ra."receiptItemId"=ri.id WHERE ri."receiptId"=r.id AND NOT (${scope(user, sql`ra."projectId"`)}))))`;
 }
 export async function getOrder(user: Actor, orderId: number) {
   requireCap(user, "read");
@@ -288,7 +290,7 @@ export async function getOrder(user: Actor, orderId: number) {
   );
   const shipments = await rows<Header>(
     q,
-    sql`SELECT DISTINCT s.id,s.reference,s.status,s.revision,s."rateSource" FROM public."foreignShipments" s
+    sql`SELECT DISTINCT s.id,s.reference,s.status,s.revision FROM public."foreignShipments" s
     JOIN public."foreignShipmentReceipts" sr ON sr."shipmentId"=s.id JOIN public.receipts r ON r.id=sr."receiptId"
     WHERE r."sourceId"=${orderId} AND ${canSeeShipment(user, sql`s.id`)} ORDER BY s.id DESC`
   );
@@ -470,14 +472,14 @@ export async function listShipments(user: Actor, search = "", page = 1) {
   requireCap(user, "read");
   return rows<Header>(
     await db(),
-    sql`SELECT s.id,s.reference,s.status,s.revision,s."rateSource" FROM public."foreignShipments" s
+    sql`SELECT s.id,s.reference,s.status,s.revision FROM public."foreignShipments" s
     WHERE s.reference ILIKE ${"%" + search + "%"} AND ${canSeeShipment(user, sql`s.id`)} ORDER BY s.id DESC LIMIT 25 OFFSET ${(page - 1) * 25}`
   );
 }
 async function header(q: Executor, user: Actor, id: number, lock = false) {
   const [s] = await rows<HeadRow>(
     q,
-    sql`SELECT s.id,s.reference,s.status,s.revision,s."rateSource",s.snapshot FROM public."foreignShipments" s
+    sql`SELECT s.id,s.reference,s.status,s.revision,s.snapshot FROM public."foreignShipments" s
     WHERE s.id=${id} AND ${canSeeShipment(user, sql`s.id`)} ${lock ? sql`FOR UPDATE OF s` : sql.empty()}`
   );
   if (!s)
@@ -508,7 +510,7 @@ async function readSources(
   q: Executor,
   user: Actor,
   ids: number[],
-  rateSource: Header["rateSource"]
+  shipmentId: number
 ) {
   const receipts = await rows<Receipt>(
     q,
@@ -521,19 +523,21 @@ async function readSources(
     );
   const sources = await rows<Source>(
     q,
-    sql`SELECT r.id AS "receiptId",r."receiptNumber",r.currency,ri.id AS "lineId",o.id AS "orderId",ri."itemName",ri."warehouseId",ri."sapItemCode",
+    sql`SELECT r.id AS "receiptId",r."receiptNumber",r.currency,si.reference,si."documentDate"::text AS "documentDate",ri.id AS "lineId",o.id AS "orderId",ri."itemName",ri."warehouseId",ri."sapItemCode",
     ri."quantityReceived"::text AS quantity,
     CASE WHEN r."pricesIncludeTax" THEN round(ri.subtotal/nullif(ri."quantityReceived",0),8) ELSE ri."unitPrice" END::text AS "unitPrice",
-    CASE WHEN r.currency='HNL' THEN 1 WHEN ${rateSource}='transit' THEN t."exchangeRate" ELSE r."exchangeRate" END::text AS "exchangeRate",
+    CASE WHEN r.currency='HNL' THEN 1 ELSE si."exchangeRate" END::text AS "exchangeRate",
     (SELECT jsonb_agg(jsonb_build_object('projectId',a."projectId",'quantity',a.quantity::text) ORDER BY a."projectId")
       FROM public."foreignReceiptAllocations" a WHERE a."receiptItemId"=ri.id) AS allocations
     FROM public."receiptItems" ri JOIN public.receipts r ON r.id=ri."receiptId" JOIN public."purchaseOrders" o ON o.id=r."sourceId"
     JOIN public."foreignOrderPlans" p ON p."orderId"=o.id AND p."warehouseId"=ri."warehouseId"
-    LEFT JOIN public."foreignTransitDocuments" t ON t."orderId"=o.id LEFT JOIN public."sapCatalog" c ON c."itemCode"=ri."sapItemCode"
+    LEFT JOIN public."foreignShipmentInvoices" si ON si."shipmentId"=${shipmentId} AND si."receiptId"=r.id LEFT JOIN public."sapCatalog" c ON c."itemCode"=ri."sapItemCode"
     WHERE ri."receiptId"=ANY(${sql.param(ids)}::int[]) AND ri."quantityReceived">0 AND ri."warehouseId" IS NOT NULL AND NOT ri."isFixedAsset"
     AND EXISTS(SELECT 1 FROM public."foreignReceiptAllocations" a WHERE a."receiptItemId"=ri.id)
     AND coalesce(c."tipoArticulo",1) NOT IN(2,3) AND upper(coalesce(ri."sapItemCode",'')) NOT LIKE 'AFT%' ORDER BY ri.id`
   );
+  if (sources.some(s => !s.reference || !s.documentDate || !s.exchangeRate))
+    fail(SUPPLIER_INVOICE_REQUIRED);
   checkProjects(
     user,
     sources.flatMap(s => s.allocations.map(a => a.projectId))
@@ -552,8 +556,7 @@ function calculate(
         "Cada recepción debe incluir material repartido por proyecto en la bodega virtual de su orden extranjera."
       );
   for (const s of sources) {
-    if (!s.exchangeRate)
-      fail("Falta la tasa de cambio seleccionada en una de las órdenes.");
+    if (!s.exchangeRate) fail(SUPPLIER_INVOICE_REQUIRED);
     if (!s.sapItemCode || !s.warehouseId)
       fail("Se requiere código de artículo y bodega para cada material.");
     if (
@@ -587,6 +590,31 @@ function calculate(
     ).values()
   );
   return {
+    invoices: checked(() =>
+      consolidateShipmentInvoices(
+        receipts.map(receipt => {
+          const lines = sources.filter(s => s.receiptId === receipt.id);
+          const first = lines[0];
+          return {
+            receiptId: receipt.id,
+            receiptNumber: receipt.receiptNumber,
+            orderNumber: receipt.orderNumber,
+            reference: first.reference!,
+            documentDate: first.documentDate!,
+            currency: first.currency,
+            exchangeRate: first.exchangeRate!,
+            lines,
+          };
+        }),
+        charges.map(c => ({
+          ...c,
+          orderNumber:
+            c.orderId == null
+              ? null
+              : receipts.find(r => r.orderId === c.orderId)!.orderNumber,
+        }))
+      )
+    ),
     rates,
     totals: {
       baseHnl: result.baseHnl,
@@ -606,92 +634,16 @@ function calculate(
     }),
   };
 }
-function receivedDistribution(line: Costed): ConsumptionDistribution {
-  return {
-    mode: "quantity",
-    allocations: line.allocations.map(p => ({
-      projectId: p.projectId,
-      value: p.quantity,
-      totalHnl: p.totalHnl,
-    })),
-  };
-}
-
-function consumptionSourceHash(data: Snapshot) {
-  const basis = [
-    data.rates.map(r => [r.receiptId, r.currency, r.exchangeRate]),
-    data.charges.map(c => [
-      c.tagId,
-      c.orderId,
-      c.document,
-      c.amount,
-      c.recoverableTax,
-    ]),
-    data.lines.map(l => [
-      l.lineId,
-      l.orderId,
-      l.warehouseId,
-      l.sapItemCode,
-      l.quantity,
-      l.baseHnl,
-      l.chargesHnl,
-      l.allocations.map(a => [a.projectId, a.quantity, a.totalHnl]),
-    ]),
-  ];
-  return createHash("sha256").update(JSON.stringify(basis)).digest("hex");
-}
-
-function withConsumption(data: Snapshot, stored: StoredConsumption[] = []) {
-  const sourceHash = consumptionSourceHash(data);
-  const consumptionOutdated = stored.some(p => p.sourceHash !== sourceHash);
-  const byLine = new Map<number, StoredConsumption[]>();
-  for (const row of stored) {
-    const parts = byLine.get(row.lineId) ?? [];
-    parts.push(row);
-    byLine.set(row.lineId, parts);
-  }
-  return {
-    ...data,
-    consumptionOutdated,
-    lines: data.lines.map(line => {
-      const parts = byLine.get(line.lineId);
-      const consumption =
-        parts && !consumptionOutdated
-          ? checked(() =>
-              calculateConsumptionDistribution(
-                line.totalHnl,
-                line.quantity,
-                parts[0].mode,
-                parts
-              )
-            )
-          : (line.consumption ?? receivedDistribution(line));
-      return { ...line, consumption };
-    }),
-  };
-}
-
 async function shipmentData(q: Executor, user: Actor, s: HeadRow) {
-  if (s.snapshot) return withConsumption(s.snapshot);
+  if (s.snapshot?.invoices) return s.snapshot;
   const linked = await shipmentReceiptIds(q, s.id);
   const charges = await rows<Charge>(
     q,
     sql`SELECT c."tagId",c.document,c.amount::text,c."recoverableTax"::text,c."orderId",t.name AS "tagName",t.account,t."sapCode",t.active
     FROM public."foreignShipmentCharges" c JOIN public."foreignCostTags" t ON t.id=c."tagId" WHERE c."shipmentId"=${s.id} ORDER BY c.id`
   );
-  const { receipts, sources } = await readSources(
-    q,
-    user,
-    linked,
-    s.rateSource
-  );
-  const stored = await rows<StoredConsumption>(
-    q,
-    sql`
-    SELECT "receiptItemId" AS "lineId","projectId",mode,value::text,"sourceHash"
-    FROM public."foreignConsumptionAllocations" WHERE "shipmentId"=${s.id} ORDER BY "receiptItemId","projectId"`
-  );
-  return withConsumption(calculate(sources, charges, receipts), stored);
+  const { receipts, sources } = await readSources(q, user, linked, s.id);
+  return calculate(sources, charges, receipts);
 }
 export async function getShipment(user: Actor, id: number) {
   requireCap(user, "read");
@@ -699,7 +651,79 @@ export async function getShipment(user: Actor, id: number) {
   return q.transaction(
     async tx => {
       const { snapshot, ...head } = await header(tx, user, id);
-      const data = await shipmentData(tx, user, { ...head, snapshot });
+      let data: Snapshot;
+      let invoiceRegistrationRequired = false;
+      try {
+        data = await shipmentData(tx, user, { ...head, snapshot });
+      } catch (error) {
+        // Old drafts/reviews must remain editable/returnable without inventing invoices.
+        if (
+          !(error instanceof TRPCError) ||
+          error.message !== SUPPLIER_INVOICE_REQUIRED ||
+          !["draft", "review"].includes(head.status)
+        )
+          throw error;
+        invoiceRegistrationRequired = true;
+        const receipts = await rows<Receipt>(
+          tx,
+          sql`${receiptSelect} WHERE sr."shipmentId"=${id} ORDER BY r.id`
+        );
+        const charges = await rows<Charge>(
+          tx,
+          sql`SELECT c."tagId",c.document,c.amount::text,c."recoverableTax"::text,c."orderId",t.name AS "tagName",t.account,t."sapCode",t.active
+          FROM public."foreignShipmentCharges" c JOIN public."foreignCostTags" t ON t.id=c."tagId" WHERE c."shipmentId"=${id} ORDER BY c.id`
+        );
+        const invoices = consolidateShipmentInvoices(
+          [],
+          charges.map(c => ({
+            ...c,
+            orderNumber:
+              receipts.find(r => r.orderId === c.orderId)?.orderNumber ?? null,
+          }))
+        );
+        data = {
+          receipts,
+          charges,
+          invoices,
+          rates: [],
+          lines: [],
+          totals: {
+            baseHnl: invoices.totals.merchandiseHnl,
+            chargesHnl: invoices.totals.chargesHnl,
+            totalHnl: invoices.totals.totalHnl,
+          },
+        };
+      }
+      const receiptInvoices = invoiceRegistrationRequired
+        ? await rows<
+            Pick<
+              ConsolidatedShipmentInvoices["supplier"][number],
+              | "receiptId"
+              | "reference"
+              | "documentDate"
+              | "exchangeRate"
+              | "currency"
+            >
+          >(
+            tx,
+            sql`SELECT si."receiptId",si.reference,si."documentDate"::text,CASE WHEN r.currency='HNL' THEN 1 ELSE si."exchangeRate" END::text AS "exchangeRate",r.currency
+            FROM public."foreignShipmentInvoices" si JOIN public.receipts r ON r.id=si."receiptId" WHERE si."shipmentId"=${id} ORDER BY si."receiptId"`
+          )
+        : data.invoices.supplier.map(
+            ({
+              receiptId,
+              reference,
+              documentDate,
+              exchangeRate,
+              currency,
+            }) => ({
+              receiptId,
+              reference,
+              documentDate,
+              exchangeRate,
+              currency,
+            })
+          );
       const history = await rows<{
         action: string;
         note: string;
@@ -725,11 +749,7 @@ export async function getShipment(user: Actor, id: number) {
       );
       const projectIds = Array.from(
         new Set([
-          ...data.lines.flatMap(l =>
-            [...l.allocations, ...l.consumption.allocations].map(
-              a => a.projectId
-            )
-          ),
+          ...data.lines.flatMap(l => l.allocations.map(a => a.projectId)),
           ...events.flatMap(e =>
             (e.changes ?? []).flatMap(c =>
               [...c.before.allocations, ...c.after.allocations].map(
@@ -744,20 +764,13 @@ export async function getShipment(user: Actor, id: number) {
         sql`SELECT id,name FROM public.projects WHERE id=ANY(${sql.param(projectIds)}::int[]) ORDER BY name`
       );
       const capabilities = foreignPurchaseCapabilities(user);
-      const availableProjects =
-        head.status === "review" && capabilities.review
-          ? await rows<{ id: number; name: string }>(
-              tx,
-              sql`SELECT p.id,p.name FROM public.projects p
-          WHERE p.status='activo' AND ${scope(user, sql`p.id`)} ORDER BY p.name,p.id`
-            )
-          : [];
       return {
         ...head,
         ...data,
         events,
         projects,
-        availableProjects,
+        receiptInvoices,
+        invoiceRegistrationRequired,
         receiptIds: data.receipts.map(r => r.id),
         capabilities,
       };
@@ -779,26 +792,7 @@ async function event(
         VALUES(${id},${revision},${action},${actorId},${note},${changes ? JSON.stringify(changes) : null}::jsonb)`
   );
 }
-function sameDistribution(
-  a: ConsumptionDistribution,
-  b: ConsumptionDistribution
-) {
-  return (
-    a.mode === b.mode &&
-    a.allocations.length === b.allocations.length &&
-    a.allocations.every(
-      (p, i) =>
-        p.projectId === b.allocations[i].projectId &&
-        p.value === b.allocations[i].value
-    )
-  );
-}
-
-async function requireActiveConsumptionProjects(
-  q: Executor,
-  user: Actor,
-  ids: number[]
-) {
+async function requireActiveProjects(q: Executor, user: Actor, ids: number[]) {
   const projectIds = Array.from(new Set(ids));
   checkProjects(user, projectIds);
   if (!projectIds.length) return;
@@ -808,7 +802,7 @@ async function requireActiveConsumptionProjects(
     WHERE id=ANY(${sql.param(projectIds)}::int[]) AND status='activo' ORDER BY id FOR SHARE`
   );
   if (active.length !== projectIds.length)
-    fail("Seleccione proyectos de consumo activos.");
+    fail("Seleccione proyectos destino activos.");
 }
 
 function checkValidReceipts(receipts: Receipt[]) {
@@ -821,106 +815,6 @@ function checkValidReceipts(receipts: Receipt[]) {
     )
   )
     fail("Una recepción o factura fue anulada o dejó de ser válida.");
-}
-
-export async function saveConsumption(
-  user: Actor,
-  input: z.infer<typeof consumptionInput>
-) {
-  requireCap(user, "review");
-  const note = input.note.trim();
-  if (!note) fail("Indique el motivo del ajuste de consumo.");
-  const lineIds = input.lines.map(l => l.lineId);
-  if (!lineIds.length || new Set(lineIds).size !== lineIds.length)
-    fail("Indique cada línea de recepción una sola vez.");
-  const q = await db();
-  return q.transaction(async tx => {
-    const s = await header(tx, user, input.id, true);
-    if (s.status !== "review")
-      conflict("El embarque debe estar en revisión de Costos.");
-    const retry = s.revision === input.revision + 1;
-    if (s.revision !== input.revision && !retry)
-      conflict(
-        "La revisión cambió. Actualice el embarque antes de ajustar el consumo."
-      );
-    await lockReceipts(tx, await shipmentReceiptIds(tx, s.id));
-    const data = await shipmentData(tx, user, s);
-    checkValidReceipts(data.receipts);
-    if (data.consumptionOutdated)
-      conflict(
-        "La base del consumo cambió. Devuelva el embarque a borrador y recalcule el reparto."
-      );
-    const lines = new Map(data.lines.map(l => [l.lineId, l]));
-    const changes: ConsumptionChange[] = [];
-    const sourceHash = consumptionSourceHash(data);
-    const values: SQL[] = [];
-    for (const edit of input.lines) {
-      const line = lines.get(edit.lineId);
-      if (!line) fail("Una línea indicada no pertenece al embarque.");
-      const after = checked(() =>
-        calculateConsumptionDistribution(
-          line.totalHnl,
-          line.quantity,
-          edit.mode,
-          edit.allocations
-        )
-      );
-      if (sameDistribution(after, line.consumption)) continue;
-      changes.push({
-        lineId: line.lineId,
-        itemName: line.itemName,
-        before: line.consumption,
-        after,
-      });
-      if (!sameDistribution(after, receivedDistribution(line))) {
-        for (const part of after.allocations)
-          values.push(
-            sql`(${s.id},${line.lineId},${part.projectId},${after.mode},${part.value},${sourceHash})`
-          );
-      }
-    }
-    if (retry) {
-      const [previous] = await rows<{ changes: ConsumptionChange[] }>(
-        tx,
-        sql`SELECT "distributionChange" AS changes
-        FROM public."foreignShipmentEvents" WHERE "shipmentId"=${s.id} AND revision=${s.revision}
-          AND action='redistribute' AND "actorId"=${user.id} AND note=${note}`
-      );
-      if (
-        !changes.length &&
-        previous?.changes.every(c => lineIds.includes(c.lineId))
-      )
-        return { id: s.id, revision: s.revision };
-      conflict(
-        "La revisión cambió. Actualice el embarque antes de ajustar el consumo."
-      );
-    }
-    if (!changes.length)
-      fail("El reparto de consumo ya coincide con el indicado.");
-    await requireActiveConsumptionProjects(
-      tx,
-      user,
-      changes.flatMap(c => c.after.allocations.map(p => p.projectId))
-    );
-    await tx.execute(sql`DELETE FROM public."foreignConsumptionAllocations"
-      WHERE "shipmentId"=${s.id} AND "receiptItemId"=ANY(${sql.param(changes.map(c => c.lineId))}::int[])`);
-    if (values.length)
-      await tx.execute(sql`INSERT INTO public."foreignConsumptionAllocations"
-      ("shipmentId","receiptItemId","projectId",mode,value,"sourceHash") VALUES ${sql.join(values, sql`,`)}`);
-    await tx.execute(
-      sql`UPDATE public."foreignShipments" SET revision=revision+1,"updatedAt"=now() WHERE id=${s.id}`
-    );
-    await event(
-      tx,
-      s.id,
-      s.revision + 1,
-      "redistribute",
-      user.id,
-      note,
-      changes
-    );
-    return { id: s.id, revision: s.revision + 1 };
-  });
 }
 
 async function persistCharges(
@@ -956,6 +850,17 @@ export async function saveShipment(
   input: z.infer<typeof shipmentInput>
 ) {
   requireCap(user, "prepare");
+  const invoiceIds = input.invoices?.map(i => i.receiptId) ?? [];
+  if (
+    invoiceIds.length !== input.receiptIds.length ||
+    new Set(invoiceIds).size !== invoiceIds.length ||
+    input.receiptIds.some(id => !invoiceIds.includes(id))
+  )
+    fail(
+      "Cada recepción del embarque debe tener una sola factura del proveedor."
+    );
+  const parsedInvoices = shipmentInput.shape.invoices.safeParse(input.invoices);
+  if (!parsedInvoices.success) fail(SUPPLIER_INVOICE_REQUIRED);
   const q = await db();
   return q.transaction(async tx => {
     if (new Set(input.receiptIds).size !== input.receiptIds.length)
@@ -967,12 +872,15 @@ export async function saveShipment(
     )
       conflict("El borrador ha cambiado. Actualice antes de guardar.");
     await lockReceipts(tx, input.receiptIds);
-    const { receipts } = await readSources(
+    const receipts = await rows<Receipt>(
       tx,
-      user,
-      input.receiptIds,
-      input.rateSource
+      sql`${receiptSelect} WHERE r.id=ANY(${sql.param(input.receiptIds)}::int[]) AND o."purchaseType"='extranjera'
+      AND ${scope(user, sql`o."projectId"`)} AND ${scope(user, sql`coalesce(r."projectId",o."projectId")`)} ORDER BY r.id`
     );
+    if (receipts.length !== input.receiptIds.length)
+      fail(
+        "Todas las recepciones deben pertenecer a órdenes extranjeras accesibles."
+      );
     for (const r of receipts) {
       if (
         !["completa", "parcial", "cierre_incompleto"].includes(r.status) ||
@@ -988,9 +896,9 @@ export async function saveShipment(
     const [s] = await rows<HeadRow>(
       tx,
       existing
-        ? sql`UPDATE public."foreignShipments" SET reference=${input.reference},"rateSource"=${input.rateSource},revision=revision+1,"updatedAt"=now()
-      WHERE id=${existing.id} RETURNING id,reference,status,revision,"rateSource",snapshot`
-        : sql`INSERT INTO public."foreignShipments"(reference,"rateSource","createdById") VALUES(${input.reference},${input.rateSource},${user.id}) RETURNING id,reference,status,revision,"rateSource",snapshot`
+        ? sql`UPDATE public."foreignShipments" SET reference=${input.reference},revision=revision+1,"updatedAt"=now()
+      WHERE id=${existing.id} RETURNING id,reference,status,revision,snapshot`
+        : sql`INSERT INTO public."foreignShipments"(reference,"createdById") VALUES(${input.reference},${user.id}) RETURNING id,reference,status,revision,snapshot`
     );
     if (existing) {
       await tx.execute(
@@ -1006,6 +914,14 @@ export async function saveShipment(
     await tx.execute(
       sql`INSERT INTO public."foreignShipmentReceipts"("shipmentId","receiptId") SELECT ${s.id},unnest(${sql.param(input.receiptIds)}::int[])`
     );
+    await tx.execute(sql`INSERT INTO public."foreignShipmentInvoices"("shipmentId","receiptId",reference,"documentDate","exchangeRate") VALUES
+      ${sql.join(
+        parsedInvoices.data.map(
+          invoice =>
+            sql`(${s.id},${invoice.receiptId},${invoice.reference},${invoice.documentDate},${receipts.find(r => r.id === invoice.receiptId)!.currency === "HNL" ? "1" : invoice.exchangeRate})`
+        ),
+        sql`,`
+      )}`);
     await persistCharges(
       tx,
       s.id,
@@ -1018,15 +934,15 @@ export async function saveShipment(
   });
 }
 const actions = {
-  submit: { from: "draft", to: "review", cap: "prepare" },
-  approve: { from: "review", to: "approved", cap: "review" },
-  return: { from: "review", to: "draft", cap: "review" },
+  submit: { from: "draft", to: "approved", cap: "prepare" },
+  return: { from: "review", to: "draft", cap: "prepare" },
   post: { from: "approved", to: "posted", cap: "post" },
 } as const;
 export async function transition(
   user: Actor,
   input: z.infer<typeof shipmentAction>
 ) {
+  input = shipmentAction.parse(input);
   const action = actions[input.action];
   requireCap(user, input.action === "return" ? "read" : action.cap);
   if (input.action === "post" && input.confirmAmounts !== true)
@@ -1047,7 +963,12 @@ export async function transition(
     const accountingReturn =
       input.action === "return" && s.status === "approved";
     if (input.action === "return")
-      requireCap(user, accountingReturn ? "post" : "review");
+      requireCap(
+        user,
+        accountingReturn || foreignPurchaseCapabilities(user).post
+          ? "post"
+          : "prepare"
+      );
     if (
       s.revision !== input.revision ||
       (!accountingReturn && s.status !== action.from)
@@ -1075,30 +996,21 @@ export async function transition(
         sql`${receiptSelect} WHERE sr."shipmentId"=${s.id} ORDER BY r.id`
       );
       checkValidReceipts(actual);
-      if (input.action === "approve") {
-        if (data.consumptionOutdated)
-          conflict(
-            "La base del consumo cambió. Devuelva el embarque a borrador y recalcule el reparto."
-          );
-        const destinations = await rows<{ projectId: number }>(
-          tx,
-          sql`SELECT DISTINCT "projectId"
-          FROM public."foreignConsumptionAllocations" WHERE "shipmentId"=${s.id}`
-        );
-        await requireActiveConsumptionProjects(
+      if (input.action === "submit") {
+        await requireActiveProjects(
           tx,
           user,
-          destinations.map(p => p.projectId)
+          data.lines.flatMap(l => l.allocations.map(a => a.projectId))
         );
       }
       if (
-        input.action === "approve" &&
+        input.action === "submit" &&
         data.charges.some(
           c => !c.active || (!c.account && netChargeHnl(c) !== "0.00")
         )
       )
         fail(
-          "Para aprobar, cada cargo capitalizable necesita una etiqueta activa con cuenta transitoria indicada por Contabilidad."
+          "Para enviar a Contabilidad, cada cargo capitalizable necesita una etiqueta activa con cuenta transitoria indicada por Contabilidad."
         );
     }
     if (input.action === "return") {
@@ -1107,7 +1019,7 @@ export async function transition(
       );
     }
     if (input.action === "post" && data) {
-      // Landed stock follows the physical receipt. Accounting's distribution is in the approved snapshot.
+      // Landed costs follow the quantities in the physical receipt.
       const parts = data.lines.flatMap(l =>
         l.allocations.map(
           a =>
@@ -1118,7 +1030,7 @@ export async function transition(
         VALUES ${sql.join(parts, sql`,`)}`);
     }
     await tx.execute(sql`UPDATE public."foreignShipments" SET status=${action.to},revision=revision+1,"updatedAt"=now(),
-      snapshot=${input.action === "approve" ? JSON.stringify(data) : input.action === "return" ? null : s.snapshot ? JSON.stringify(s.snapshot) : null}::jsonb WHERE id=${s.id}`);
+      snapshot=${input.action === "submit" ? JSON.stringify(data) : input.action === "return" ? null : s.snapshot ? JSON.stringify(s.snapshot) : null}::jsonb WHERE id=${s.id}`);
     const note =
       input.action === "post"
         ? "Contabilidad confirmó las tasas, los cargos y el total de la instantánea aprobada. " +

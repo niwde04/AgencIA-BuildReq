@@ -4,6 +4,13 @@ import { Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import {
+  shipmentInput,
+  decimalUnits,
+  netChargeHnl,
+} from "@shared/foreign-purchases";
+import { SUPPLIER_INVOICE_REQUIRED } from "@shared/foreign-shipment-invoices";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import {
@@ -14,12 +21,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import {
-  DistributionList,
-  ProjectConsumptionTotals,
-} from "./ConsumptionEditor";
+import { DistributionList } from "./ConsumptionEditor";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
-import { ConsumptionReview, consumptionOf } from "./ConsumptionReview";
 import {
   Back,
   base,
@@ -29,7 +32,6 @@ import {
   money,
   numberValue,
   selectClass,
-  ShipmentStatus,
   type Access,
   type ReceiptOption,
   type Shipment,
@@ -43,21 +45,154 @@ type ChargeDraft = {
   recoverableTax: string;
   orderId: string;
 };
-type Action = "submit" | "approve" | "return" | "post";
+type InvoiceDraft = {
+  receiptId: number;
+  reference: string;
+  documentDate: string;
+  exchangeRate: string;
+};
+function receiptDistribution(line: Shipment["lines"][number]) {
+  return {
+    mode: "quantity" as const,
+    allocations: line.allocations.map(a => ({
+      projectId: a.projectId,
+      value: a.quantity,
+      totalHnl: a.totalHnl,
+    })),
+  };
+}
+function ProjectTotals({ s }: { s: Shipment }) {
+  const totals = new Map<number, bigint>();
+  for (const line of s.lines)
+    for (const a of line.allocations)
+      totals.set(
+        a.projectId,
+        (totals.get(a.projectId) ?? BigInt(0)) + decimalUnits(a.totalHnl, 2)
+      );
+  return (
+    <div className="space-y-1 text-sm">
+      <p className="font-semibold">Importe por proyecto</p>
+      <dl className="divide-y rounded-md border px-2">
+        {Array.from(totals, ([id, cents]) => {
+          const digits = cents.toString().padStart(3, "0");
+          return (
+            <div key={id} className="flex justify-between gap-3 py-1.5">
+              <dt>
+                {s.projects.find(p => p.id === id)?.name ?? "Proyecto " + id}
+              </dt>
+              <dd>{money(digits.slice(0, -2) + "." + digits.slice(-2))}</dd>
+            </div>
+          );
+        })}
+      </dl>
+    </div>
+  );
+}
+function InvoiceDetails({ invoices }: { invoices: Shipment["invoices"] }) {
+  return (
+    <Contents title="Facturas del embarque">
+      <div className="overflow-x-auto">
+        <table className="w-full text-left text-sm [&_th]:p-2 [&_td]:p-2">
+          <caption className="mb-2 text-left font-semibold">
+            Facturas del proveedor
+          </caption>
+          <thead>
+            <tr>
+              {[
+                "Factura",
+                "Orden y recepción",
+                "Fecha",
+                "Monto",
+                "Tasa",
+                "En L",
+              ].map(label => (
+                <th key={label} scope="col">
+                  {label}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {invoices.supplier.map(i => (
+              <tr key={i.receiptId} className="border-t">
+                <td>{i.reference}</td>
+                <td>
+                  {i.orderNumber} · {i.receiptNumber}
+                </td>
+                <td>{i.documentDate}</td>
+                <td>
+                  {i.currency} {i.amountCurrency}
+                </td>
+                <td>{i.exchangeRate}</td>
+                <td>{i.amountHnl}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-left text-sm [&_th]:p-2 [&_td]:p-2">
+          <caption className="mb-2 text-left font-semibold">
+            Facturas de gastos
+          </caption>
+          <thead>
+            <tr>
+              {[
+                "Documento",
+                "Etiqueta",
+                "Aplica a",
+                "Bruto L",
+                "ISV recuperable",
+                "Al costo",
+              ].map(label => (
+                <th key={label} scope="col">
+                  {label}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {invoices.charges.map((c, index) => (
+              <tr key={index} className="border-t">
+                <td>{c.document}</td>
+                <td>{c.tagName}</td>
+                <td>{c.orderNumber ?? "Todo el embarque"}</td>
+                <td>{c.amount}</td>
+                <td>{c.recoverableTax}</td>
+                <td>{c.costHnl}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <dl className="space-y-2 border-t pt-3 text-sm">
+        <div className="flex justify-between">
+          <dt>Mercancía</dt>
+          <dd>{money(invoices.totals.merchandiseHnl)}</dd>
+        </div>
+        <div className="flex justify-between">
+          <dt>Gastos al costo</dt>
+          <dd>{money(invoices.totals.chargesHnl)}</dd>
+        </div>
+        <div className="flex justify-between font-bold">
+          <dt>Costo nacionalizado</dt>
+          <dd>{money(invoices.totals.totalHnl)}</dd>
+        </div>
+      </dl>
+    </Contents>
+  );
+}
+type Action = "submit" | "return" | "post";
 const actions: Record<Action, { label: string; description: string }> = {
   submit: {
-    label: "Enviar a revisión de Costos",
-    description: "Costos recibirá el reparto guardado para validarlo.",
-  },
-  approve: {
-    label: "Aprobar reparto",
+    label: "Enviar a Contabilidad",
     description:
-      "El reparto quedará autorizado para que Contabilidad registre los costos.",
+      "Contabilidad recibirá las facturas y el costo calculado para contabilizar el embarque.",
   },
   return: {
     label: "Devolver a borrador",
     description:
-      "Compras podrá corregir el embarque y enviarlo nuevamente a revisión.",
+      "Compras podrá corregir el embarque y enviarlo nuevamente a Contabilidad.",
   },
   post: {
     label: "Contabilizar nacionalización",
@@ -80,10 +215,14 @@ function ReceiptPicker({
   selected,
   change,
   startingOrder,
+  invoiceFor,
+  updateInvoice,
 }: {
   selected: ReceiptOption[];
   change: (rows: ReceiptOption[]) => void;
   startingOrder?: number;
+  invoiceFor: (r: ReceiptOption) => InvoiceDraft;
+  updateInvoice: (r: ReceiptOption, patch: Partial<InvoiceDraft>) => void;
 }) {
   const [search, setSearch] = useState("");
   const [orderId, setOrderId] = useState(startingOrder);
@@ -97,22 +236,70 @@ function ReceiptPicker({
     <div className="space-y-3">
       <ul className="divide-y">
         {selected.map(r => (
-          <li
-            key={r.id}
-            className="flex items-center justify-between gap-2 py-2 text-sm"
-          >
-            <span className="break-words">
-              <strong>{r.receiptNumber}</strong> · {r.orderNumber}
-            </span>
-            <Button
-              type="button"
-              size="icon"
-              variant="ghost"
-              aria-label={"Retirar " + r.receiptNumber + " del embarque"}
-              onClick={() => change(selected.filter(s => s.id !== r.id))}
-            >
-              <Trash2 />
-            </Button>
+          <li key={r.id} className="space-y-3 py-3 text-sm">
+            <div className="flex items-center justify-between gap-2">
+              <span className="break-words">
+                <strong>{r.receiptNumber}</strong> · {r.orderNumber}
+              </span>
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                aria-label={"Retirar " + r.receiptNumber + " del embarque"}
+                onClick={() => change(selected.filter(s => s.id !== r.id))}
+              >
+                <Trash2 />
+              </Button>
+            </div>
+            <fieldset className="rounded-md border p-3">
+              <legend className="px-1 font-semibold">
+                Factura del proveedor
+              </legend>
+              <div className="grid gap-3 sm:grid-cols-3">
+                <div className="space-y-1">
+                  <label htmlFor={"invoice-reference-" + r.id}>
+                    Número de factura
+                  </label>
+                  <Input
+                    id={"invoice-reference-" + r.id}
+                    maxLength={100}
+                    value={invoiceFor(r).reference}
+                    onChange={e =>
+                      updateInvoice(r, { reference: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor={"invoice-date-" + r.id}>
+                    Fecha del documento
+                  </label>
+                  <Input
+                    id={"invoice-date-" + r.id}
+                    type="date"
+                    value={invoiceFor(r).documentDate}
+                    onChange={e =>
+                      updateInvoice(r, { documentDate: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor={"invoice-rate-" + r.id}>
+                    Tasa en HNL por USD
+                  </label>
+                  <Input
+                    id={"invoice-rate-" + r.id}
+                    inputMode="decimal"
+                    disabled={r.currency === "HNL"}
+                    value={
+                      r.currency === "HNL" ? "1" : invoiceFor(r).exchangeRate
+                    }
+                    onChange={e =>
+                      updateInvoice(r, { exchangeRate: e.target.value })
+                    }
+                  />
+                </div>
+              </div>
+            </fieldset>
           </li>
         ))}
       </ul>
@@ -191,9 +378,21 @@ function ShipmentForm({
   const utils = trpc.useUtils();
   const [revision] = useState(saved?.revision);
   const [reference, setReference] = useState(saved?.reference ?? "");
-  const [rateSource, setRate] = useState<"" | "receipt" | "transit">(
-    saved?.rateSource ?? ""
+  const [invoices, setInvoices] = useState<Record<number, InvoiceDraft>>(() =>
+    Object.fromEntries(
+      (saved?.receiptInvoices ?? []).map(i => [i.receiptId, i])
+    )
   );
+  const invoiceFor = (r: ReceiptOption): InvoiceDraft =>
+    invoices[r.id] ?? {
+      receiptId: r.id,
+      reference: r.suggestedReference,
+      documentDate: r.suggestedDocumentDate ?? "",
+      exchangeRate:
+        r.currency === "HNL" ? "1" : (r.suggestedExchangeRate ?? ""),
+    };
+  const updateInvoice = (r: ReceiptOption, patch: Partial<InvoiceDraft>) =>
+    setInvoices(prev => ({ ...prev, [r.id]: { ...invoiceFor(r), ...patch } }));
   const [receipts, setReceipts] = useState<ReceiptOption[]>(
     saved?.receipts ?? []
   );
@@ -219,23 +418,29 @@ function ShipmentForm({
   }
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!receipts.length || !rateSource || !reference.trim()) {
-      setError(
-        "Indique la referencia, la fuente de la tasa y al menos una recepción."
-      );
+    if (!receipts.length || !reference.trim()) {
+      setError("Indique la referencia y al menos una recepción.");
+      return;
+    }
+    const invoiceInput = shipmentInput.shape.invoices.safeParse(
+      receipts.map(r => ({
+        ...invoiceFor(r),
+        exchangeRate: r.currency === "HNL" ? "1" : invoiceFor(r).exchangeRate,
+      }))
+    );
+    if (!invoiceInput.success) {
+      setError(SUPPLIER_INVOICE_REQUIRED);
       return;
     }
     for (const c of charges) {
-      if (
-        !c.tagId ||
-        !c.document.trim() ||
-        !c.amount ||
-        !Number.isFinite(Number(c.amount)) ||
-        Number(c.amount) <= 0 ||
-        !Number.isFinite(Number(c.recoverableTax)) ||
-        Number(c.recoverableTax) < 0 ||
-        Number(c.recoverableTax) > Number(c.amount)
-      ) {
+      let validAmount = false;
+      try {
+        validAmount = decimalUnits(c.amount, 2) > BigInt(0);
+        netChargeHnl(c);
+      } catch {
+        validAmount = false;
+      }
+      if (!c.tagId || !c.document.trim() || !validAmount) {
         setError(
           "Revise cada cargo. Indique etiqueta, documento y monto bruto positivo. El ISV recuperable debe estar entre cero y el monto bruto."
         );
@@ -254,7 +459,7 @@ function ShipmentForm({
         id: saved?.id,
         revision,
         reference: reference.trim(),
-        rateSource,
+        invoices: invoiceInput.data,
         receiptIds: receipts.map(r => r.id),
         charges: charges.map(c => ({
           tagId: Number(c.tagId),
@@ -292,26 +497,6 @@ function ShipmentForm({
                 onChange={e => setReference(e.target.value)}
               />
             </Field>
-            <Field label="Fuente de la tasa de cambio">
-              <select
-                className={selectClass}
-                required
-                value={rateSource}
-                onChange={e =>
-                  setRate(
-                    e.target.value === "transit"
-                      ? "transit"
-                      : e.target.value === "receipt"
-                        ? "receipt"
-                        : ""
-                  )
-                }
-              >
-                <option value="">Seleccione la fuente acordada</option>
-                <option value="receipt">Tasa de la recepción</option>
-                <option value="transit">Tasa del documento en tránsito</option>
-              </select>
-            </Field>
           </div>
         </Contents>
         <Contents title="Recepciones del embarque">
@@ -319,6 +504,8 @@ function ShipmentForm({
             selected={receipts}
             change={setReceipts}
             startingOrder={orderId}
+            invoiceFor={invoiceFor}
+            updateInvoice={updateInvoice}
           />
         </Contents>
         <Contents title="Gastos de nacionalización">
@@ -483,77 +670,83 @@ function ShipmentForm({
 
 function CostDetails({ s }: { s: Shipment }) {
   const projectNames = new Map(s.projects.map(p => [p.id, p.name]));
-  const rates = new Map(s.rates.map(rate => [rate.receiptId, rate]));
+  const rates = new Map(
+    s.invoices.supplier.map(rate => [rate.receiptId, rate])
+  );
   return (
     <>
-      <Contents title="Costo nacionalizado">
-        <dl className="grid gap-3 sm:grid-cols-3">
-          {[
-            ["Mercancía", s.totals.baseHnl],
-            ["Cargos capitalizables", s.totals.chargesHnl],
-            ["Costo total", s.totals.totalHnl],
-          ].map(([title, amount]) => (
-            <div key={title} className="rounded-md bg-muted p-3">
-              <dt className="text-xs text-muted-foreground">{title}</dt>
-              <dd className="font-semibold tabular-nums">{money(amount)}</dd>
+      {s.invoiceRegistrationRequired ? (
+        <p role="alert">{SUPPLIER_INVOICE_REQUIRED}</p>
+      ) : (
+        <>
+          <InvoiceDetails invoices={s.invoices} />
+          <Contents title="Costo nacionalizado">
+            <dl className="grid gap-3 sm:grid-cols-3">
+              {[
+                ["Mercancía", s.totals.baseHnl],
+                ["Cargos capitalizables", s.totals.chargesHnl],
+                ["Costo total", s.totals.totalHnl],
+              ].map(([title, amount]) => (
+                <div key={title} className="rounded-md bg-muted p-3">
+                  <dt className="text-xs text-muted-foreground">{title}</dt>
+                  <dd className="font-semibold tabular-nums">
+                    {money(amount)}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+            <div className="space-y-2">
+              {s.lines.map(line => (
+                <details
+                  key={line.lineId}
+                  className="rounded-md border p-3 text-sm"
+                >
+                  <summary className="cursor-pointer font-medium">
+                    {line.itemName} · {numberValue(line.quantity)} unidades ·{" "}
+                    {money(line.totalHnl)}
+                  </summary>
+                  <dl className="mt-3 flex flex-wrap gap-x-6 gap-y-2">
+                    {[
+                      ["Base", money(line.baseHnl)],
+                      ["Gastos", money(line.chargesHnl)],
+                      ["Costo unitario", money(line.unitCostHnl, true)],
+                    ].map(([title, value]) => (
+                      <div key={title}>
+                        <dt className="text-xs text-muted-foreground">
+                          {title}
+                        </dt>
+                        <dd>{value}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                  <h3 className="mt-3 border-t pt-2 font-medium">
+                    Costo por proyecto
+                  </h3>
+                  <DistributionList
+                    distribution={receiptDistribution(line)}
+                    names={projectNames}
+                  />
+                  <details className="mt-1 text-muted-foreground">
+                    <summary className="cursor-pointer">
+                      Cantidades de la recepción
+                    </summary>
+                    <ul className="mt-1 space-y-1">
+                      {line.allocations.map(a => (
+                        <li key={a.projectId}>
+                          {projectNames.get(a.projectId) ??
+                            "Proyecto " + a.projectId}{" "}
+                          · {numberValue(a.quantity)} unidades
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                </details>
+              ))}
             </div>
-          ))}
-        </dl>
-        <div className="space-y-2">
-          {s.lines.map(line => (
-            <details
-              key={line.lineId}
-              className="rounded-md border p-3 text-sm"
-            >
-              <summary className="cursor-pointer font-medium">
-                {line.itemName} · {numberValue(line.quantity)} unidades ·{" "}
-                {money(line.totalHnl)}
-              </summary>
-              <dl className="mt-3 flex flex-wrap gap-x-6 gap-y-2">
-                {[
-                  ["Base", money(line.baseHnl)],
-                  ["Gastos", money(line.chargesHnl)],
-                  ["Costo unitario", money(line.unitCostHnl, true)],
-                ].map(([title, value]) => (
-                  <div key={title}>
-                    <dt className="text-xs text-muted-foreground">{title}</dt>
-                    <dd>{value}</dd>
-                  </div>
-                ))}
-              </dl>
-              <h3 className="mt-3 border-t pt-2 font-medium">
-                Costo por proyecto de consumo
-              </h3>
-              <DistributionList
-                distribution={consumptionOf(line)}
-                names={projectNames}
-              />
-              <details className="mt-1 text-muted-foreground">
-                <summary className="cursor-pointer">
-                  Cantidades de la recepción
-                </summary>
-                <ul className="mt-1 space-y-1">
-                  {line.allocations.map(a => (
-                    <li key={a.projectId}>
-                      {projectNames.get(a.projectId) ??
-                        "Proyecto " + a.projectId}{" "}
-                      · {numberValue(a.quantity)} unidades
-                    </li>
-                  ))}
-                </ul>
-              </details>
-            </details>
-          ))}
-        </div>
-      </Contents>
+          </Contents>
+        </>
+      )}
       <Contents title="Recepciones y cargos">
-        <p className="text-sm">
-          Tasa aplicada desde{" "}
-          {s.rateSource === "receipt"
-            ? "la recepción"
-            : "el documento en tránsito"}
-          .
-        </p>
         <ul className="flex flex-wrap gap-2">
           {s.receipts.map(r => (
             <li key={r.id} className="rounded-md border px-2 py-1 text-sm">
@@ -566,7 +759,7 @@ function CostDetails({ s }: { s: Shipment }) {
               · {r.receiptNumber}
               {rates.has(r.id) && (
                 <span className="block text-muted-foreground">
-                  Tasa HNL/{rates.get(r.id)?.currency} ·{" "}
+                  Factura {rates.get(r.id)?.reference} · tasa{" "}
                   {rates.get(r.id)?.exchangeRate}
                 </span>
               )}
@@ -602,7 +795,11 @@ function CostDetails({ s }: { s: Shipment }) {
                   create: "Borrador creado",
                   edit: "Borrador actualizado",
                   redistribute: "Distribución por consumo modificada",
-                  submit: "Enviada a Costos",
+                  submit:
+                    ev.revision <
+                    (s.events.find(e => e.action === "approve")?.revision ?? 0)
+                      ? "Enviada a Costos"
+                      : "Enviado a Contabilidad",
                   approve: "Aprobada por Costos",
                   post: "Contabilizada",
                   return: "Devuelta a borrador",
@@ -655,7 +852,6 @@ function CostDetails({ s }: { s: Shipment }) {
 
 function StateActions({ s, onEdit }: { s: Shipment; onEdit: () => void }) {
   const [action, setAction] = useState<Action | null>(null);
-  const [reviewingConsumption, setReviewingConsumption] = useState(false);
   const [note, setNote] = useState("");
   const [confirmed, setConfirmed] = useState(false);
   const [actionRevision, setActionRevision] = useState(s.revision);
@@ -675,34 +871,13 @@ function StateActions({ s, onEdit }: { s: Shipment; onEdit: () => void }) {
   });
   const choices: Action[] = [];
   if (s.status === "draft" && s.capabilities.prepare) choices.push("submit");
-  if (s.status === "review" && s.capabilities.review)
-    choices.push("approve", "return");
+  if (s.status === "review" && (s.capabilities.prepare || s.capabilities.post))
+    choices.push("return");
   if (s.status === "approved" && s.capabilities.post)
     choices.push("post", "return");
   return (
     <>
-      {s.consumptionOutdated && s.status === "review" && (
-        <p
-          role="alert"
-          className="rounded-md border border-destructive/40 p-3 text-sm"
-        >
-          Las recepciones cambiaron después del ajuste de Costos. Devuelva el
-          embarque a borrador y recalcule el reparto antes de aprobar.
-        </p>
-      )}
       <div className="flex flex-wrap gap-2">
-        {s.status === "review" &&
-          s.capabilities.review &&
-          s.lines.length > 0 &&
-          s.availableProjects && (
-            <Button
-              variant="outline"
-              disabled={s.consumptionOutdated}
-              onClick={() => setReviewingConsumption(true)}
-            >
-              Redistribuir costo por consumo
-            </Button>
-          )}
         {s.status === "draft" && s.capabilities.prepare && (
           <Button variant="outline" onClick={onEdit}>
             Editar borrador
@@ -711,7 +886,7 @@ function StateActions({ s, onEdit }: { s: Shipment; onEdit: () => void }) {
         {choices.map(a => (
           <Button
             key={a}
-            disabled={a === "approve" && s.consumptionOutdated}
+            disabled={a === "submit" && s.invoiceRegistrationRequired}
             variant={a === "return" ? "outline" : "default"}
             onClick={() => {
               setAction(a);
@@ -725,9 +900,6 @@ function StateActions({ s, onEdit }: { s: Shipment; onEdit: () => void }) {
           </Button>
         ))}
       </div>
-      {reviewingConsumption && (
-        <ConsumptionReview s={s} close={() => setReviewingConsumption(false)} />
-      )}
       <Dialog
         open={!!action}
         onOpenChange={open => {
@@ -753,29 +925,26 @@ function StateActions({ s, onEdit }: { s: Shipment; onEdit: () => void }) {
               <DialogHeader>
                 <DialogTitle>{actions[action].label}</DialogTitle>
                 <DialogDescription>
-                  {s.reference} · {money(s.totals.totalHnl)}.{" "}
-                  {actions[action].description}
+                  {s.reference}
+                  {!s.invoiceRegistrationRequired && (
+                    <> · {money(s.totals.totalHnl)}</>
+                  )}
+                  . {actions[action].description}
                 </DialogDescription>
               </DialogHeader>
-              {action === "approve" && (
-                <ProjectConsumptionTotals
-                  distributions={s.lines.map(consumptionOf)}
-                  names={new Map(s.projects.map(p => [p.id, p.name]))}
-                />
-              )}
               {action === "post" && (
                 <div className="max-h-[38vh] space-y-3 overflow-y-auto rounded-md border p-3 text-sm">
                   <p className="font-semibold">
                     Importes del embarque que se contabilizarán
                   </p>
                   <div className="grid gap-1">
-                    {s.rates.map(r => (
+                    {s.invoices.supplier.map(r => (
                       <div
                         key={r.receiptId}
                         className="flex justify-between gap-3"
                       >
                         <span>
-                          {r.receiptNumber} · tasa HNL/{r.currency}
+                          {r.receiptNumber} · Factura {r.reference} · tasa
                         </span>
                         <span>{r.exchangeRate}</span>
                       </div>
@@ -804,10 +973,7 @@ function StateActions({ s, onEdit }: { s: Shipment; onEdit: () => void }) {
                       <span>{money(s.totals.totalHnl)}</span>
                     </div>
                   </div>
-                  <ProjectConsumptionTotals
-                    distributions={s.lines.map(consumptionOf)}
-                    names={new Map(s.projects.map(p => [p.id, p.name]))}
-                  />
+                  <ProjectTotals s={s} />
                   <label className="flex items-start gap-2">
                     <input
                       type="checkbox"
@@ -816,9 +982,9 @@ function StateActions({ s, onEdit }: { s: Shipment; onEdit: () => void }) {
                       onChange={e => setConfirmed(e.target.checked)}
                       className="mt-1"
                     />
-                    Confirmo la tasa, los cargos, el impuesto recuperable, el
-                    costo total y los importes por proyecto de consumo de este
-                    embarque.
+                    Confirmo las facturas, las tasas, los cargos, el impuesto
+                    recuperable, el costo total y el importe por proyecto de
+                    este embarque.
                   </label>
                 </div>
               )}
@@ -919,7 +1085,18 @@ export function ForeignShipment({
         <h1 className="text-2xl font-bold">
           {s ? s.reference : "Nueva nacionalización"}
         </h1>
-        {s && <ShipmentStatus value={s.status} />}
+        {s && (
+          <Badge variant={s.status === "posted" ? "default" : "secondary"}>
+            {
+              {
+                draft: "Borrador",
+                review: "En revisión (anterior)",
+                approved: "Enviado a Contabilidad",
+                posted: "Contabilizado",
+              }[s.status]
+            }
+          </Badge>
+        )}
       </header>
       {!s || (editing && s.status === "draft") ? (
         <ShipmentForm

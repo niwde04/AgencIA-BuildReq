@@ -86,6 +86,15 @@ export async function exerciseVirtualInvoiceConsumption(client: Client) {
     ),
     "utf8"
   );
+  const shipmentInvoicesMigration = await readFile(
+    new URL(
+      "../drizzle/20261217000100_foreign_shipment_invoices.sql",
+      import.meta.url
+    ),
+    "utf8"
+  );
+  await client.query(shipmentInvoicesMigration);
+  await client.query(shipmentInvoicesMigration);
   await client.query(migration);
   await client.query(migration);
   await makeInvoice(client, serviceId, { service: true, divided: true });

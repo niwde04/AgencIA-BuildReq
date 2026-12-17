@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { TRPCError } from "@trpc/server";
+import { SUPPLIER_INVOICE_REQUIRED } from "../../shared/foreign-shipment-invoices";
 import { router, protectedProcedure } from "../_core/trpc";
 import {
   allocationInput,
@@ -8,7 +10,6 @@ import {
   transitInput,
   shipmentInput,
   shipmentAction,
-  consumptionInput,
   foreignPurchaseCapabilities,
 } from "../../shared/foreign-purchases";
 import * as operations from "../foreignPurchases";
@@ -71,6 +72,23 @@ export const foreignPurchasesRouter = router({
       guard(() => operations.getShipment(ctx.user, input.id))
     ),
   saveShipment: protectedProcedure
+    .use(async ({ next }) => {
+      const result = await next();
+      if (!result.ok && result.error.cause instanceof z.ZodError) {
+        const issue = result.error.cause.issues.find(
+          issue => issue.path[0] === "invoices"
+        );
+        if (issue)
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message:
+              issue.path.length === 1 && issue.code === "too_small"
+                ? "Cada recepción del embarque debe tener una sola factura del proveedor."
+                : SUPPLIER_INVOICE_REQUIRED,
+          });
+      }
+      return result;
+    })
     .input(shipmentInput)
     .mutation(({ ctx, input }) =>
       guard(() => operations.saveShipment(ctx.user, input))
@@ -79,10 +97,5 @@ export const foreignPurchasesRouter = router({
     .input(shipmentAction)
     .mutation(({ ctx, input }) =>
       guard(() => operations.transition(ctx.user, input))
-    ),
-  saveConsumption: protectedProcedure
-    .input(consumptionInput)
-    .mutation(({ ctx, input }) =>
-      guard(() => operations.saveConsumption(ctx.user, input))
     ),
 });

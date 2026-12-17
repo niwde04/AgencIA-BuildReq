@@ -39,10 +39,14 @@ async function exercise(db: Client) {
     "20261210000500_foreign_transfer_costs.sql",
     "20261210000600_foreign_return_allocations.sql",
     "20261210000700_foreign_consumption_allocations.sql",
+    "20261217000100_foreign_shipment_invoices.sql",
   ]) {
-    await db.query(
-      await readFile(new URL("../drizzle/" + filename, import.meta.url), "utf8")
+    const migration = await readFile(
+      new URL("../drizzle/" + filename, import.meta.url),
+      "utf8"
     );
+    await db.query(migration);
+    await db.query(migration);
   }
   await db.query(`
     INSERT INTO users(id,"openId",name) VALUES (1,'test','Bodega');
@@ -155,8 +159,8 @@ async function exercise(db: Client) {
     ])
   ).rows;
   await db.query(`
-    INSERT INTO "foreignShipments"(id,reference,status,"rateSource",snapshot,"createdById")
-      VALUES(1,'EMB','posted','receipt','{}',1);
+    INSERT INTO "foreignShipments"(id,reference,status,snapshot,"createdById")
+      VALUES(1,'EMB','posted','{}',1);
   `);
   await db.query(
     'INSERT INTO "foreignLandedCosts"("shipmentId","receiptItemId","projectId","warehouseId","sapItemCode",quantity,"totalHnl","unitCostHnl") VALUES(1,$1,1,1,\'LLANTA\',2,5841.43,2920.7167)',
