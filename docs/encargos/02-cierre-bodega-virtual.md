@@ -268,3 +268,16 @@ Si en su entorno no puede conectarse a `127.0.0.1:55432`, dígalo en el informe.
 - Asientos contables, envíos a SAP o exportaciones.
 - Mover existencias o traslados entre bodegas.
 - Cambiar el embarque o la nacionalización.
+
+## Rondas de corrección
+
+### Ronda 2: detalles de la pantalla
+
+Hallazgos al usar la pantalla en el navegador. Solo cambia `client/src/pages/CierreBodegaVirtual.tsx`.
+
+1. **Bodega por defecto.** Hoy «Bodega» arranca en «Servicios sin bodega virtual». Debe arrancar en la primera bodega de `options` (ya vienen ordenadas por nombre). «Servicios sin bodega virtual» pasa a ser la **última** opción de la lista.
+   - Mientras `options` carga, no se consulta `detail` y se muestra «Cargando bodegas…».
+   - Si no hay bodegas compartidas, arranca en «Servicios sin bodega virtual».
+2. **Cantidad.** La columna Cantidad de «Movimientos del mes» quita los ceros sobrantes: `"4.0000"` → `4`, `"10.0000"` → `10`, `"1.2500"` → `1.25`.
+3. **Mes en el editor.** El texto de referencia del editor dice «diciembre de 2026 · Bodega compartida», no «2026-12 · Bodega compartida». Use el nombre del mes en español y en minúscula.
+4. **Diferencia.** Las diferencias positivas llevan signo: `L +637.40`. Las negativas se muestran `L -956.10` y el cero `L 0.00`. Aplica a la tabla «Costo por proyecto» y a la confirmación de «Aprobar cierre».
