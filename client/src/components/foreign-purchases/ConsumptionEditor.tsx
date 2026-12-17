@@ -31,6 +31,7 @@ export type EditorLine = {
   amount: string;
   distribution: ConsumptionDistribution;
   received?: { projectId: number; quantity: string }[];
+  percentageOnly?: boolean;
 };
 export type DistributionUpdate = {
   lineId: number;
@@ -333,7 +334,7 @@ export function ConsumptionEditor({
                   })
                 }
               >
-                <option value="quantity">Cantidad consumida</option>
+                {!line.percentageOnly && <option value="quantity">Cantidad consumida</option>}
                 <option value="percentage">Porcentaje de consumo</option>
               </select>
             </Field>

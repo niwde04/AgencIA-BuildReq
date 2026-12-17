@@ -255,6 +255,11 @@ const allMenuItems: MenuItem[] = [
     path: "/compras-extranjeras",
   },
   {
+    icon: Ship,
+    label: "Cierre de bodega virtual",
+    path: "/cierre-bodega-virtual",
+  },
+  {
     icon: ArrowLeftRight,
     label: "Solicitudes de Traslado",
     path: "/solicitudes-traslado",
@@ -472,6 +477,7 @@ const MAIN_MENU_SECTIONS = [
       "/solicitudes-compra",
       "/ordenes-compra",
       "/compras-extranjeras",
+      "/cierre-bodega-virtual",
       "/solicitudes-traslado",
     ],
   },
@@ -655,6 +661,10 @@ function DashboardLayoutContent({
 
   const menuItems = useMemo(() => {
     return allMenuItems.filter(item => {
+      if (item.path === "/cierre-bodega-virtual") {
+        const access = foreignPurchaseCapabilities({ role: isAdmin ? "admin" : "user", buildreqRole: userRole });
+        return access.review || access.post;
+      }
       if (item.path === "/compras-extranjeras")
         return foreignPurchaseCapabilities({ role: isAdmin ? "admin" : "user", buildreqRole: userRole }).read;
       if (item.path === "/matriz-costos")
@@ -719,8 +729,12 @@ function DashboardLayoutContent({
   });
   const isAllowedCostMatrixPath =
     location === "/matriz-costos" && canManageCostMatrix(user);
+  const closeAccess = foreignPurchaseCapabilities(user);
+  const isAllowedWarehouseClosePath =
+    location === "/cierre-bodega-virtual" && (closeAccess.review || closeAccess.post);
   const shouldRedirectContable =
     !isAllowedCostMatrixPath &&
+    !isAllowedWarehouseClosePath &&
     userRole === "contable" &&
     location !== "/compras-extranjeras" &&
     location !== "/articulos" &&
@@ -749,6 +763,7 @@ function DashboardLayoutContent({
     /^\/solicitudes\/\d+$/.test(location);
   const shouldRedirectSuperintendent =
     !isAllowedCostMatrixPath &&
+    !isAllowedWarehouseClosePath &&
     userRole === "superintendente" &&
     !isSuperintendentAllowedPath;
   const isProcurementApproverAllowedPath =
@@ -763,6 +778,7 @@ function DashboardLayoutContent({
     isProcurementApproverRole(userRole) && !isProcurementApproverAllowedPath;
   const shouldRedirectFinancial =
     !isAllowedCostMatrixPath &&
+    !isAllowedWarehouseClosePath &&
     userRole === "financiero" &&
     location !== "/compras-extranjeras" &&
     location !== "/tesoreria" &&

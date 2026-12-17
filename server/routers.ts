@@ -1,4 +1,5 @@
 import { foreignPurchasesRouter } from "./routers/foreignPurchases";
+import { virtualWarehouseCloseRouter } from "./routers/virtualWarehouseClose";
 import { retentionDocumentsRouter } from "./routers/retentionDocuments";
 import { costMatrixRouter } from "./routers/costMatrix";
 import { COOKIE_NAME, ONE_YEAR_MS } from "@shared/const";
@@ -47,6 +48,7 @@ import { virtualConsumptionRouter } from "./routers/virtualConsumption";
 
 export const appRouter = router({
   virtualConsumption: virtualConsumptionRouter,
+  virtualWarehouseClose: virtualWarehouseCloseRouter,
   financialNotes: financialNotesRouter,
   noteConcepts: noteConceptsRouter,
   system: systemRouter,

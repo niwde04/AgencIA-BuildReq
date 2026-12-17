@@ -20,6 +20,7 @@
     "db:reset-movements": "tsx scripts/reset-operational-movements.ts",
     "db:audit-receipt-inventory": "tsx scripts/audit-receipt-inventory-corrections.ts",
     "test:foreign-purchases:db": "tsx scripts/test-foreign-purchases-db.ts",
+    "test:virtual-warehouse-close:db": "tsx scripts/test-virtual-warehouse-close-db.ts",
     "test:foreign-stock:db": "tsx scripts/test-foreign-receipt-stock-db.ts",
     "db:migrate-foreign-purchases": "tsx scripts/migrate-foreign-purchases.ts",
     "db:migrate-article-isv-retention": "tsx scripts/migrate-article-isv-retention.ts",
