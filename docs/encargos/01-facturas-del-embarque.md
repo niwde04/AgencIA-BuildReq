@@ -200,3 +200,24 @@ Si en su entorno no puede conectarse a `127.0.0.1:55432`, dígalo en el informe.
 - El cierre mensual de bodega virtual.
 - Cambiar la tasa de la recepción o de la factura en Recepciones o en Facturas.
 - Enviar algo a SAP.
+
+## Rondas de corrección
+
+### Ronda 2: embarques antiguos y formato del panel
+
+Hallazgos de la revisión (diff y uso en el navegador):
+
+1. **Embarques antiguos ya enviados o contabilizados (`approved` o `posted`).** Su `snapshot` no trae `invoices`. Hoy `shipmentData` lo recalcula y `getShipment` falla con `SUPPLIER_INVOICE_REQUIRED`, porque esos embarques no tienen filas en `foreignShipmentInvoices`.
+   - **Qué se espera:** si existe `snapshot` y no trae `invoices`, se usa el snapshot guardado sin recalcular. Se le agrega:
+     - `invoices` con `supplier: []`;
+     - en `charges`, los gastos del snapshot consolidados como en `consolidateShipmentInvoices`;
+     - `totals: { merchandiseHnl: snapshot.totals.baseHnl, chargesHnl: snapshot.totals.chargesHnl, totalHnl: snapshot.totals.totalHnl }`.
+   - **Bandera:** `getShipment` devuelve `legacyInvoices: true`; en los demás casos, `false`.
+   - **Panel «Facturas del embarque»:** muestra arriba «Este embarque se calculó antes de registrar las facturas del proveedor por separado. Se muestran las tasas con las que se calculó.» y, en lugar de la tabla de facturas del proveedor, lista `snapshot.rates` («REC-0034 · tasa 25.0000»).
+   - **`post`:** un embarque antiguo en `approved` se sigue pudiendo contabilizar con su snapshot.
+   - **Prueba de base** (en `scripts/test-foreign-purchases-db.ts`): quite con SQL la clave `invoices` del snapshot de un embarque `approved` (`snapshot = snapshot - 'invoices'`) y verifique que `getShipment` responde, con `legacyInvoices` en `true` y `invoices.totals.totalHnl` igual a `totals.totalHnl`, y que Contabilidad lo contabiliza con `post`.
+2. **Montos.** En «Facturas del embarque», los importes de las columnas En L, Bruto L, ISV recuperable y Al costo se muestran con el mismo formateador de dinero que los totales del panel, con separador de miles (`L 2,400.00`). El monto en moneda queda como hoy (`USD 96.00`), pero con separador de miles.
+3. **Fechas.** La fecha de cada factura se muestra como `dd/mm/aaaa` (`10/12/2026`), como el resto de la app. El campo de fecha del formulario sigue siendo `type="date"`.
+4. **Tasas.** Exporte desde `shared/foreign-shipment-invoices.ts` la función `formatExchangeRate(value: string): string` y úsela en todos los lugares donde se muestra una tasa: el panel, el texto «Factura … · tasa …», el modal de contabilizar y el valor sugerido que precarga el campo «Tasa en HNL por USD».
+   - Muestra al menos 4 decimales y quita los ceros sobrantes después del cuarto: `"25.00000000"` → `"25.0000"`, `"24.5"` → `"24.5000"`, `"24.81234567"` → `"24.81234567"`, `"1"` → `"1.0000"`.
+   - Las pruebas nuevas están en `server/foreignShipmentInvoices.test.ts` (bloque `formatExchangeRate`).

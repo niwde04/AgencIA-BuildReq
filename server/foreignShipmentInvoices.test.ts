@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   consolidateShipmentInvoices,
+  formatExchangeRate,
   SUPPLIER_INVOICE_REQUIRED,
   type ChargeInvoiceInput,
   type SupplierInvoiceInput,
@@ -185,5 +186,19 @@ describe("validación del embarque", () => {
     );
     for (const name of ["submit", "return", "post"])
       expect(shipmentAction.safeParse({ ...action, action: name }).success).toBe(true);
+  });
+});
+
+describe("formatExchangeRate", () => {
+  it.each([
+    ["25.00000000", "25.0000"],
+    ["24.5", "24.5000"],
+    ["24.50000000", "24.5000"],
+    ["24.81234567", "24.81234567"],
+    ["24.81230000", "24.8123"],
+    ["1", "1.0000"],
+    ["27.04050000", "27.0405"],
+  ])("muestra %s como %s", (value, expected) => {
+    expect(formatExchangeRate(value)).toBe(expected);
   });
 });
