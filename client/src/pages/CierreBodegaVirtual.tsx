@@ -29,6 +29,16 @@ function previousMonth() {
   return date.toISOString().slice(0, 7);
 }
 const amount = (value: string) => consumptionAmount(value, "HNL");
+// `amount` ya devuelve «L 637.40»; solo se agrega el signo a las diferencias positivas.
+const signedAmount = (value: string) =>
+  Number(value) > 0 ? amount(value).replace(/^L /, "L +") : amount(value);
+function spanishMonth(period: string) {
+  const [year, month] = period.split("-").map(Number);
+  return new Intl.DateTimeFormat("es-HN", {
+    month: "long",
+    timeZone: "UTC",
+  }).format(new Date(Date.UTC(year, month - 1, 1))) + ` de ${year}`;
+}
 function ProjectTotals({ totals }: { totals: CloseDetail["totals"] }) {
   return (
     <div className="max-w-full overflow-x-auto rounded-md border">
@@ -53,7 +63,7 @@ function ProjectTotals({ totals }: { totals: CloseDetail["totals"] }) {
                 {amount(p.consumptionHnl)}
               </td>
               <td className="whitespace-nowrap p-3">
-                {amount(p.differenceHnl)}
+                {signedAmount(p.differenceHnl)}
               </td>
             </tr>
           ))}
@@ -67,7 +77,7 @@ function ProjectTotals({ totals }: { totals: CloseDetail["totals"] }) {
             <td className="whitespace-nowrap p-3">
               {amount(totals.consumptionHnl)}
             </td>
-            <td className="whitespace-nowrap p-3">{amount("0.00")}</td>
+            <td className="whitespace-nowrap p-3">L 0.00</td>
           </tr>
         </tfoot>
       </table>
@@ -183,7 +193,7 @@ function CloseContents({
                         </Badge>
                       )}
                     </td>
-                    <td className="p-3">{l.quantity}</td>
+                    <td className="p-3">{Number(l.quantity)}</td>
                     <td className="whitespace-nowrap p-3">
                       {amount(l.costHnl)}
                     </td>
@@ -272,7 +282,7 @@ function CloseContents({
       {line && (
         <ConsumptionEditor
           document={{
-            reference: `${period} · ${data.warehouseName}`,
+            reference: `${spanishMonth(period)} · ${data.warehouseName}`,
             revision: data.revision,
             currency: "HNL",
             projects: data.projects,
@@ -412,7 +422,9 @@ export default function CierreBodegaVirtual() {
     enabled: canRead,
   });
   const [period, setPeriod] = useState(previousMonth);
-  const [warehouse, setWarehouse] = useState("");
+  const [warehouse, setWarehouse] = useState<string | null>(null);
+  const warehouseOptions = options.data?.warehouses ?? [];
+  const selectedWarehouse = warehouse ?? String(warehouseOptions[0]?.id ?? "");
   if (!canRead)
     return <p>Su usuario no tiene permiso para esta operación de Costos.</p>;
   return (
@@ -442,27 +454,29 @@ export default function CierreBodegaVirtual() {
           <select
             id="close-warehouse"
             className={selectClass}
-            value={warehouse}
+            value={selectedWarehouse}
+            disabled={options.isPending}
             onChange={e => setWarehouse(e.target.value)}
           >
-            <option value="">Servicios sin bodega virtual</option>
-            {options.data?.warehouses.map(w => (
+            {warehouseOptions.map(w => (
               <option key={w.id} value={w.id}>
                 {w.name}
               </option>
             ))}
+            <option value="">Servicios sin bodega virtual</option>
           </select>
         </label>
       </div>
       {options.error && <p role="alert">{options.error.message}</p>}
-      {/^\d{4}-(0[1-9]|1[0-2])$/.test(period) ? (
+      {options.isPending && <p role="status">Cargando bodegas…</p>}
+      {!options.isPending && /^\d{4}-(0[1-9]|1[0-2])$/.test(period) ? (
         <CloseContents
-          key={`${period}:${warehouse}`}
+          key={`${period}:${selectedWarehouse}`}
           period={period}
-          warehouseId={warehouse ? Number(warehouse) : null}
+          warehouseId={selectedWarehouse ? Number(selectedWarehouse) : null}
         />
       ) : (
-        <p>Indique un mes válido (AAAA-MM).</p>
+        !options.isPending && <p>Indique un mes válido (AAAA-MM).</p>
       )}
     </main>
   );
