@@ -35,6 +35,7 @@ async function exercise(client: Client) {
     "20261210000700_foreign_consumption_allocations.sql",
     "20261217000100_foreign_shipment_invoices.sql",
     "20261217000300_retire_virtual_invoice_review.sql",
+    "20261221000100_foreign_cost_tag_creators.sql",
   ]) {
     const migration = await readFile(
       new URL("../drizzle/" + name, import.meta.url),
@@ -45,6 +46,7 @@ async function exercise(client: Client) {
   }
   await client.query(`
     INSERT INTO users(id,"openId",name) SELECT id,'actor-'||id,'Actor '||id FROM generate_series(1,5) id;
+    UPDATE users SET "buildreqRole"='administrador_proyecto' WHERE id IN (1,4);
     INSERT INTO warehouses(id,code,name,"displayName","isSharedWarehouse") VALUES(1,'V','Virtual','Virtual',true),(2,'N','Normal','Normal',false);
     INSERT INTO projects(id,code,name,"warehouseId") VALUES(1,'A','Obra A',1),(2,'B','Obra B',1),(3,'C','Obra C',2);
     INSERT INTO "sapCatalog"("itemCode",description,"tipoArticulo") VALUES('W','Llanta',1),('B','Batería',1),('S','Servicio',2);
@@ -74,6 +76,87 @@ async function exercise(client: Client) {
     assignedProjectIds: [1],
   };
   const superuser = { id: 5, role: "admin", buildreqRole: null };
+  const { foreignPurchasesRouter } = await import(
+    "../server/routers/foreignPurchases"
+  );
+  const caller = (user: typeof preparer | null) =>
+    foreignPurchasesRouter.createCaller({
+      user,
+    } as import("../server/_core/context").TrpcContext);
+  const newTag = {
+    name: "Seguro",
+    account: "TRANS",
+    sapCode: "",
+    active: true,
+  };
+  const forbidden = { code: "FORBIDDEN" };
+  const beforeGrant = await caller(preparer).capabilities();
+  assert.equal(beforeGrant.createTags, false);
+  assert.equal(beforeGrant.manageTags, false);
+  await assert.rejects(caller(null).saveTag(newTag), { code: "UNAUTHORIZED" });
+  await assert.rejects(caller(preparer).saveTag(newTag), forbidden);
+  await client.query(
+    "INSERT INTO private.foreign_cost_tag_creators(user_id) VALUES (1)"
+  );
+  for (const role of ["anon", "authenticated"]) {
+    if (
+      !(await client.query("SELECT 1 FROM pg_roles WHERE rolname=$1", [role]))
+        .rowCount
+    )
+      continue;
+    await client.query("BEGIN");
+    try {
+      await client.query(`SET LOCAL ROLE ${role}`);
+      await assert.rejects(
+        client.query("SELECT * FROM private.foreign_cost_tag_creators"),
+        { code: "42501" }
+      );
+    } finally {
+      await client.query("ROLLBACK");
+    }
+  }
+  assert.deepEqual(await caller(preparer).capabilities(), {
+    ...beforeGrant,
+    createTags: true,
+  });
+  assert.equal((await caller(restricted).capabilities()).createTags, false);
+  const spoofed = { ...newTag, userId: 1, createTags: true, manageTags: true };
+  await assert.rejects(caller(restricted).saveTag(spoofed), forbidden);
+  const created = await caller(preparer).saveTag(newTag);
+  const edit = { ...newTag, id: created.id, active: false };
+  await assert.rejects(caller(preparer).saveTag(edit), forbidden);
+  await assert.rejects(caller(preparer).saveTag({ ...edit, id: 0 }), {
+    code: "BAD_REQUEST",
+  });
+  assert.equal(
+    (await ops.getTags(preparer)).find(t => t.id === created.id)?.active,
+    true
+  );
+  for (const actor of [superuser, central, accounting]) {
+    const caps = await ops.getCapabilities(actor);
+    assert(caps.manageTags && caps.createTags);
+    await ops.saveTag(actor, edit);
+  }
+  for (const buildreqRole of [
+    "gerente",
+    "superintendente_aprobador",
+    "financiero",
+  ]) {
+    const actor = { ...preparer, buildreqRole };
+    assert.equal((await ops.getCapabilities(actor)).createTags, false);
+    await assert.rejects(ops.saveTag(actor, newTag), forbidden);
+  }
+  await client.query('UPDATE users SET "isActive"=false WHERE id=1');
+  await assert.rejects(caller(preparer).saveTag(newTag), forbidden);
+  await client.query('UPDATE users SET "isActive"=true WHERE id=1');
+  await client.query(
+    "DELETE FROM private.foreign_cost_tag_creators WHERE user_id=1"
+  );
+  await assert.rejects(
+    caller(preparer).saveTag({ ...newTag, name: "Tras revocar" }),
+    forbidden
+  );
+  assert.deepEqual(await caller(preparer).capabilities(), beforeGrant);
   const fractions = (id: number, a: string, b: string) => [
     { orderItemId: id, projectId: 1, value: a },
     { orderItemId: id, projectId: 2, value: b },

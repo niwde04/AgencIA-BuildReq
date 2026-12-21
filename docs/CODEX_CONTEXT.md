@@ -6,6 +6,7 @@ Aplicación de compras, recepciones, inventario, facturas de proveedores y tesor
 
 - Rutas y menú: `client/src/App.tsx`, `client/src/components/DashboardLayout.tsx`.
 - Autenticación/contexto: `server/_core/context.ts`, `server/_core/supabaseAuth.ts`. Permisos por proyecto: `server/projectAccess.ts`; roles: `shared/buildreq-roles.ts`.
+- Compras extranjeras en demo. El catálogo de etiquetas es común. `manageTags` conserva el permiso de edición. El servidor permite además crear etiquetas a cuentas activas de Administración de Proyecto con una fila en `private.foreign_cost_tag_creators`. Aplicar `20261221000100_foreign_cost_tag_creators.sql` mediante el ejecutor de compras extranjeras antes del despliegue. La migración no otorga permisos individuales. Eliminar la fila por `user_id` revoca la creación sin cambiar el rol ni las etiquetas existentes.
 - Perfil de usuarios: `phone`, `jobTitle`, `identityNumber` son datos opcionales de `users`; las referencias operativas usan `server/userPublicProjection.ts` para excluirlos. Aplicar la migración de perfil antes de publicar el servidor. Guía: [usuarios-datos-personales.md](usuarios-datos-personales.md).
 - Esquema base: `drizzle/schema.ts`. Esquema de notas: `drizzle/financial-notes-schema.ts`. Ambos están en `drizzle.config.ts`.
 - Facturas, recepciones e inventario: `server/db.ts` y routers específicos en `server/routers/`.

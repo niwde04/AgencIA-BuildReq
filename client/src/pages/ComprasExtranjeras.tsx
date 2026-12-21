@@ -221,7 +221,7 @@ export default function ComprasExtranjeras() {
   };
   const order = id("orden"),
     shipment = id("embarque");
-  if (params.has("etiquetas")) return <Tags manage={q.data.manageTags} />;
+  if (params.has("etiquetas")) return <Tags access={q.data} />;
   if (order) return <ForeignOrder key={order} id={order} />;
   if (shipment || params.has("nuevo"))
     return (

@@ -3,7 +3,14 @@ import { toast } from "sonner";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Back, Contents, Field, LoadError, type Tag } from "./common";
+import {
+  Back,
+  Contents,
+  Field,
+  LoadError,
+  type Access,
+  type Tag,
+} from "./common";
 
 function TagEditor({ tag, done }: { tag?: Tag; done: () => void }) {
   const [name, setName] = useState(tag?.name ?? "");
@@ -89,19 +96,21 @@ function TagEditor({ tag, done }: { tag?: Tag; done: () => void }) {
   );
 }
 
-export function Tags({ manage }: { manage: boolean }) {
+export function Tags({ access }: { access: Access }) {
   const q = trpc.foreignPurchases.tags.useQuery();
   const [editing, setEditing] = useState<number | "new" | null>(null);
   const current = q.data?.find(t => t.id === editing);
+  const showEditor =
+    editing === "new" ? access.createTags : access.manageTags && !!current;
   return (
     <div className="space-y-4">
       <Back />
       <h1 className="text-2xl font-bold">Etiquetas de costos de importación</h1>
       <Contents title="Catálogo de cargos">
-        {manage && editing === null && (
+        {access.createTags && !showEditor && (
           <Button onClick={() => setEditing("new")}>Nueva etiqueta</Button>
         )}
-        {manage && editing !== null && (editing === "new" || current) && (
+        {showEditor && (
           <TagEditor
             key={editing}
             tag={current}
@@ -133,7 +142,7 @@ export function Tags({ manage }: { manage: boolean }) {
                   {t.sapCode || "pendiente"}
                 </p>
               </div>
-              {manage && editing === null && (
+              {access.manageTags && !showEditor && (
                 <Button
                   variant="outline"
                   size="sm"

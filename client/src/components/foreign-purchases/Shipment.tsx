@@ -550,7 +550,7 @@ function ShipmentForm({
             !tags.error &&
             !tags.data?.some(t => t.active) && (
               <p className="text-sm text-muted-foreground">
-                {access.manageTags ? (
+                {access.createTags ? (
                   <>
                     Para registrar gastos, cree una etiqueta en el{" "}
                     <Link

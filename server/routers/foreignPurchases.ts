@@ -10,7 +10,6 @@ import {
   transitInput,
   shipmentInput,
   shipmentAction,
-  foreignPurchaseCapabilities,
 } from "../../shared/foreign-purchases";
 import * as operations from "../foreignPurchases";
 
@@ -20,7 +19,7 @@ const guard = operations.foreignResult;
 
 export const foreignPurchasesRouter = router({
   capabilities: protectedProcedure.query(({ ctx }) =>
-    foreignPurchaseCapabilities(ctx.user)
+    operations.getCapabilities(ctx.user)
   ),
   order: protectedProcedure
     .input(foreignOrderInput)

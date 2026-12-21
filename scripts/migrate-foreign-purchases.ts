@@ -20,6 +20,7 @@ async function main() {
     "20261217000100_foreign_shipment_invoices.sql",
     "20261217000200_virtual_warehouse_close.sql",
     "20261217000300_retire_virtual_invoice_review.sql",
+    "20261221000100_foreign_cost_tag_creators.sql",
   ];
   const client = new Client({ connectionString: url });
   await client.connect();
@@ -58,7 +59,11 @@ async function main() {
       );
     }
     await client.query(dryRun ? "ROLLBACK" : "COMMIT");
-    console.log(dryRun ? "Ensayo de migraciones revertido correctamente." : "Migraciones de compras extranjeras verificadas.");
+    console.log(
+      dryRun
+        ? "Ensayo de migraciones revertido correctamente."
+        : "Migraciones de compras extranjeras verificadas."
+    );
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;

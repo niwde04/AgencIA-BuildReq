@@ -432,6 +432,26 @@ export async function saveTransit(
     return { orderId: order.id };
   });
 }
+// El permiso individual se vuelve a evaluar dentro del INSERT, incluso con la
+// pantalla abierta. Nunca se toma un identificador de usuario del formulario.
+function tagCreationGrant(user: Actor) {
+  return sql`EXISTS (
+    SELECT 1 FROM private.foreign_cost_tag_creators c
+    JOIN public.users u ON u.id=c.user_id
+    WHERE c.user_id=${user.id} AND u."isActive"
+      AND u."buildreqRole"='administrador_proyecto'
+  )`;
+}
+export async function getCapabilities(user: Actor) {
+  const caps = foreignPurchaseCapabilities(user);
+  if (caps.manageTags || user.buildreqRole !== "administrador_proyecto")
+    return { ...caps, createTags: caps.manageTags };
+  const [grant] = await rows<{ allowed: boolean }>(
+    await db(),
+    sql`SELECT ${tagCreationGrant(user)} AS allowed`
+  );
+  return { ...caps, createTags: grant?.allowed === true };
+}
 export async function getTags(user: Actor) {
   requireCap(user, "read");
   return rows<Tag>(
@@ -443,14 +463,26 @@ export async function saveTag(
   user: Actor,
   input: z.infer<typeof costTagInput>
 ) {
-  requireCap(user, "manageTags");
+  const editing = input.id !== undefined;
+  if (editing || user.buildreqRole !== "administrador_proyecto")
+    requireCap(user, "manageTags");
+  const canInsert = foreignPurchaseCapabilities(user).manageTags
+    ? sql`true`
+    : tagCreationGrant(user);
   const q = await db();
   const [tag] = await rows<{ id: number }>(
     q,
-    input.id
+    editing
       ? sql`UPDATE public."foreignCostTags" SET name=${input.name},account=${input.account},"sapCode"=${input.sapCode},active=${input.active} WHERE id=${input.id} RETURNING id`
-      : sql`INSERT INTO public."foreignCostTags"(name,account,"sapCode",active) VALUES(${input.name},${input.account},${input.sapCode},${input.active}) RETURNING id`
+      : sql`INSERT INTO public."foreignCostTags"(name,account,"sapCode",active)
+            SELECT ${input.name},${input.account},${input.sapCode},${input.active}
+            WHERE ${canInsert} RETURNING id`
   );
+  if (!tag && !editing)
+    throw new TRPCError({
+      code: "FORBIDDEN",
+      message: "No tiene permiso para crear etiquetas de cargos.",
+    });
   if (!tag) fail("La etiqueta no existe.");
   return tag;
 }
