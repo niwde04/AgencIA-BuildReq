@@ -299,6 +299,12 @@ import {
 import { isTreasuryItemBlockingInvoiceReview } from "./invoiceReview";
 import { allocateNextSapItemCode } from "./sapItemCodeAllocator";
 import {
+  confirmInvoiceArticleCosts,
+  recordReceiptArticleCosts,
+  refreshReceiptArticleCostDates,
+  voidReceiptArticleCosts,
+} from "./articleCostHistory";
+import {
   invalidateDatabaseRequestCache,
   memoizeDatabaseRequest,
   recordDatabaseQuery,
@@ -13932,6 +13938,7 @@ export async function registerReceipt(
       receiptItems: insertedReceiptItems,
       receiptOtherCharges: insertedOtherCharges,
     });
+    await recordReceiptArticleCosts(db, created.id);
     if (receiptBillingAuthorizationId !== null) {
       await purchaseOrderBilling.recordPurchaseOrderBillingUse(db, {
         authorizationId: receiptBillingAuthorizationId,
@@ -16573,6 +16580,7 @@ export async function updateInvoice(
           "No se pudo actualizar la recepción vinculada a la factura"
         );
       }
+      await refreshReceiptArticleCostDates(tx, invoice.receiptId);
     }
     const { syncInvoiceRetentionDocument } = await import("./retentionDocuments");
     await syncInvoiceRetentionDocument(tx, id);
@@ -16814,6 +16822,7 @@ export async function accountInvoice(params: {
     await createInvoiceRetentionDocument(tx, updated.id);
     const { captureAccountedInvoice } = await import("./erpSync/capture");
     await captureAccountedInvoice(tx, updated.id);
+    await confirmInvoiceArticleCosts(tx, updated.id, now);
     // The fully applied advance was retained throughout this correction.
     if (currentInvoice?.qualityOnlyReversal) return updated;
     const { applyAvailableAdvancesForPurchaseOrder } = await import(
@@ -17242,6 +17251,7 @@ export async function correctInvoiceReceiptFromInvoice(params: {
       })
       .where(eq(receipts.id, row.receipt.id))
       .returning();
+    await voidReceiptArticleCosts(tx, row.receipt.id, now);
 
     const [updatedInvoice] = await tx
       .update(invoices)

@@ -11,6 +11,15 @@ import {
   isProcurementApproverRole,
   isSuperintendentFamilyRole,
 } from "@shared/buildreq-roles";
+import { canViewArticleCosts } from "@shared/article-costs";
+import {
+  getArticleCostSubject,
+  getLatestArticleCosts,
+  listArticleCostHistory,
+  listLatestArticleCostsBySupplier,
+  type ArticleCostExecutor,
+  type ArticleLatestCost,
+} from "../articleCostHistory";
 
 const articleTypeSchema = z.union([z.literal(1), z.literal(2), z.literal(3)]);
 const articleDescriptionSchema = z
@@ -116,6 +125,30 @@ function assertCanCreateArticles(user: {
   }
 }
 
+function assertCanViewArticleCosts(user: {
+  role?: string | null;
+  buildreqRole?: string | null;
+}) {
+  assertCanReadArticles(user);
+  if (!canViewArticleCosts(user)) {
+    throw new TRPCError({
+      code: "FORBIDDEN",
+      message: "No tiene permisos para ver costos de artículos",
+    });
+  }
+}
+
+async function getArticleCostExecutor(): Promise<ArticleCostExecutor> {
+  const database = await db.getDb();
+  if (!database) {
+    throw new TRPCError({
+      code: "INTERNAL_SERVER_ERROR",
+      message: "No se pudieron consultar los costos. Intente nuevamente.",
+    });
+  }
+  return database;
+}
+
 async function assertActiveFinancialGroup(
   financialGroupCode?: string | null
 ) {
@@ -150,7 +183,73 @@ export const articlesRouter = router({
     )
     .query(async ({ ctx, input }) => {
       assertCanReadArticles(ctx.user);
-      return db.listArticles(input ?? {});
+      const result = await db.listArticles(input ?? {});
+      type ArticleListItem = (typeof result.items)[number] & {
+        lastCost?: ArticleLatestCost | null;
+      };
+      const items: ArticleListItem[] = result.items;
+      if (!canViewArticleCosts(ctx.user) || !items.length) {
+        return { ...result, items };
+      }
+      // Keep the catalog available if the optional last-cost lookup fails.
+      let latest = new Map<number, ArticleLatestCost>();
+      try {
+        latest = await getLatestArticleCosts(
+          await getArticleCostExecutor(),
+          items.map(item => item.id)
+        );
+      } catch (error) {
+        console.warn(
+          "[articles.list] No se pudo leer el último costo",
+          error instanceof Error ? error.name : "Error"
+        );
+      }
+      return {
+        ...result,
+        items: items.map(
+          (item): ArticleListItem => ({
+            ...item,
+            lastCost: latest.get(item.id) ?? null,
+          })
+        ),
+      };
+    }),
+
+  costHistory: protectedProcedure
+    .input(
+      z.object({
+        articleId: z.number().int().positive(),
+        supplierId: z.number().int().positive().nullish(),
+        page: z.number().int().min(1).optional(),
+        pageSize: z.number().int().min(1).max(100).optional(),
+      })
+    )
+    .query(async ({ ctx, input }) => {
+      assertCanViewArticleCosts(ctx.user);
+      const executor = await getArticleCostExecutor();
+      const article = await getArticleCostSubject(executor, input.articleId);
+      if (!article) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Artículo no encontrado",
+        });
+      }
+      const [latest, latestBySupplier, history] = await Promise.all([
+        getLatestArticleCosts(executor, [article.id]),
+        listLatestArticleCostsBySupplier(executor, article.id),
+        listArticleCostHistory(executor, {
+          articleId: article.id,
+          supplierId: input.supplierId ?? null,
+          page: input.page,
+          pageSize: input.pageSize,
+        }),
+      ]);
+      return {
+        article,
+        latest: latest.get(article.id) ?? null,
+        latestBySupplier,
+        history,
+      };
     }),
 
   update: protectedProcedure

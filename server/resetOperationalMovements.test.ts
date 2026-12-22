@@ -106,6 +106,7 @@ describe("reset-operational-movements", () => {
         `DELETE FROM "qualityRetentionReleases"`,
         `DELETE FROM "invoiceOtherCharges"`,
         `UPDATE "supplierFiscalDocumentRanges" SET "sourceInvoiceId" = NULL WHERE "sourceInvoiceId" IS NOT NULL`,
+        `DELETE FROM "articleCostHistory"`,
         `DELETE FROM "invoiceItems"`,
         `DELETE FROM "invoices"`,
         `DELETE FROM "receiptOtherCharges"`,

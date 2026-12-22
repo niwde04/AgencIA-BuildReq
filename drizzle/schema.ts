@@ -3429,3 +3429,4 @@ export {
   invoiceSettlementPolicies,
   invoiceSettlementSettings,
 } from "./invoice-settlement-schema";
+export { articleCostHistory } from "./article-cost-history-schema";

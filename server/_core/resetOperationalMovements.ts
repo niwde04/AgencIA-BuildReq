@@ -184,6 +184,10 @@ const COUNT_QUERIES: Array<{ key: string; query: string }> = [
     query: `SELECT count(*)::int AS "count" FROM "qualityRetentionReleases"`,
   },
   {
+    key: "articleCostHistory",
+    query: `SELECT count(*)::int AS "count" FROM "articleCostHistory"`,
+  },
+  {
     key: "invoiceItems",
     query: `SELECT count(*)::int AS "count" FROM "invoiceItems"`,
   },
@@ -250,6 +254,7 @@ const CLEANUP_STATEMENTS = [
   `DELETE FROM "invoiceRetentions"`,
   `DELETE FROM "invoiceOtherCharges"`,
   `UPDATE "supplierFiscalDocumentRanges" SET "sourceInvoiceId" = NULL WHERE "sourceInvoiceId" IS NOT NULL`,
+  `DELETE FROM "articleCostHistory"`,
   `DELETE FROM "invoiceItems"`,
   `DELETE FROM "invoices"`,
   `DELETE FROM "receiptOtherCharges"`,

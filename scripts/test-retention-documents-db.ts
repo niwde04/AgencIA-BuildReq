@@ -1,5 +1,6 @@
 /** Disposable PostgreSQL database; never executes fixtures against DATABASE_URL. */
 import "dotenv/config";
+import { installSupplierCreditSchema } from "./migrate-supplier-credits";
 import { Client } from "pg";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -63,6 +64,8 @@ async function main() {
     );
     await fixture.query(queueMigration);
     await fixture.query(queueMigration);
+    // Reversals and archival checks read the balances after supplier credits.
+    await installSupplierCreditSchema(fixture);
     await fixture.end();
     fixture = undefined;
     console.log(

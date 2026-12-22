@@ -1,4 +1,14 @@
 import { trpc } from "@/lib/trpc";
+import { ArticleCostHistoryDialog } from "@/components/ArticleCostHistoryDialog";
+import {
+  formatArticleCostDate,
+  formatArticleUnitCost,
+  isAvailableArticleCost,
+  type ArticleLatestCostView,
+} from "@/lib/article-costs";
+import { canViewArticleCosts } from "@shared/article-costs";
+import { roundDecimalAmount } from "@shared/money";
+import { isPurchaseOrderNonInventoryLine } from "@shared/receipt-inventory";
 import { buildDatedExcelFileName, downloadExcel } from "@/lib/excel-export";
 import {
   buildFixedAssetsExportColumns,
@@ -57,6 +67,7 @@ import {
 import {
   Download,
   Eye,
+  History,
   PackageSearch,
   Pencil,
   Plus,
@@ -112,7 +123,47 @@ type ArticleRecord = {
   updatedById?: number | null;
   createdBy?: AuditUser | null;
   updatedBy?: AuditUser | null;
+  lastCost?: ArticleLatestCostView | null;
 };
+
+function isInventoryArticle(article: ArticleRecord) {
+  return !isPurchaseOrderNonInventoryLine({ catalogItem: article });
+}
+
+function getLastCost(article: ArticleRecord) {
+  return isInventoryArticle(article) && isAvailableArticleCost(article.lastCost)
+    ? article.lastCost
+    : null;
+}
+
+function ArticleCostReference({ article }: { article: ArticleRecord }) {
+  const cost = getLastCost(article);
+  if (!cost) {
+    return <span className="text-sm text-muted-foreground">No disponible</span>;
+  }
+  return (
+    <>
+      <span className="flex flex-wrap items-center gap-1.5">
+        <span className="font-semibold tabular-nums">
+          {formatArticleUnitCost(cost.unitCostHnl)}
+          {cost.unit ? " / " + cost.unit : ""}
+        </span>
+        {cost.status === "provisional" && (
+          <Badge
+            variant="outline"
+            className="border-amber-300 text-amber-700 dark:text-amber-300"
+          >
+            Provisional
+          </Badge>
+        )}
+      </span>
+      <span className="text-xs font-normal text-muted-foreground [overflow-wrap:anywhere]">
+        {cost.supplierName || "Sin proveedor"} ·{" "}
+        {formatArticleCostDate(cost.effectiveDate)}
+      </span>
+    </>
+  );
+}
 
 type ProjectOption = {
   id: number;
@@ -311,12 +362,16 @@ export default function Articulos() {
   const [isExportingFixedAssets, setIsExportingFixedAssets] = useState(false);
   const exportInProgressRef = useRef(false);
   const isExportingAnyExcel = isExportingExcel || isExportingFixedAssets;
+  const [costHistoryArticleId, setCostHistoryArticleId] = useState<number | null>(
+    null
+  );
 
   const buildreqRole = (user as any)?.buildreqRole || "";
   const isProcurementApprover = isProcurementApproverRole(buildreqRole);
   const isPendingFixedAssetsView = location.startsWith(
     "/activos-fijos-pendientes"
   );
+  const canViewCosts = !isPendingFixedAssetsView && canViewArticleCosts(user);
   const canManage =
     !isProcurementApprover &&
     (user?.role === "admin" ||
@@ -438,7 +493,7 @@ export default function Articulos() {
   } =
     trpc.articles.list.useQuery(listInput, {
       placeholderData: (previousData) => previousData,
-      staleTime: 30_000,
+      staleTime: canViewCosts ? 0 : 30_000,
     });
 
   const { data: projectsData } = trpc.projects.list.useQuery({});
@@ -702,6 +757,35 @@ export default function Articulos() {
           { header: "Descripción", value: row => row.description, width: 42 },
           { header: "Grupo", value: row => row.itemGroup || "" },
           { header: "Unidad base", value: row => row.unit || "" },
+          ...(canViewCosts
+            ? [
+                {
+                  header: "Último costo (L)",
+                  value: (row: ArticleRecord) => {
+                    const cost = getLastCost(row);
+                    return cost ? roundDecimalAmount(cost.unitCostHnl, 4) : "";
+                  },
+                  numFmt: "0.0000",
+                  width: 16,
+                },
+                {
+                  header: "Proveedor del último costo",
+                  value: (row: ArticleRecord) => {
+                    const cost = getLastCost(row);
+                    return cost ? cost.supplierName || "Sin proveedor" : "";
+                  },
+                  width: 36,
+                },
+                {
+                  header: "Fecha del último costo",
+                  value: (row: ArticleRecord) => {
+                    const cost = getLastCost(row);
+                    return cost ? formatArticleCostDate(cost.effectiveDate) : "";
+                  },
+                  width: 18,
+                },
+              ]
+            : []),
           { header: "Código nivel 2", value: row => row.financialN2 ?? "" },
           { header: "Código nivel 4", value: row => row.financialN4 ?? "" },
           {
@@ -1053,6 +1137,11 @@ export default function Articulos() {
                       <th className="p-3 text-left text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                         Unidad base
                       </th>
+                      {canViewCosts && (
+                        <th className="min-w-[170px] p-3 text-left text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                          Último costo
+                        </th>
+                      )}
                       <th className="p-3 text-left text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                         Grupo financiero
                       </th>
@@ -1154,6 +1243,30 @@ export default function Articulos() {
                         <td className="p-3 text-xs text-muted-foreground">
                           {article.unit || "-"}
                         </td>
+                        {canViewCosts && (
+                          <td className="p-2">
+                            {isInventoryArticle(article) ? (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                data-testid={`article-last-cost-${article.id}`}
+                                aria-label={`Ver historial de costos de ${article.itemCode}`}
+                                className="h-auto w-full max-w-[230px] flex-col items-start gap-1 whitespace-normal p-2 text-left"
+                                onClick={() => setCostHistoryArticleId(article.id)}
+                              >
+                                <ArticleCostReference article={article} />
+                                <span className="flex items-center gap-1 text-xs text-primary">
+                                  <History aria-hidden="true" className="size-3" />
+                                  Ver historial
+                                </span>
+                              </Button>
+                            ) : (
+                              <span className="px-2 text-xs text-muted-foreground">
+                                No aplica
+                              </span>
+                            )}
+                          </td>
+                        )}
                         <td className="max-w-[360px] p-3 text-xs text-muted-foreground">
                           {article.financialGroupDescription || "-"}
                           {article.financialN4 && <div className="font-mono">N2 {article.financialN2} · N4 {article.financialN4}</div>}
@@ -1289,6 +1402,16 @@ export default function Articulos() {
           )}
         </CardContent>
       </Card>
+
+      {canViewCosts && costHistoryArticleId !== null && (
+        <ArticleCostHistoryDialog
+          articleId={costHistoryArticleId}
+          open
+          onOpenChange={open => {
+            if (!open) setCostHistoryArticleId(null);
+          }}
+        />
+      )}
 
       <Dialog
         open={createDialogOpen}
@@ -1522,6 +1645,14 @@ export default function Articulos() {
 
           {selectedArticle ? (
             <div className="space-y-4 pt-2">
+              {canViewCosts && isInventoryArticle(selectedArticle) && (
+                <section className="flex min-w-0 flex-col gap-1 rounded-md border bg-muted/20 p-3 text-sm">
+                  <h3 className="text-xs text-muted-foreground">
+                    Último costo unitario sin ISV
+                  </h3>
+                  <ArticleCostReference article={selectedArticle} />
+                </section>
+              )}
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 <div className="space-y-1">
                   <Label className="text-xs">

@@ -2,6 +2,7 @@ import { TRPCError } from "@trpc/server";
 import { sql } from "drizzle-orm";
 import { getDb } from "./db";
 import { assertContractualInvoiceReady } from "./contractualAdvances";
+import { reopenInvoiceArticleCosts } from "./articleCostHistory";
 
 type Database = NonNullable<Awaited<ReturnType<typeof getDb>>>;
 const migratedConnections = new WeakSet<Database>();
@@ -111,6 +112,7 @@ export async function revertInvoiceToTreasury(
         // the opening if its frozen amortization cannot pass the next review.
         await assertContractualInvoiceReady(tx, invoiceId);
       }
+      await reopenInvoiceArticleCosts(tx, invoiceId);
       return result.rows[0].result as {
         id: number;
         status: "pendiente_contabilizar";

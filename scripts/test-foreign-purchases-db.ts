@@ -609,6 +609,28 @@ async function exercise(client: Client) {
   assert.deepEqual(legacyApproved.rates, approved.rates);
   assert.deepEqual(legacyApproved.lines, approved.lines);
   assert.deepEqual(legacyApproved.totals, approved.totals);
+  // El costo de artículo corresponde a la línea completa, aunque se haya
+  // repartido entre proyectos y no haya invoiceItems de material en la semilla.
+  const definitiveCosts = async () =>
+    (
+      await client.query(`
+        SELECT h."receiptItemId", c."itemCode", h.currency, h.quantity,
+          h."exchangeRate", h."baseAmountHnl", h."chargesAmountHnl", h."unitCostHnl",
+          h."effectiveDate" = r."receiptDate" AS "receiptDateMatches",
+          EXISTS (
+            SELECT 1 FROM "foreignLandedCosts" f
+            WHERE f."receiptItemId" = h."receiptItemId"
+              AND date_trunc('milliseconds', f."postedAt" AT TIME ZONE 'UTC')
+                = date_trunc('milliseconds', h."confirmedAt")
+          ) AS "postingDateMatches"
+        FROM "articleCostHistory" h
+        LEFT JOIN "sapCatalog" c ON c.id = h."articleId"
+        LEFT JOIN receipts r ON r.id = h."receiptId"
+        WHERE h.status = 'definitivo'
+        ORDER BY h."receiptItemId"
+      `)
+    ).rows;
+  assert.deepEqual(await definitiveCosts(), []);
   const confirmation = {
     id,
     revision: approved.revision,
@@ -627,6 +649,33 @@ async function exercise(client: Client) {
   assert.equal(legacyPosted.legacyInvoices, true);
   assert.deepEqual(legacyPosted.invoices, legacyApproved.invoices);
   assert.deepEqual(legacyPosted.lines, legacyApproved.lines);
+  const usdCosts = [
+    {
+      receiptItemId: 1,
+      itemCode: "W",
+      currency: "USD",
+      quantity: "100.00",
+      exchangeRate: "26.50000000",
+      baseAmountHnl: "265000.0000",
+      chargesAmountHnl: "21344.4900",
+      unitCostHnl: "2863.44490000",
+      receiptDateMatches: true,
+      postingDateMatches: true,
+    },
+    {
+      receiptItemId: 2,
+      itemCode: "B",
+      currency: "USD",
+      quantity: "100.00",
+      exchangeRate: "27.10000000",
+      baseAmountHnl: "542000.0000",
+      chargesAmountHnl: "43655.5100",
+      unitCostHnl: "5856.55510000",
+      receiptDateMatches: true,
+      postingDateMatches: true,
+    },
+  ];
+  assert.deepEqual(await definitiveCosts(), usdCosts);
   await client.query(`
     INSERT INTO "treasuryPaymentBatches"(id,"batchNumber","projectId",currency,"requestedPaymentDate","createdById") VALUES(1,'TRANSFER-1',1,'HNL','2026-12-10',1);
     INSERT INTO "treasuryPaymentItems"(id,"batchId","invoiceId","supplierCode","supplierName","invoiceDocumentNumber",currency,"invoiceNetPayable","requestedAmount")
@@ -884,6 +933,7 @@ async function exercise(client: Client) {
     note: "",
   });
   const pending = await adminCaller.shipment({ id: hnl.id });
+  assert.deepEqual(await definitiveCosts(), usdCosts);
   await adminCaller.transition({
     id: hnl.id,
     revision: pending.revision,
@@ -894,6 +944,30 @@ async function exercise(client: Client) {
   const postedByAdmin = await ops.getShipment(accounting, hnl.id);
   assert.equal(postedByAdmin.status, "posted");
   assert.equal(postedByAdmin.events.at(-1)?.actorId, superuser.id);
+  const expectedCosts = [
+    ...usdCosts,
+    ...[4, 6].map(receiptItemId => ({
+      receiptItemId,
+      itemCode: "W",
+      currency: "HNL",
+      quantity: "1.00",
+      exchangeRate: "1.00000000",
+      baseAmountHnl: "5.0000",
+      chargesAmountHnl: "0.0000",
+      unitCostHnl: "5.00000000",
+      receiptDateMatches: true,
+      postingDateMatches: true,
+    })),
+  ];
+  assert.deepEqual(await definitiveCosts(), expectedCosts);
+  const { backfillArticleCostHistory } = await import(
+    "../server/articleCostHistory"
+  );
+  await client.query('DELETE FROM "articleCostHistory"');
+  await backfillArticleCostHistory(database, { apply: true });
+  assert.deepEqual(await definitiveCosts(), expectedCosts);
+  await backfillArticleCostHistory(database, { apply: true });
+  assert.deepEqual(await definitiveCosts(), expectedCosts);
   assert.deepEqual(await stock(), physicalStock);
   const { exerciseServiceInvoicesWithoutReview } = await import(
     "./test-virtual-invoice-consumption-db"

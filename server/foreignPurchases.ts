@@ -23,6 +23,7 @@ import {
   type ConsolidatedShipmentInvoices,
 } from "../shared/foreign-shipment-invoices";
 import { getDb } from "./db";
+import { recordLandedArticleCosts } from "./articleCostHistory";
 import type { PageInput } from "./paginatedLists";
 import {
   canAccessProject,
@@ -1144,6 +1145,7 @@ export async function transition(
     }
     await tx.execute(sql`UPDATE public."foreignShipments" SET status=${action.to},revision=revision+1,"updatedAt"=now(),
       snapshot=${input.action === "submit" ? JSON.stringify(data) : input.action === "return" ? null : s.snapshot ? JSON.stringify(s.snapshot) : null}::jsonb WHERE id=${s.id}`);
+    if (input.action === "post") await recordLandedArticleCosts(tx, s.id);
     const note =
       input.action === "post"
         ? "Se confirmaron las tasas, los cargos y el total del embarque aprobado. " +

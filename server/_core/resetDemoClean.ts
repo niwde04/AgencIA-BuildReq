@@ -128,6 +128,7 @@ const COUNT_QUERIES: Array<{ key: string; query: string }> = [
     query: `SELECT count(*)::int AS "count" FROM "remissionGuides"`,
   },
   { key: "receipts", query: `SELECT count(*)::int AS "count" FROM "receipts"` },
+  { key: "articleCostHistory", query: `SELECT count(*)::int AS "count" FROM "articleCostHistory"` },
   {
     key: "receiptItems",
     query: `SELECT count(*)::int AS "count" FROM "receiptItems"`,
@@ -236,6 +237,7 @@ const CLEANUP_STATEMENTS = [
   `DELETE FROM "treasuryPaymentItems"`,
   `DELETE FROM "treasuryPaymentBatches"`,
   `DELETE FROM "qualityRetentionReleases"`,
+  `DELETE FROM "articleCostHistory"`,
   `DELETE FROM "receiptItems"`,
   `DELETE FROM "receipts"`,
   `DELETE FROM "reverseLogisticsItems"`,

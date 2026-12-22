@@ -24,6 +24,8 @@
     "test:foreign-stock:db": "tsx scripts/test-foreign-receipt-stock-db.ts",
     "db:migrate-foreign-purchases": "tsx scripts/migrate-foreign-purchases.ts",
     "db:migrate-article-isv-retention": "tsx scripts/migrate-article-isv-retention.ts",
+    "db:migrate-article-cost-history": "tsx scripts/migrate-article-cost-history.ts",
+    "db:backfill-article-cost-history": "tsx scripts/backfill-article-cost-history.ts",
     "test:article-isv-retention:db": "tsx scripts/test-article-isv-retention-db.ts",
     "db:migrate-secondary-financial-groups": "tsx scripts/migrate-secondary-financial-groups.ts",
     "test:secondary-financial-groups:db": "tsx scripts/test-secondary-financial-groups-db.ts",

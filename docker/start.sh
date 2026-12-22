@@ -7,6 +7,7 @@ if [ "${RUN_DB_PUSH:-false}" = "true" ]; then
 fi
 
 pnpm db:migrate-article-isv-retention
+pnpm db:migrate-article-cost-history
 if [ -n "${FOREIGN_MIGRATION_EXPECT_HOST:-}" ]; then
   pnpm db:migrate-foreign-purchases
 fi
