@@ -23,6 +23,7 @@ import {
   type ConsolidatedShipmentInvoices,
 } from "../shared/foreign-shipment-invoices";
 import { getDb } from "./db";
+import type { PageInput } from "./paginatedLists";
 import {
   canAccessProject,
   getProjectScopeIds,
@@ -520,6 +521,50 @@ export async function listShipments(user: Actor, search = "", page = 1) {
     WHERE s.reference ILIKE ${"%" + search + "%"} AND ${canSeeShipment(user, sql`s.id`)} ORDER BY s.id DESC LIMIT 25 OFFSET ${(page - 1) * 25}`
   );
 }
+export async function pendingAccounting(
+  user: Actor,
+  { search, page: requestedPage = 1, pageSize = 10 }: PageInput = {}
+) {
+  requireCap(user, "post");
+  const q = await db();
+  const pending = sql`s.status='approved' AND ${canSeeShipment(user, sql`s.id`)}`;
+  const matches = search
+    ? sql`strpos(lower(s.reference),lower(${search}))>0`
+    : sql`true`;
+  return q.transaction(
+    async tx => {
+      const [{ total, totalAll }] = await rows<{
+        total: number;
+        totalAll: number;
+      }>(
+        tx,
+        sql`SELECT count(*)::int AS "totalAll",count(*) FILTER (WHERE ${matches})::int AS total
+        FROM public."foreignShipments" s WHERE ${pending}`
+      );
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      const page = Math.min(requestedPage, totalPages);
+      if (!total)
+        return { items: [], total, totalAll, page, pageSize, totalPages };
+      const items = await rows<{
+        id: number;
+        reference: string;
+        updatedAt: string;
+        receiptCount: number;
+        totalHnl: string | null;
+      }>(
+        tx,
+        sql`SELECT s.id,s.reference,
+          to_char(s."updatedAt" AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "updatedAt",
+          (SELECT count(*)::int FROM public."foreignShipmentReceipts" sr WHERE sr."shipmentId"=s.id) AS "receiptCount",
+          s.snapshot #>> '{totals,totalHnl}' AS "totalHnl"
+        FROM public."foreignShipments" s WHERE ${pending} AND ${matches}
+        ORDER BY s."updatedAt",s.id LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`
+      );
+      return { items, total, totalAll, page, pageSize, totalPages };
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" }
+  );
+}
 async function header(q: Executor, user: Actor, id: number, lock = false) {
   const [s] = await rows<HeadRow>(
     q,
@@ -1015,7 +1060,7 @@ export async function transition(
   requireCap(user, input.action === "return" ? "read" : action.cap);
   if (input.action === "post" && input.confirmAmounts !== true)
     fail(
-      "Contabilidad debe confirmar expresamente la tasa, los cargos y el total del embarque."
+      "Debe confirmar expresamente la tasa, los cargos y el total del embarque."
     );
   const q = await db();
   return q.transaction(async tx => {
@@ -1101,7 +1146,7 @@ export async function transition(
       snapshot=${input.action === "submit" ? JSON.stringify(data) : input.action === "return" ? null : s.snapshot ? JSON.stringify(s.snapshot) : null}::jsonb WHERE id=${s.id}`);
     const note =
       input.action === "post"
-        ? "Contabilidad confirmó las tasas, los cargos y el total de la instantánea aprobada. " +
+        ? "Se confirmaron las tasas, los cargos y el total del embarque aprobado. " +
           input.note
         : input.note;
     await event(tx, s.id, s.revision + 1, input.action, user.id, note);

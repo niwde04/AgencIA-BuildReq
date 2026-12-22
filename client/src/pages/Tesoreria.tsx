@@ -1,5 +1,7 @@
 import { canReadRetentionDocuments } from "@shared/retention-documents";
 import { InvoiceAccountingQueue } from "@/components/InvoiceAccountingQueue";
+import { ShipmentAccountingQueue } from "@/components/foreign-purchases/ShipmentAccountingQueue";
+import { foreignPurchaseCapabilities } from "@shared/foreign-purchases";
 import { useEffect, useMemo, useState } from "react";
 import { useLocation, useSearch } from "wouter";
 import { SupplierRefundDialog } from "@/components/SupplierCreditActions";
@@ -3701,6 +3703,7 @@ function BatchDetailDialog({
 }
 
 export default function Tesoreria() {
+  const { user } = useAuth();
   const utils = trpc.useUtils();
   const [, setLocation] = useLocation();
   const urlSearch = useSearch();
@@ -4409,6 +4412,8 @@ export default function Tesoreria() {
         canAccount={settingsQuery.data.permissions.canAccountInvoices}
         canReject={settingsQuery.data.permissions.canAccount}
       />
+
+      {foreignPurchaseCapabilities(user).post && <ShipmentAccountingQueue />}
 
       <Card className="order-[-1] min-w-0">
         <Accordion

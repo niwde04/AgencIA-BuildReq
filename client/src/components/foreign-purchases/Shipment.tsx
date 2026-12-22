@@ -880,7 +880,15 @@ function CostDetails({ s }: { s: Shipment }) {
   );
 }
 
-function StateActions({ s, onEdit }: { s: Shipment; onEdit: () => void }) {
+function StateActions({
+  s,
+  onEdit,
+  onComplete,
+}: {
+  s: Shipment;
+  onEdit?: () => void;
+  onComplete?: () => void;
+}) {
   const [action, setAction] = useState<Action | null>(null);
   const [note, setNote] = useState("");
   const [confirmed, setConfirmed] = useState(false);
@@ -892,11 +900,19 @@ function StateActions({ s, onEdit }: { s: Shipment; onEdit: () => void }) {
       await Promise.all([
         utils.foreignPurchases.shipment.invalidate({ id: s.id }),
         utils.foreignPurchases.list.invalidate(),
+        utils.foreignPurchases.pendingAccounting.invalidate(),
         utils.foreignPurchases.order.invalidate(),
       ]);
       setAction(null);
       setNote("");
       toast.success("Estado de la nacionalización actualizado");
+      onComplete?.();
+    },
+    onError: error => {
+      if (error.data?.code === "CONFLICT") {
+        void utils.foreignPurchases.shipment.invalidate({ id: s.id });
+        void utils.foreignPurchases.pendingAccounting.invalidate();
+      }
     },
   });
   const choices: Action[] = [];
@@ -908,7 +924,7 @@ function StateActions({ s, onEdit }: { s: Shipment; onEdit: () => void }) {
   return (
     <>
       <div className="flex flex-wrap gap-2">
-        {s.status === "draft" && s.capabilities.prepare && (
+        {onEdit && s.status === "draft" && s.capabilities.prepare && (
           <Button variant="outline" onClick={onEdit}>
             Editar borrador
           </Button>
@@ -1078,6 +1094,34 @@ function StateActions({ s, onEdit }: { s: Shipment; onEdit: () => void }) {
           )}
         </DialogContent>
       </Dialog>
+    </>
+  );
+}
+
+export function ShipmentAccountingReview({
+  id,
+  onComplete,
+}: {
+  id: number;
+  onComplete: () => void;
+}) {
+  const q = trpc.foreignPurchases.shipment.useQuery({ id });
+  if (q.isLoading) return <p role="status">Cargando nacionalización…</p>;
+  if (!q.data || q.error)
+    return (
+      <LoadError
+        message={q.error?.message ?? "No se encontró la nacionalización."}
+        retry={q.refetch}
+      />
+    );
+  if (q.data.status !== "approved")
+    return (
+      <p role="status">Este embarque ya salió de la lista de pendientes.</p>
+    );
+  return (
+    <>
+      <StateActions s={q.data} onComplete={onComplete} />
+      <CostDetails s={q.data} />
     </>
   );
 }

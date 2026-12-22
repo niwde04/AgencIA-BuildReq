@@ -80,7 +80,7 @@ async function exercise(client: Client) {
   const { foreignPurchasesRouter } = await import(
     "../server/routers/foreignPurchases"
   );
-  const caller = (user: typeof preparer | null) =>
+  const caller = (user: Parameters<typeof ops.getCapabilities>[0] | null) =>
     foreignPurchasesRouter.createCaller({
       user,
     } as import("../server/_core/context").TrpcContext);
@@ -367,6 +367,14 @@ async function exercise(client: Client) {
   await assert.rejects(ops.getShipment(restricted, id), /otro proyecto/);
   assert.equal((await ops.listShipments(restricted)).length, 0);
   assert.equal((await ops.listShipments(central)).length, 1);
+  const adminCaller = caller(superuser);
+  const accountingCaller = caller(accounting);
+  await assert.rejects(caller(null).pendingAccounting(), {
+    code: "UNAUTHORIZED",
+  });
+  await assert.rejects(caller(central).pendingAccounting(), forbidden);
+  await assert.rejects(caller(restricted).pendingAccounting(), forbidden);
+  assert.equal((await accountingCaller.pendingAccounting()).total, 0);
   const saved = await ops.getShipment(preparer, id);
   assert.deepEqual(saved.totals, {
     baseHnl: "807000.00",
@@ -449,12 +457,33 @@ async function exercise(client: Client) {
     /permiso/
   );
   assert.equal((await ops.getShipment(accounting, id)).status, "approved");
+  const queue = await accountingCaller.pendingAccounting({
+    search: " em-0 ",
+    page: 2,
+    pageSize: 1,
+  });
+  assert.equal(queue.total, 1);
+  assert.equal(queue.page, 1);
+  assert.equal(queue.totalPages, 1);
+  assert.equal(queue.items.length, 1);
+  const [entry] = queue.items;
+  assert.equal(entry.id, id);
+  assert.equal(entry.reference, draft.reference);
+  assert.equal(entry.totalHnl, saved.totals.totalHnl);
+  assert.equal(entry.receiptCount, 2);
+  assert.equal(new Date(entry.updatedAt).toISOString(), entry.updatedAt);
+  assert.deepEqual((await adminCaller.pendingAccounting()).items, queue.items);
+  const noMatches = await adminCaller.pendingAccounting({ search: "EM-02" });
+  assert.equal(noMatches.total, 0);
+  assert.equal(noMatches.totalAll, 1);
+  assert.deepEqual(noMatches.items, []);
   await ops.transition(accounting, {
     id,
     revision: 2,
     action: "return",
     note: "Revisar cargos",
   });
+  assert.equal((await adminCaller.pendingAccounting()).total, 0);
   await ops.transition(preparer, {
     id,
     revision: 3,
@@ -468,20 +497,28 @@ async function exercise(client: Client) {
     client.query(`UPDATE receipts SET status='anulada' WHERE id=1`),
     /nacionalización/
   );
-  await assert.rejects(
-    ops.transition(superuser, {
-      id,
-      revision: 4,
-      action: "post",
-      note: "",
-      confirmAmounts: true,
-    }),
-    /permiso/
-  );
-  await assert.rejects(
-    ops.transition(accounting, { id, revision: 4, action: "post", note: "" }),
-    /confirmar/
-  );
+  for (const actor of [
+    central,
+    preparer,
+    { ...superuser, buildreqRole: "gerente" },
+    { ...superuser, buildreqRole: "superintendente_aprobador" },
+  ])
+    await assert.rejects(
+      ops.transition(actor, {
+        id,
+        revision: 4,
+        action: "post",
+        note: "",
+        confirmAmounts: true,
+      }),
+      forbidden
+    );
+  assert.equal((await adminCaller.shipment({ id })).capabilities.post, true);
+  for (const actor of [accounting, superuser])
+    await assert.rejects(
+      ops.transition(actor, { id, revision: 4, action: "post", note: "" }),
+      /confirmar/
+    );
   await assert.rejects(
     client.query(`UPDATE invoices SET status='registrada' WHERE id=1`),
     /confirmar los importes/
@@ -500,12 +537,15 @@ async function exercise(client: Client) {
     /primero a revisión/
   );
   await client.query(`UPDATE invoices SET status='revisada' WHERE id=1`);
-  await ops.transition(accounting, {
+  await adminCaller.transition({
     id,
     revision: 4,
     action: "return",
     note: "Revisar valoración",
   });
+  const returned = await adminCaller.shipment({ id });
+  assert.equal(returned.status, "draft");
+  assert.equal(returned.events.at(-1)?.actorId, superuser.id);
   await ops.transition(preparer, {
     id,
     revision: 5,
@@ -553,6 +593,10 @@ async function exercise(client: Client) {
   );
   const legacyApproved = await ops.getShipment(accounting, id);
   assert.equal(legacyApproved.status, "approved");
+  assert.equal(
+    (await accountingCaller.pendingAccounting()).items[0].totalHnl,
+    saved.totals.totalHnl
+  );
   assert.equal(legacyApproved.legacyInvoices, true);
   assert.equal(legacyApproved.invoiceRegistrationRequired, false);
   assert.deepEqual(legacyApproved.invoices.supplier, []);
@@ -577,6 +621,7 @@ async function exercise(client: Client) {
     ops.transition(accounting, confirmation),
   ]);
   assert(posted.every(r => r.status === "posted"));
+  assert.equal((await accountingCaller.pendingAccounting()).total, 0);
   const legacyPosted = await ops.getShipment(accounting, id);
   assert.equal(legacyPosted.status, "posted");
   assert.equal(legacyPosted.legacyInvoices, true);
@@ -830,10 +875,25 @@ async function exercise(client: Client) {
     note: "Completar facturas",
   });
   await ops.saveShipment(preparer, { ...hnlInput, id: hnl.id, revision: 5 });
-  assert.equal(
-    (await ops.getShipment(preparer, hnl.id)).invoiceRegistrationRequired,
-    false
-  );
+  const corrected = await ops.getShipment(preparer, hnl.id);
+  assert.equal(corrected.invoiceRegistrationRequired, false);
+  await ops.transition(preparer, {
+    id: hnl.id,
+    revision: corrected.revision,
+    action: "submit",
+    note: "",
+  });
+  const pending = await adminCaller.shipment({ id: hnl.id });
+  await adminCaller.transition({
+    id: hnl.id,
+    revision: pending.revision,
+    action: "post",
+    confirmAmounts: true,
+    note: "Importes verificados",
+  });
+  const postedByAdmin = await ops.getShipment(accounting, hnl.id);
+  assert.equal(postedByAdmin.status, "posted");
+  assert.equal(postedByAdmin.events.at(-1)?.actorId, superuser.id);
   assert.deepEqual(await stock(), physicalStock);
   const { exerciseServiceInvoicesWithoutReview } = await import(
     "./test-virtual-invoice-consumption-db"

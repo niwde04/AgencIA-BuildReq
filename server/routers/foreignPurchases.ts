@@ -65,6 +65,19 @@ export const foreignPurchasesRouter = router({
         operations.listShipments(ctx.user, input?.search, input?.page)
       )
     ),
+  pendingAccounting: protectedProcedure
+    .input(
+      z
+        .object({
+          search,
+          page: z.number().int().min(1).max(100000).optional(),
+          pageSize: z.number().int().min(1).max(100).optional(),
+        })
+        .optional()
+    )
+    .query(({ ctx, input }) =>
+      guard(() => operations.pendingAccounting(ctx.user, input))
+    ),
   shipment: protectedProcedure
     .input(id)
     .query(({ ctx, input }) =>

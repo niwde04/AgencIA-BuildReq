@@ -9,7 +9,7 @@ export function foreignPurchaseCapabilities(user?: Role | null) {
   const review = admin;
   const central = role === "administracion_central";
   const prepare = admin || central || role === "administrador_proyecto";
-  const post = role === "contable";
+  const post = admin || role === "contable";
   return {
     read:
       prepare ||
@@ -20,7 +20,7 @@ export function foreignPurchaseCapabilities(user?: Role | null) {
     prepare,
     review,
     post,
-    manageTags: admin || central || post,
+    manageTags: central || post,
   };
 }
 export const foreignId = z.number().int().positive().max(2147483647);
