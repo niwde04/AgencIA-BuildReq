@@ -19,6 +19,7 @@ import {
   ConsumptionEditor,
   DistributionList,
   consumptionAmount,
+  consumptionQuantity,
 } from "@/components/foreign-purchases/ConsumptionEditor";
 import { selectClass } from "@/components/foreign-purchases/common";
 
@@ -193,7 +194,9 @@ function CloseContents({
                         </Badge>
                       )}
                     </td>
-                    <td className="p-3">{Number(l.quantity)}</td>
+                    <td className="whitespace-nowrap p-3 tabular-nums">
+                      {consumptionQuantity(l.quantity)}
+                    </td>
                     <td className="whitespace-nowrap p-3">
                       {amount(l.costHnl)}
                     </td>
@@ -201,12 +204,14 @@ function CloseContents({
                       <DistributionList
                         distribution={l.planned}
                         names={names}
+                        formatQuantity={consumptionQuantity}
                       />
                     </td>
                     <td className="p-3">
                       <DistributionList
                         distribution={l.consumption}
                         names={names}
+                        formatQuantity={consumptionQuantity}
                       />
                     </td>
                     <td className="p-3">

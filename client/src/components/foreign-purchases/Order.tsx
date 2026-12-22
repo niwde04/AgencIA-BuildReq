@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link } from "wouter";
 import { Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
+import { formatDecimalAmount, hasAtMostDecimalPlaces } from "@shared/money";
 import { trpc } from "@/lib/trpc";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { Button } from "@/components/ui/button";
@@ -23,6 +24,11 @@ type Splits = Record<number, Split[]>;
 const completedReceipt = (r: { status: string }) =>
   ["parcial", "completa", "cierre_incompleto"].includes(r.status);
 
+function splitInput(mode: "quantity" | "percentage", value: string) {
+  if (mode !== "quantity" || !hasAtMostDecimalPlaces(value, 2)) return value;
+  return formatDecimalAmount(value, { useGrouping: false });
+}
+
 function Distribution({ data }: { data: OrderDetail }) {
   const utils = trpc.useUtils();
   const saved = data.allocations;
@@ -33,7 +39,7 @@ function Distribution({ data }: { data: OrderDetail }) {
         const initial = existing.map((a, index) => ({
           key: index,
           projectId: String(a.projectId),
-          value: a.value,
+          value: splitInput(line.mode, a.value),
         }));
         return [line.id, initial];
       })
@@ -103,7 +109,9 @@ function Distribution({ data }: { data: OrderDetail }) {
           "El reparto de " +
             line.itemName +
             " debe sumar " +
-            numberValue(expected) +
+            (line.mode === "percentage"
+              ? "100"
+              : formatDecimalAmount(expected)) +
             (line.mode === "percentage" ? " %." : " " + (line.unit ?? "") + ".")
         );
         return;
@@ -112,7 +120,7 @@ function Distribution({ data }: { data: OrderDetail }) {
         allocations.push({
           orderItemId: line.id,
           projectId: Number(row.projectId),
-          value: row.value,
+          value: splitInput(line.mode, row.value),
         });
     }
     try {
@@ -191,7 +199,7 @@ function Distribution({ data }: { data: OrderDetail }) {
                                 value:
                                   line.mode === "percentage"
                                     ? "100"
-                                    : String(Number(line.quantity)),
+                                    : splitInput(line.mode, line.quantity),
                               },
                             ]
                           : []
@@ -205,7 +213,7 @@ function Distribution({ data }: { data: OrderDetail }) {
                 {line.mode === "percentage"
                   ? "Distribuir el 100 % del servicio"
                   : "Cantidad de la orden · " +
-                    numberValue(line.quantity) +
+                    formatDecimalAmount(line.quantity) +
                     " " +
                     (line.unit ?? "")}
               </p>
@@ -221,6 +229,13 @@ function Distribution({ data }: { data: OrderDetail }) {
               ).map((row, index) => {
                 const list = rows[line.id];
                 const projectId = Number(row.projectId);
+                const setValue = (value: string) => {
+                  if (value === row.value) return;
+                  update(
+                    line.id,
+                    list.map((r, i) => (i === index ? { ...r, value } : r))
+                  );
+                };
                 return (
                   <div
                     key={row.key}
@@ -272,19 +287,14 @@ function Distribution({ data }: { data: OrderDetail }) {
                     >
                       <Input
                         type="number"
+                        inputMode="decimal"
                         step={line.mode === "percentage" ? "0.0001" : "0.01"}
                         min={line.mode === "percentage" ? "0.0001" : "0.01"}
                         required
                         value={row.value}
-                        onChange={event =>
-                          update(
-                            line.id,
-                            list.map((r, i) =>
-                              i === index
-                                ? { ...r, value: event.target.value }
-                                : r
-                            )
-                          )
+                        onChange={event => setValue(event.target.value)}
+                        onBlur={() =>
+                          setValue(splitInput(line.mode, row.value))
                         }
                       />
                     </Field>
@@ -480,7 +490,8 @@ export function ForeignOrder({ id }: { id: number }) {
           d.allocations.some(a => a.orderItemId === line.id)
       ) && (
         <p className="text-sm text-muted-foreground">
-          El costo por proyecto se ajusta al cierre del mes en Cierre de bodega virtual.
+          El costo por proyecto se ajusta al cierre del mes en Cierre de bodega
+          virtual.
         </p>
       )}
       {material && <Transit data={d} />}

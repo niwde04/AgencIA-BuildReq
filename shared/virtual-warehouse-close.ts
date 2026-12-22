@@ -81,6 +81,7 @@ export function closeTotalsByProject(
     ),
   };
 }
+export const closeQuantityPattern = /^\d{1,12}(?:\.\d{1,2})?$/;
 const positive = z
   .string()
   .trim()
@@ -102,15 +103,22 @@ export const closeSaveInput = closeKeyInput.extend({
     .max(1000),
   lines: z
     .array(
-      z.object({
-        sourceType: z.enum(CLOSE_SOURCE_TYPES),
-        sourceId: foreignId,
-        mode: z.enum(["quantity", "percentage"]),
-        allocations: z
-          .array(z.object({ projectId: foreignId, value: positive }))
-          .min(1)
-          .max(4000),
-      })
+      z
+        .object({
+          sourceType: z.enum(CLOSE_SOURCE_TYPES),
+          sourceId: foreignId,
+          mode: z.enum(["quantity", "percentage"]),
+          allocations: z
+            .array(z.object({ projectId: foreignId, value: positive }))
+            .min(1)
+            .max(4000),
+        })
+        .refine(
+          line =>
+            line.mode === "percentage" ||
+            line.allocations.every(a => closeQuantityPattern.test(a.value)),
+          "La cantidad consumida admite hasta dos decimales."
+        )
     )
     .min(1)
     .max(4000),

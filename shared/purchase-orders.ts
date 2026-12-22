@@ -812,10 +812,14 @@ export function getPurchaseOrderFiscalSummaryRows(
 
 export function formatPurchaseOrderCurrency(
   value: string | number | null | undefined,
-  currency: PurchaseCurrency = "HNL"
+  currency: PurchaseCurrency = "HNL",
+  display: "symbol" | "narrowSymbol" = "symbol"
 ) {
   const amount = roundPurchaseOrderDisplayMoney(value);
-  const symbol = getPurchaseCurrencySymbol(currency);
+  const symbol =
+    display === "narrowSymbol" && currency === "USD"
+      ? "$"
+      : getPurchaseCurrencySymbol(currency);
   const formatted = new Intl.NumberFormat("es-HN", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,

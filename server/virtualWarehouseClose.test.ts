@@ -118,6 +118,23 @@ describe("validación del cierre", () => {
     ],
   };
 
+  it.each([
+    ["quantity", "113.47", true],
+    ["quantity", "0.01", true],
+    ["quantity", "0.00", false],
+    ["quantity", "113.471", false],
+    ["percentage", "33.3333", true],
+    ["percentage", "33.33333", false],
+  ])("valida la precisión de %s con el valor %s", (mode, value, valid) => {
+    const result = closeSaveInput.safeParse({
+      ...key,
+      revision: 0,
+      note: "Consumo del mes",
+      lines: [{ ...line, mode, allocations: [{ projectId: 7, value }] }],
+    });
+    expect(result.success).toBe(valid);
+  });
+
   it("acepta la bodega o el cierre de servicios sin bodega", () => {
     expect(closeKeyInput.safeParse(key).success).toBe(true);
     expect(closeKeyInput.safeParse({ ...key, warehouseId: null }).success).toBe(true);

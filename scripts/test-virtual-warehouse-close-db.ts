@@ -185,6 +185,21 @@ async function exercise(client: Client) {
     await assert.rejects(
       ops.save(admin, {
         ...input,
+        lines: [
+          {
+            ...edit,
+            allocations: [
+              { projectId: 1, value: "2.001" },
+              { projectId: 2, value: "1.999" },
+            ],
+          },
+        ],
+      }),
+      /dos decimales/
+    );
+    await assert.rejects(
+      ops.save(admin, {
+        ...input,
         lines: [{ ...edit, allocations: [{ projectId: 1, value: "3" }] }],
       }),
       {

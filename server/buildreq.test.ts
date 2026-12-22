@@ -489,6 +489,18 @@ describe("BuildReq - Purchase order tax helpers", () => {
     expect(formatPurchaseOrderCurrency("1234.5", "HNL")).toBe("L 1,234.50");
     expect(formatPurchaseOrderCurrency("1234.5", "USD")).toBe("US$ 1,234.50");
   });
+
+  it("muestra los importes de la OC con el símbolo corto sin convertirlos", () => {
+    expect(formatPurchaseOrderCurrency(10000, "USD", "narrowSymbol")).toBe(
+      "$ 10,000.00"
+    );
+    expect(formatPurchaseOrderCurrency(0, "USD", "narrowSymbol")).toBe(
+      "$ 0.00"
+    );
+    expect(formatPurchaseOrderCurrency(10000, "HNL", "narrowSymbol")).toBe(
+      "L 10,000.00"
+    );
+  });
 });
 
 // ============================================================

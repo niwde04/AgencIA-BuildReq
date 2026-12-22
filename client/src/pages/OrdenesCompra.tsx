@@ -1609,6 +1609,11 @@ export default function OrdenesCompra() {
   const canEditOrderStructure =
     canManagePurchaseOrders &&
     isPurchaseOrderDraftLike(orderStatus, orderApprovalStatus);
+  const displayCurrency =
+    canEditOrderStructure && !newOrderDialogOpen
+      ? currencyDraft.currency
+      : orderCurrency;
+  const hasPendingCurrencyChange = displayCurrency !== orderCurrency;
   const canEditContractTerms = canEditOrderStructure;
   const canEditNewOrderContract = newOrderDialogOpen && canCreatePurchaseOrder;
   const canEditContractSetup = canEditNewOrderContract || canEditOrderStructure;
@@ -4652,13 +4657,15 @@ export default function OrdenesCompra() {
                             <td className="p-3 text-right align-middle font-semibold sm:p-4">
                               {formatPurchaseOrderCurrency(
                                 lineAmounts.taxAmount,
-                                currencyDraft.currency
+                                currencyDraft.currency,
+                                "narrowSymbol"
                               )}
                             </td>
                             <td className="p-3 text-right align-middle font-semibold sm:p-4">
                               {formatPurchaseOrderCurrency(
                                 lineAmounts.total,
-                                currencyDraft.currency
+                                currencyDraft.currency,
+                                "narrowSymbol"
                               )}
                             </td>
                           </tr>
@@ -5461,7 +5468,11 @@ export default function OrdenesCompra() {
                       Total final
                     </p>
                     <p className="mt-1 text-lg font-semibold">
-                      {formatPurchaseOrderCurrency(orderTotal, orderCurrency)}
+                      {formatPurchaseOrderCurrency(
+                        orderTotal,
+                        displayCurrency,
+                        "narrowSymbol"
+                      )}
                     </p>
                   </div>
                   {PROCUREMENT_APPROVALS_ENABLED ? (
@@ -5516,6 +5527,13 @@ export default function OrdenesCompra() {
                           ? ` · 1 USD = ${currencyDraft.exchangeRate} HNL`
                           : ""}
                       </p>
+                      {hasPendingCurrencyChange && (
+                        <p role="status" className="mt-1 text-sm text-amber-800">
+                          La OC sigue guardada en {orderCurrency}. Pulsa «Guardar
+                          moneda» para aplicar {displayCurrency} al PDF y a la
+                          emisión.
+                        </p>
+                      )}
                     </div>
                     {canEditOrderStructure ? (
                       <Button
@@ -6181,7 +6199,8 @@ export default function OrdenesCompra() {
                               <div className="whitespace-nowrap text-base font-semibold sm:text-lg">
                                 {formatPurchaseOrderCurrency(
                                   lineAmounts.taxAmount,
-                                  detail.purchaseOrder.currency
+                                  displayCurrency,
+                                  "narrowSymbol"
                                 )}
                               </div>
                             </td>
@@ -6189,7 +6208,8 @@ export default function OrdenesCompra() {
                               <div className="whitespace-nowrap text-base font-semibold sm:text-lg">
                                 {formatPurchaseOrderCurrency(
                                   lineAmounts.total,
-                                  detail.purchaseOrder.currency
+                                  displayCurrency,
+                                  "narrowSymbol"
                                 )}
                               </div>
                             </td>
@@ -6269,7 +6289,7 @@ export default function OrdenesCompra() {
                 <div className="flex justify-end border-t border-border bg-muted/10 px-3 py-4 sm:px-4">
                   <FiscalSummaryCard
                     summary={pricingSummary}
-                    currency={detail.purchaseOrder.currency}
+                    currency={displayCurrency}
                   />
                 </div>
 
@@ -6673,7 +6693,9 @@ export default function OrdenesCompra() {
                     <Printer className="mr-2 h-4 w-4" />
                     {detail.printDocument.isOfficial
                       ? "Abrir PDF oficial"
-                      : "Vista previa PDF"}
+                      : hasPendingCurrencyChange
+                        ? `Vista previa PDF (${orderCurrency})`
+                        : "Vista previa PDF"}
                   </Button>
 
                   {canSubmitForApproval ? (

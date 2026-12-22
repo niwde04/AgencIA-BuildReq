@@ -8,6 +8,7 @@ import {
   type ConsumptionValue,
 } from "@shared/foreign-purchase-cost";
 import { decimalUnits } from "@shared/foreign-purchases";
+import { closeQuantityPattern } from "@shared/virtual-warehouse-close";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -49,6 +50,23 @@ type ReviewDocument = {
 };
 type Row = { key: number; projectId: number; value: string };
 type Draft = { mode: ConsumptionMode; rows: Row[] };
+
+const quantityOptions = {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+};
+const quantityFormat = new Intl.NumberFormat("es-HN", quantityOptions);
+const inputFormat = new Intl.NumberFormat("en-US", {
+  ...quantityOptions,
+  useGrouping: false,
+});
+export function consumptionQuantity(value: string) {
+  return quantityFormat.format(Number(value));
+}
+function quantityInput(value: string) {
+  return inputFormat.format(Number(value));
+}
+
 export function consumptionAmount(value: string, currency: string) {
   if (currency === "HNL") return money(value);
   return (
@@ -108,11 +126,13 @@ export function DistributionList({
   names,
   currency = "HNL",
   unit = "unidades",
+  formatQuantity = numberValue,
 }: {
   distribution: ConsumptionDistribution;
   names: Map<number, string>;
   currency?: string;
   unit?: string;
+  formatQuantity?: (value: string) => string;
 }) {
   return (
     <ul className="divide-y">
@@ -123,7 +143,9 @@ export function DistributionList({
         >
           <span>
             {names.get(a.projectId) ?? "Proyecto " + a.projectId} ·{" "}
-            {numberValue(a.value)}{" "}
+            {distribution.mode === "percentage"
+              ? numberValue(a.value)
+              : formatQuantity(a.value)}{" "}
             {distribution.mode === "percentage" ? "%" : unit}
           </span>
           <span className="font-medium tabular-nums">
@@ -142,7 +164,7 @@ function initialDraft(line: EditorLine): Draft {
     rows: current.allocations.map(a => ({
       key: a.projectId,
       projectId: a.projectId,
-      value: a.value,
+      value: current.mode === "quantity" ? quantityInput(a.value) : a.value,
     })),
   };
 }
@@ -150,17 +172,21 @@ function initialDraft(line: EditorLine): Draft {
 function preview(line: EditorLine, draft: Draft, active: Set<number>) {
   if (!draft.rows.length || draft.rows.some(row => !active.has(row.projectId)))
     return { error: "Seleccione un proyecto activo para cada destino." };
+  const quantity = draft.mode === "quantity";
+  const pattern = quantity ? closeQuantityPattern : /^\d{1,12}(?:\.\d{1,4})?$/;
   if (
     draft.rows.some(
-      row =>
-        !/^\d+(?:\.\d{1,4})?$/.test(row.value) ||
-        decimalUnits(row.value, 4) <= BigInt(0)
+      row => !pattern.test(row.value) || decimalUnits(row.value, 4) <= BigInt(0)
     )
   )
-    return { error: "Indique valores positivos con hasta cuatro decimales." };
+    return {
+      error: quantity
+        ? "Indique cantidades positivas con hasta dos decimales."
+        : "Indique porcentajes positivos con hasta cuatro decimales.",
+    };
   const allocations = draft.rows.map(({ projectId, value }) => ({
     projectId,
-    value,
+    value: quantity ? quantityInput(value) : value,
   }));
   try {
     const result = calculateConsumptionDistribution(
@@ -303,8 +329,9 @@ export function ConsumptionEditor({
             </Field>
             <div className="space-y-1 rounded-md bg-muted p-3 text-sm">
               <p className="font-medium">
-                Cantidad: {numberValue(line.quantity)} {line.unit} · Costo de la
-                línea: {consumptionAmount(line.amount, original.currency)}
+                Cantidad: {consumptionQuantity(line.quantity)} {line.unit} ·
+                Costo de la línea:{" "}
+                {consumptionAmount(line.amount, original.currency)}
               </p>
               {line.received && (
                 <p>
@@ -314,7 +341,7 @@ export function ConsumptionEditor({
                       a =>
                         (names.get(a.projectId) ?? "Proyecto " + a.projectId) +
                         " · " +
-                        numberValue(a.quantity)
+                        consumptionQuantity(a.quantity)
                     )
                     .join(" / ")}
                 </p>
@@ -342,7 +369,7 @@ export function ConsumptionEditor({
               {draft.mode === "percentage"
                 ? "El reparto debe sumar 100 %."
                 : "El reparto debe sumar " +
-                  numberValue(line.quantity) +
+                  consumptionQuantity(line.quantity) +
                   " " +
                   line.unit +
                   "."}
@@ -351,7 +378,7 @@ export function ConsumptionEditor({
               {draft.rows.map(row => (
                 <div
                   key={row.key}
-                  className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto_auto] items-end gap-2 rounded-md border p-2 sm:grid-cols-[minmax(9rem,1fr)_7.5rem_minmax(4.5rem,auto)_auto]"
+                  className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto_auto] items-end gap-2 rounded-md border p-2 max-[380px]:[&>div]:col-span-full sm:grid-cols-[minmax(9rem,1fr)_7.5rem_minmax(4.5rem,auto)_auto]"
                 >
                   <div className="col-span-3 min-w-0 sm:col-span-1">
                     <Field label="Proyecto de consumo">
@@ -397,17 +424,26 @@ export function ConsumptionEditor({
                   >
                     <Input
                       type="number"
-                      min="0.0001"
-                      step="0.0001"
+                      min={draft.mode === "quantity" ? "0.01" : "0.0001"}
+                      step={draft.mode === "quantity" ? "0.01" : "0.0001"}
                       max={draft.mode === "percentage" ? 100 : line.quantity}
                       inputMode="decimal"
                       value={row.value}
                       onChange={e =>
                         updateRow(row.key, { value: e.target.value })
                       }
+                      onBlur={() => {
+                        if (
+                          draft.mode !== "quantity" ||
+                          !closeQuantityPattern.test(row.value)
+                        )
+                          return;
+                        const value = quantityInput(row.value);
+                        if (value !== row.value) updateRow(row.key, { value });
+                      }}
                     />
                   </Field>
-                  <span className="self-end py-2 text-right text-sm font-medium tabular-nums">
+                  <span className="self-end py-2 text-right text-sm font-medium tabular-nums max-[380px]:col-span-2">
                     {amounts.has(row.projectId)
                       ? consumptionAmount(
                           amounts.get(row.projectId)!,
@@ -474,7 +510,7 @@ export function ConsumptionEditor({
                       rows: line.received!.map(a => ({
                         key: a.projectId,
                         projectId: a.projectId,
-                        value: a.quantity,
+                        value: quantityInput(a.quantity),
                       })),
                     })
                   }
