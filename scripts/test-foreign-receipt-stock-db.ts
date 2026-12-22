@@ -51,9 +51,10 @@ async function exercise(db: Client) {
   }
   await db.query(`
     INSERT INTO users(id,"openId",name) VALUES (1,'test','Bodega');
-    INSERT INTO warehouses(id,code,name,"displayName","isSharedWarehouse") VALUES(1,'VIR','Virtual','Virtual',true);
-    INSERT INTO projects(id,code,name,"warehouseId") VALUES(1,'P1','Obra A',1),(2,'P2','Obra B',1);
-    INSERT INTO "projectWarehouseAssignments"("projectId","warehouseId") VALUES(1,1),(2,1);
+    INSERT INTO warehouses(id,code,name,"displayName","isSharedWarehouse")
+      VALUES(1,'VIR','Virtual','Virtual',true),(2,'FIS','Física','Física',false);
+    INSERT INTO projects(id,code,name,"warehouseId") VALUES(1,'P1','Obra A',1),(2,'P2','Obra B',NULL);
+    INSERT INTO "projectWarehouseAssignments"("projectId","warehouseId") VALUES(1,1),(1,2);
     INSERT INTO suppliers(id,"supplierCode",name,rtn) VALUES(1,'P','Exterior','08010000000001');
     INSERT INTO "sapCatalog"("itemCode",description,"tipoArticulo") VALUES('LLANTA','Llanta',1);
     INSERT INTO "purchaseOrders"(id,"orderNumber","projectId","createdById","supplierId","purchaseType",status)
@@ -106,12 +107,12 @@ async function exercise(db: Client) {
   const stock = async () =>
     (
       await db.query(
-        'SELECT "projectId","currentStock"::text AS stock FROM "inventoryItems" ORDER BY "projectId"'
+        'SELECT "projectId","warehouseId","currentStock"::text AS stock FROM "inventoryItems" ORDER BY "projectId","warehouseId"'
       )
     ).rows;
   assert.deepEqual(await stock(), [
-    { projectId: 1, stock: "2.00" },
-    { projectId: 2, stock: "3.00" },
+    { projectId: 1, warehouseId: 1, stock: "2.00" },
+    { projectId: 2, warehouseId: 1, stock: "3.00" },
   ]);
   await assert.rejects(
     app.registerReceipt(header, [
@@ -146,14 +147,22 @@ async function exercise(db: Client) {
   assert.ok((await stock()).every(row => Number(row.stock) === 0));
   const replacement = await app.registerReceipt(header, [line]);
   assert.equal(replacement.id, corrected.replacementReceipt.id);
+  assert.deepEqual(await stock(), [
+    { projectId: 1, warehouseId: 1, stock: "2.00" },
+    { projectId: 2, warehouseId: 1, stock: "3.00" },
+  ]);
   await db.query(`
     INSERT INTO "transferRequests"(id,"requestNumber","projectId","destinationType","destinationProjectId","destinationWarehouseId","createdById")
-      VALUES(1,'TR-1',1,'proyecto',2,1,1);
+      VALUES(1,'TR-1',2,'proyecto',1,2,1);
     INSERT INTO "transferRequestItems"(id,"transferRequestId","sourceProjectId","sourceWarehouseId","itemName","sapItemCode",quantity)
-      VALUES(1,1,1,1,'Llanta','LLANTA',2);
+      VALUES(1,1,2,1,'Llanta','LLANTA',2);
   `);
-  const insertTransfer = `INSERT INTO transfers("transferNumber","transferRequestId",status) VALUES('T-1',1,'confirmado')`;
-  await assert.rejects(db.query(insertTransfer), /pendiente de contabilizar/);
+  await assert.rejects(
+    app.createTransferFromRequest(1, 1),
+    (error: unknown) =>
+      error instanceof Error &&
+      /pendiente de contabilizar/.test(String(error.cause))
+  );
   const ids = (
     await db.query('SELECT id FROM "receiptItems" WHERE "receiptId"=$1', [
       replacement.id,
@@ -164,10 +173,10 @@ async function exercise(db: Client) {
       VALUES(1,'EMB','posted','{}',1);
   `);
   await db.query(
-    'INSERT INTO "foreignLandedCosts"("shipmentId","receiptItemId","projectId","warehouseId","sapItemCode",quantity,"totalHnl","unitCostHnl") VALUES(1,$1,1,1,\'LLANTA\',2,5841.43,2920.7167)',
+    'INSERT INTO "foreignLandedCosts"("shipmentId","receiptItemId","projectId","warehouseId","sapItemCode",quantity,"totalHnl","unitCostHnl") VALUES(1,$1,2,1,\'LLANTA\',3,8762.15,2920.7167)',
     [ids[0].id]
   );
-  await db.query(insertTransfer);
+  const confirmedTransfer = await app.createTransferFromRequest(1, 1);
   const transfer = (
     await db.query(
       'SELECT "unitCostHnl","totalHnl" FROM "foreignTransferCosts"'
@@ -175,6 +184,26 @@ async function exercise(db: Client) {
   ).rows;
   assert.deepEqual(transfer, [
     { unitCostHnl: "2920.71670000", totalHnl: "5841.43" },
+  ]);
+  const transferReceipt = await app.registerReceipt(
+    { ...header, sourceType: "transfer", sourceId: confirmedTransfer.id },
+    [
+      {
+        ...line,
+        sourceItemId: 1,
+        warehouseId: 2,
+        quantityExpected: "2",
+        quantityReceived: "2",
+        subtotal: "200",
+        foreignAllocations: undefined,
+      },
+    ]
+  );
+  assert.equal(transferReceipt.status, "completa");
+  assert.deepEqual(await stock(), [
+    { projectId: 1, warehouseId: 1, stock: "2.00" },
+    { projectId: 1, warehouseId: 2, stock: "2.00" },
+    { projectId: 2, warehouseId: 1, stock: "1.00" },
   ]);
 }
 async function main() {

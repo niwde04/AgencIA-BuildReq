@@ -52,6 +52,7 @@ type Line = {
 type Allocation = {
   orderItemId: number;
   projectId: number;
+  projectName: string;
   value: string;
   received: string;
 };
@@ -243,11 +244,12 @@ async function orderBase(
     fail("La orden no contiene servicios repartibles.");
   const allocations = await rows<Allocation>(
     q,
-    sql`SELECT a."orderItemId",a."projectId",a.value::text,coalesce((
+    sql`SELECT a."orderItemId",a."projectId",p.name AS "projectName",a.value::text,coalesce((
     SELECT sum(ra.quantity) FROM public."foreignReceiptAllocations" ra JOIN public."receiptItems" ri ON ri.id=ra."receiptItemId"
     JOIN public.receipts r ON r.id=ri."receiptId" WHERE r."sourceType"='purchase_order' AND r."sourceId"=${orderId} AND r.status IN ${receivedStatuses}
     AND ri."sourceItemId"=oi.id AND ra."projectId"=a."projectId"),0)::text AS received
-    FROM public."foreignOrderAllocations" a JOIN public."purchaseOrderItems" oi ON oi.id=a."orderItemId" WHERE oi."purchaseOrderId"=${orderId}
+    FROM public."foreignOrderAllocations" a JOIN public."purchaseOrderItems" oi ON oi.id=a."orderItemId"
+    JOIN public.projects p ON p.id=a."projectId" WHERE oi."purchaseOrderId"=${orderId}
     ORDER BY a."orderItemId",a."projectId"`
   );
   checkProjects(
@@ -272,7 +274,8 @@ export async function getOrder(user: Actor, orderId: number) {
   const base = await orderBase(q, user, orderId);
   const projects = await rows<{ id: number; name: string }>(
     q,
-    sql`SELECT id,name FROM public.projects p WHERE status='activo' AND ${scope(user, sql`p.id`)} ORDER BY name,id`
+    sql`SELECT p.id,p.name FROM public.projects p
+    WHERE p.status='activo' AND NOT p."useSecondaryFinancialGroup" AND ${scope(user, sql`p.id`)} ORDER BY p.name,p.id`
   );
   const warehouses = await rows<{ id: number; name: string }>(
     q,
@@ -305,13 +308,17 @@ export async function getOrder(user: Actor, orderId: number) {
     currency: string;
     itemName: string;
     projectId: number;
+    projectName: string;
     percentage: string;
     subtotal: string;
   }>(
     q,
     sql`
-    SELECT a."invoiceItemId",i.id AS "invoiceId",i."invoiceDocumentNumber" AS "invoiceNumber",i.currency,ii."itemName",a."projectId",a.percentage::text,a.subtotal::text FROM public."foreignServiceAllocations" a
-    JOIN public."invoiceItems" ii ON ii.id=a."invoiceItemId" JOIN public.invoices i ON i.id=ii."invoiceId" WHERE i."purchaseOrderId"=${orderId}
+    SELECT a."invoiceItemId",i.id AS "invoiceId",i."invoiceDocumentNumber" AS "invoiceNumber",i.currency,ii."itemName",
+      a."projectId",p.name AS "projectName",a.percentage::text,a.subtotal::text
+    FROM public."foreignServiceAllocations" a
+    JOIN public."invoiceItems" ii ON ii.id=a."invoiceItemId" JOIN public.invoices i ON i.id=ii."invoiceId"
+    JOIN public.projects p ON p.id=a."projectId" WHERE i."purchaseOrderId"=${orderId}
     AND i.status<>'anulada' AND ${scope(user, sql`i."projectId"`)} AND ${scope(user, sql`a."projectId"`)} ORDER BY i.id,ii.id,a."projectId"`
   );
   return {
@@ -355,14 +362,6 @@ export async function saveAllocations(
     const materials = new Set(
       lines.filter(l => l.mode === "quantity").map(l => l.id)
     );
-    const materialIds = Array.from(
-      new Set([
-        order.projectId,
-        ...input.allocations
-          .filter(a => materials.has(a.orderItemId))
-          .map(a => a.projectId),
-      ])
-    );
     const needsWarehouse = input.allocations.some(a =>
       materials.has(a.orderItemId)
     );
@@ -371,21 +370,30 @@ export async function saveAllocations(
       fail(
         "Seleccione la bodega virtual compartida para el reparto de materiales."
       );
-    const projects = await rows<{ id: number }>(
+    const projects = await rows<{
+      id: number;
+      useSecondaryFinancialGroup: boolean;
+    }>(
       tx,
-      sql`SELECT p.id FROM public.projects p WHERE p.id=ANY(${sql.param(projectIds)}::int[]) AND p.status='activo' FOR SHARE`
+      sql`SELECT p.id,p."useSecondaryFinancialGroup" FROM public.projects p
+      WHERE p.id=ANY(${sql.param(projectIds)}::int[]) AND p.status='activo' ORDER BY p.id FOR SHARE`
     );
     if (projects.length !== projectIds.length)
       fail("Todos los proyectos del reparto deben estar activos.");
+    const secondaryProjectIds = new Set(
+      projects.filter(p => p.useSecondaryFinancialGroup).map(p => p.id)
+    );
+    if (input.allocations.some(a => secondaryProjectIds.has(a.projectId)))
+      fail("Seleccione proyectos que no usen grupo financiero secundario.");
     if (warehouseId) {
-      const valid = await rows<{ id: number }>(
+      const [warehouse] = await rows<{ id: number }>(
         tx,
-        sql`SELECT p.id FROM public.projects p JOIN public.warehouses w ON w.id=${warehouseId} AND w."isActive" AND w."isSharedWarehouse"
-        WHERE p.id=ANY(${sql.param(materialIds)}::int[]) AND ${assignedWarehouse(sql`p`, sql`w.id`)}`
+        sql`SELECT w.id FROM public.warehouses w JOIN public.projects p ON p.id=${order.projectId}
+        WHERE w.id=${warehouseId} AND w."isActive" AND w."isSharedWarehouse" AND ${assignedWarehouse(sql`p`, sql`w.id`)}`
       );
-      if (valid.length !== materialIds.length)
+      if (!warehouse)
         fail(
-          "La bodega compartida debe estar asignada a los proyectos del reparto y de la orden."
+          "Seleccione una bodega compartida activa asignada al proyecto de la orden."
         );
     }
     await tx.execute(sql`INSERT INTO public."foreignOrderPlans" ("orderId","warehouseId","updatedById") VALUES(${order.id},${warehouseId ?? null},${user.id})

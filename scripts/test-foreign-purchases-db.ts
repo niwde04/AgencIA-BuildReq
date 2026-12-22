@@ -48,7 +48,8 @@ async function exercise(client: Client) {
     INSERT INTO users(id,"openId",name) SELECT id,'actor-'||id,'Actor '||id FROM generate_series(1,5) id;
     UPDATE users SET "buildreqRole"='administrador_proyecto' WHERE id IN (1,4);
     INSERT INTO warehouses(id,code,name,"displayName","isSharedWarehouse") VALUES(1,'V','Virtual','Virtual',true),(2,'N','Normal','Normal',false);
-    INSERT INTO projects(id,code,name,"warehouseId") VALUES(1,'A','Obra A',1),(2,'B','Obra B',1),(3,'C','Obra C',2);
+    INSERT INTO projects(id,code,name,"warehouseId","useSecondaryFinancialGroup") VALUES
+      (1,'A','Obra A',1,false),(2,'B','Obra B',2,false),(3,'C','Obra C',2,false),(4,'D','Cuenta secundaria',1,true);
     INSERT INTO "sapCatalog"("itemCode",description,"tipoArticulo") VALUES('W','Llanta',1),('B','Batería',1),('S','Servicio',2);
     INSERT INTO "purchaseOrders"(id,"orderNumber","projectId","purchaseType",currency,"exchangeRate","exchangeRateDate",status,"createdById")
       VALUES(1,'OC-1',1,'extranjera','USD',27.0405,'2026-12-10','emitida',1),(2,'OC-2',1,'extranjera','USD',27.0405,'2026-12-10','emitida',1),
@@ -161,6 +162,34 @@ async function exercise(client: Client) {
     { orderItemId: id, projectId: 1, value: a },
     { orderItemId: id, projectId: 2, value: b },
   ];
+  assert.deepEqual(
+    (await ops.getOrder(central, 1)).projects.map(project => project.id),
+    [1, 2, 3]
+  );
+  assert.deepEqual(
+    (await ops.getOrder(preparer, 1)).projects.map(project => project.id),
+    [1, 2]
+  );
+  const secondaryAllocations = [
+    { orderItemId: 1, projectId: 1, value: "50" },
+    { orderItemId: 1, projectId: 4, value: "50" },
+  ];
+  await assert.rejects(
+    ops.saveAllocations(central, {
+      orderId: 1,
+      warehouseId: 1,
+      allocations: secondaryAllocations,
+    }),
+    /grupo financiero secundario/
+  );
+  await assert.rejects(
+    ops.saveAllocations(restricted, {
+      orderId: 1,
+      warehouseId: 1,
+      allocations: fractions(1, "50", "50"),
+    }),
+    /acceso/
+  );
   await assert.rejects(
     ops.saveAllocations(preparer, {
       orderId: 1,
@@ -190,6 +219,10 @@ async function exercise(client: Client) {
       documentDate: "2026-12-10",
     });
   }
+  assert.deepEqual(
+    (await ops.getOrder(preparer, 1)).allocations.map(a => a.projectName),
+    ["Obra A", "Obra B"]
+  );
   await ops.saveAllocations(preparer, {
     orderId: 3,
     allocations: fractions(3, "50", "50"),

@@ -714,7 +714,7 @@ function CostDetails({ s }: { s: Shipment }) {
             <dl className="grid gap-3 sm:grid-cols-3">
               {[
                 ["Mercancía", s.totals.baseHnl],
-                ["Cargos capitalizables", s.totals.chargesHnl],
+                ["Cargos de nacionalización", s.totals.chargesHnl],
                 ["Costo total", s.totals.totalHnl],
               ].map(([title, amount]) => (
                 <div key={title} className="rounded-md bg-muted p-3">
@@ -1005,7 +1005,7 @@ function StateActions({ s, onEdit }: { s: Shipment; onEdit: () => void }) {
                       </div>
                     ))}
                     <div className="flex justify-between gap-3">
-                      <span>Cargos capitalizables</span>
+                      <span>Cargos de nacionalización</span>
                       <span>{money(s.totals.chargesHnl)}</span>
                     </div>
                     <div className="flex justify-between gap-3 font-semibold">

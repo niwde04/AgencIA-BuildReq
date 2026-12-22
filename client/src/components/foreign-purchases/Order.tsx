@@ -56,7 +56,13 @@ function Distribution({ data }: { data: OrderDetail }) {
     data.capabilities.prepare &&
     !data.receipts.some(completedReceipt) &&
     data.order.status !== "anulada";
-  const projects = new Map(data.projects.map(p => [p.id, p.name]));
+  const eligibleProjectIds = new Set(data.projects.map(p => p.id));
+  const savedProjectNames = new Map(
+    saved.map(a => [a.projectId, a.projectName])
+  );
+  const defaultProjectId = eligibleProjectIds.has(data.order.projectId)
+    ? String(data.order.projectId)
+    : "";
   function update(id: number, next: Split[]) {
     setError("");
     setRows(prev => ({ ...prev, [id]: next }));
@@ -83,6 +89,12 @@ function Distribution({ data }: { data: OrderDetail }) {
           "Seleccione proyectos distintos e ingrese un valor positivo en " +
             line.itemName +
             "."
+        );
+        return;
+      }
+      if (lineRows.some(r => !eligibleProjectIds.has(Number(r.projectId)))) {
+        setError(
+          `Sustituya los proyectos no disponibles en ${line.itemName} antes de guardar.`
         );
         return;
       }
@@ -175,7 +187,7 @@ function Distribution({ data }: { data: OrderDetail }) {
                           ? [
                               {
                                 key: 0,
-                                projectId: String(data.order.projectId),
+                                projectId: defaultProjectId,
                                 value:
                                   line.mode === "percentage"
                                     ? "100"
@@ -208,6 +220,7 @@ function Distribution({ data }: { data: OrderDetail }) {
                   ) ?? [])
               ).map((row, index) => {
                 const list = rows[line.id];
+                const projectId = Number(row.projectId);
                 return (
                   <div
                     key={row.key}
@@ -231,9 +244,11 @@ function Distribution({ data }: { data: OrderDetail }) {
                       >
                         <option value="">Seleccione</option>
                         {row.projectId &&
-                          !projects.has(Number(row.projectId)) && (
-                            <option value={row.projectId}>
-                              Proyecto {row.projectId}
+                          !eligibleProjectIds.has(projectId) && (
+                            <option value={row.projectId} disabled hidden>
+                              {savedProjectNames.get(projectId) ??
+                                `Proyecto ${row.projectId}`}
+                              {editable ? " · No disponible" : ""}
                             </option>
                           )}
                         {data.projects.map(p => (
@@ -484,9 +499,7 @@ export function ForeignOrder({ id }: { id: number }) {
                   <strong>{a.itemName}</strong> · Factura{" "}
                   {a.invoiceNumber ?? "#" + a.invoiceId}
                   <span className="block text-muted-foreground">
-                    {d.projects.find(p => p.id === a.projectId)?.name ??
-                      "Proyecto " + a.projectId}{" "}
-                    · {numberValue(a.percentage)} %
+                    {a.projectName} · {numberValue(a.percentage)} %
                   </span>
                 </span>
                 <span>

@@ -1631,7 +1631,9 @@ export default function Recepciones() {
   const foreignRowsByLine = useMemo(() => {
     const result = new Map<number, ReturnType<typeof foreignReceiptRows>>();
     if (!foreignOrder || !foreignPlanByLine.size) return result;
-    const projects = new Map<number, string>(foreignOrder.projects.map(project => [project.id, project.name]));
+    const projects = new Map(
+      foreignOrder.allocations.map(row => [row.projectId, row.projectName])
+    );
     const draftLines = editingDraftReceiptDetail?.receipt.sourceId === Number(sourceId)
       ? editingDraftReceiptDetail.items
       : [];

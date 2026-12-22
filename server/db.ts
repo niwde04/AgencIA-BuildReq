@@ -14064,8 +14064,9 @@ export async function registerReceipt(
       }
 
       if (!isNonInventoryLine) {
-        const destinations = item.foreignAllocations?.length
-          ? item.foreignAllocations
+        const allocationParts = item.foreignAllocations;
+        const destinations = allocationParts?.length
+          ? allocationParts
           : [{ projectId: data.projectId ?? null, quantity: item.quantityReceived }];
         for (const part of destinations) await addInventoryStock({
           sapItemCode:
@@ -14078,6 +14079,7 @@ export async function registerReceipt(
           warehouseId: item.warehouseId,
           storageLocation: item.storageLocation ?? null,
           quantity: part.quantity,
+          allowUnlinkedSharedWarehouse: Boolean(allocationParts?.length),
         });
       }
     }
@@ -14120,6 +14122,12 @@ export async function registerReceipt(
       const destinationInventoryProjectId =
         destinationProjectId ?? data.projectId;
       const affectedRequestIds = new Set<number>();
+      // A posted import cost identifies stock received through a foreign distribution.
+      const nationalizedItemIds = new Set(
+        transferDetail.items
+          .filter(item => item.nationalizedCost)
+          .map(item => item.id)
+      );
 
       for (const item of items) {
         if (!item.sourceItemId) continue;
@@ -14290,6 +14298,7 @@ export async function registerReceipt(
             warehouseId: existingItem.sourceWarehouseId,
             storageLocation: existingItem.sourceStorageLocation ?? null,
             quantity: toDecimalString(receivedQuantity),
+            allowUnlinkedSharedWarehouse: nationalizedItemIds.has(existingItem.id),
           });
         }
 
@@ -17052,7 +17061,8 @@ export async function correctInvoiceReceiptFromInvoice(params: {
       });
 
       if (!isNonInventoryLine) {
-        const destinations = allocations.get(item.id) ?? [{
+        const allocationParts = allocations.get(item.id);
+        const destinations = allocationParts ?? [{
           projectId: row.receipt.projectId, quantity: item.quantityReceived,
         }];
         for (const part of destinations) await consumeInventoryStockWithClient(tx, {
@@ -17062,6 +17072,7 @@ export async function correctInvoiceReceiptFromInvoice(params: {
           warehouseId: item.warehouseId,
           storageLocation: item.storageLocation ?? null,
           quantity: part.quantity,
+          allowUnlinkedSharedWarehouse: Boolean(allocationParts),
         });
       }
 
@@ -20134,7 +20145,8 @@ export async function generateSupplierReturnCreditNote(
           String(b.sapItemCode || b.itemName),
         ),
     )) {
-      const parts = partsByItem.get(row.id) ?? [{ projectId: source.sourceProjectId, quantity: row.quantity }];
+      const allocationParts = partsByItem.get(row.id);
+      const parts = allocationParts ?? [{ projectId: source.sourceProjectId, quantity: row.quantity }];
       for (const part of parts.sort((a,b) => a.projectId-b.projectId)) {
         await consumeInventoryStockWithClient(tx, {
           sapItemCode: row.sapItemCode,
@@ -20142,6 +20154,7 @@ export async function generateSupplierReturnCreditNote(
           projectId: part.projectId,
           warehouseId: row.warehouseId,
           quantity: part.quantity,
+          allowUnlinkedSharedWarehouse: Boolean(allocationParts),
         });
       }
       await tx
@@ -20874,6 +20887,7 @@ async function consumeInventoryStock(params: {
   warehouseLocation?: string | null;
   storageLocation?: string | null;
   includeUnclassifiedProjectStock?: boolean;
+  allowUnlinkedSharedWarehouse?: boolean;
 }) {
   const db = await getDb();
   if (!db) throw new Error("DB not available");
@@ -20882,7 +20896,9 @@ async function consumeInventoryStock(params: {
   if (quantityToConsume <= 0) {
     return { consumedQuantity: 0 };
   }
-  await resolveProjectAssignment(params.projectId, params.warehouseId);
+  await resolveProjectAssignment(params.projectId, params.warehouseId, {
+    allowUnlinkedSharedWarehouse: params.allowUnlinkedSharedWarehouse,
+  });
 
   const rows = await listInventoryRowsForStock({ ...params, lockRows: true });
   const consumptionRows =
@@ -20947,6 +20963,7 @@ async function consumeInventoryStockWithClient(
     warehouseId?: number | null;
     warehouseLocation?: string | null;
     storageLocation?: string | null;
+    allowUnlinkedSharedWarehouse?: boolean;
   }
 ) {
   const quantityToConsume = parseDecimal(params.quantity);
@@ -20996,7 +21013,11 @@ async function consumeInventoryStockWithClient(
       )
     )
     .limit(1);
-  if (!projectAssignment) {
+  const sharedWarehouse =
+    !projectAssignment && params.allowUnlinkedSharedWarehouse
+      ? await getActiveSharedWarehouse(client, params.warehouseId)
+      : undefined;
+  if (!projectAssignment && !sharedWarehouse) {
     throw new Error("El almacén seleccionado no está asignado al proyecto");
   }
   conditions.push(eq(inventoryItems.projectId, params.projectId));
@@ -21071,6 +21092,7 @@ async function addInventoryStock(params: {
   warehouseId?: number | null;
   warehouseLocation?: string | null;
   storageLocation?: string | null;
+  allowUnlinkedSharedWarehouse?: boolean;
 }) {
   const db = await getDb();
   if (!db) throw new Error("DB not available");
@@ -21121,7 +21143,8 @@ async function addInventoryStock(params: {
   } else {
     const projectAssignment = await resolveProjectAssignment(
       params.projectId,
-      params.warehouseId
+      params.warehouseId,
+      { allowUnlinkedSharedWarehouse: params.allowUnlinkedSharedWarehouse }
     );
     if (!projectAssignment) {
       throw new Error("Seleccione proyecto/bodega para registrar inventario");
@@ -23424,9 +23447,29 @@ export async function getInventoryKardex(params: {
   };
 }
 
+async function getActiveSharedWarehouse(
+  client: Pick<NonNullable<Awaited<ReturnType<typeof getDb>>>, "select">,
+  warehouseId?: number | null
+) {
+  if (!warehouseId) return undefined;
+  const [warehouse] = await client
+    .select()
+    .from(warehouses)
+    .where(
+      and(
+        eq(warehouses.id, warehouseId),
+        eq(warehouses.isActive, true),
+        eq(warehouses.isSharedWarehouse, true)
+      )
+    )
+    .limit(1);
+  return warehouse;
+}
+
 async function resolveProjectAssignment(
   projectId?: number | null,
-  warehouseId?: number | null
+  warehouseId?: number | null,
+  options?: { allowUnlinkedSharedWarehouse?: boolean }
 ) {
   if (!projectId) return null;
 
@@ -23438,16 +23481,19 @@ async function resolveProjectAssignment(
   const activeProjectWarehouses = await listProjectWarehouses(project.id, {
     isActive: true,
   });
-  if (activeProjectWarehouses.length === 0) {
-    throw new Error("El proyecto no tiene bodega asignada");
-  }
-
   const selectedWarehouseId =
     warehouseId ?? project.warehouseId ?? activeProjectWarehouses[0]?.id;
-  const warehouse = activeProjectWarehouses.find(
+  let warehouse = activeProjectWarehouses.find(
     projectWarehouse => projectWarehouse.id === selectedWarehouseId
   );
+  if (!warehouse && options?.allowUnlinkedSharedWarehouse && warehouseId) {
+    const db = await getDb();
+    if (db) warehouse = await getActiveSharedWarehouse(db, warehouseId);
+  }
   if (!warehouse) {
+    if (activeProjectWarehouses.length === 0) {
+      throw new Error("El proyecto no tiene bodega asignada");
+    }
     throw new Error("El almacén seleccionado no está asignado al proyecto");
   }
 
