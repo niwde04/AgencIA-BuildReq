@@ -131,6 +131,10 @@ import {
 } from "@shared/receipt-substitutions";
 import { extractSapItemGroupCode } from "@shared/sap-item-codes";
 import {
+  ARTICLE_DESCRIPTION_MAX_LENGTH,
+  normalizeArticleDescription,
+} from "@shared/article-descriptions";
+import {
   CAI_FORMAT_EXAMPLE,
   INVOICE_NUMBER_FORMAT_EXAMPLE,
   formatCaiInput,
@@ -202,6 +206,41 @@ const CORRECTABLE_RECEIPT_INVOICE_STATUSES = new Set([
   "rechazada",
   "revisada",
 ]);
+
+type FixedAssetDescriptionTarget =
+  | { scope: "purchase_order"; articleId: number; purchaseOrderId: number }
+  | { scope: "receipt"; receiptId: number; receiptItemId: number };
+
+type FixedAssetDescriptionEditor = {
+  target: FixedAssetDescriptionTarget;
+  description: string;
+  series: string;
+  applyToLine: boolean;
+  canApplyToLine: boolean;
+  reason: string;
+  reasonRequired: boolean;
+};
+
+function EditAssetDescriptionButton({
+  onClick,
+  className = "",
+}: {
+  onClick: () => void;
+  className?: string;
+}) {
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      className={`gap-1.5 ${className}`}
+      onClick={onClick}
+    >
+      <Pencil className="size-3.5" aria-hidden="true" />
+      Editar descripción
+    </Button>
+  );
+}
 
 const TRANSFER_STATUS_LABELS: Record<string, string> = {
   pendiente: "Pendiente",
@@ -1273,6 +1312,12 @@ export default function Recepciones() {
   ] = useState<any | null>(null);
   const [receiptFixedAssetRealCode, setReceiptFixedAssetRealCode] =
     useState("");
+  const [fixedAssetDescriptionEditor, setFixedAssetDescriptionEditor] =
+    useState<FixedAssetDescriptionEditor | null>(null);
+  const fixedAssetDescriptionTrigger = useRef<HTMLElement | null>(null);
+  const [savedAssetDescriptions, setSavedAssetDescriptions] = useState<
+    Record<number, string>
+  >({});
   const [closeReceiptLineItem, setCloseReceiptLineItem] = useState<any | null>(
     null
   );
@@ -1477,6 +1522,7 @@ export default function Recepciones() {
   );
 
   const resetForm = () => {
+    setSavedAssetDescriptions({});
     fiscalRangeAutofillRef.current = null;
     lastFiscalRangeLookupKeyRef.current = "";
     setEditingDraftReceiptId(null);
@@ -2379,6 +2425,45 @@ export default function Recepciones() {
         setReceiptFixedAssetRealCode("");
       },
       onError: error => toast.error(error.message),
+    });
+
+  const updateFixedAssetDescriptionMutation =
+    trpc.receipts.updateFixedAssetDescription.useMutation({
+      onSuccess: async (result, input) => {
+        setSavedAssetDescriptions(current => ({
+          ...current,
+          ...Object.fromEntries(
+            result.articleIds.map(id => [id, input.description])
+          ),
+        }));
+        // Refetching the capture queries would reinitialize its unsaved fields.
+        const filter = dialogOpen
+          ? { refetchType: "none" as const }
+          : undefined;
+        const purchaseOrderId =
+          input.scope === "purchase_order"
+            ? input.purchaseOrderId
+            : dialogOpen
+              ? Number(sourceId)
+              : receiptDetail?.receipt.sourceId;
+        await Promise.all([
+          utils.articles.list.invalidate(),
+          purchaseOrderId
+            ? utils.purchaseOrders.getById.invalidate(
+                { id: purchaseOrderId },
+                filter
+              )
+            : Promise.resolve(),
+          input.scope === "receipt"
+            ? utils.receipts.getById.invalidate({ id: input.receiptId }, filter)
+            : Promise.resolve(),
+          input.scope === "receipt" && receiptDetail?.invoice?.id
+            ? utils.invoices.getById.invalidate({ id: receiptDetail.invoice.id })
+            : Promise.resolve(),
+        ]);
+        setFixedAssetDescriptionEditor(null);
+        toast.success("Descripción del activo guardada");
+      },
     });
 
   const closeReceiptLineMutation =
@@ -3539,6 +3624,70 @@ export default function Recepciones() {
 
   const getReceiptAssetDraft = (itemId: number) =>
     assetDrafts[itemId] ?? emptyReceiptAssetDraft();
+
+  const openFixedAssetDescriptionEditor = (
+    editor: Omit<FixedAssetDescriptionEditor, "applyToLine" | "reason">
+  ) => {
+    fixedAssetDescriptionTrigger.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    updateFixedAssetDescriptionMutation.reset();
+    setFixedAssetDescriptionEditor({
+      ...editor,
+      applyToLine: false,
+      reason: "",
+    });
+  };
+
+  const openPurchaseOrderAssetDescription = (
+    article: {
+      id: number;
+      description?: string | null;
+      fixedAssetSerialNumber?: string | null;
+      itemCode?: string | null;
+    },
+    sourceItemId: number,
+    remainingArticles: number
+  ) => {
+    const purchaseOrderId = Number(sourceId);
+    const draft = editingDraftReceiptDetail;
+    const draftItem =
+      draft?.receipt.status === "borrador" &&
+      draft.receipt.sourceId === purchaseOrderId
+        ? draft.items.find(
+            item =>
+              item.sourceItemId === sourceItemId &&
+              item.canCorrectFixedAssetDescription &&
+              (item.receivedArticleId === article.id ||
+                (item.receivedArticleId == null &&
+                  item.sapItemCode === article.itemCode))
+          )
+        : undefined;
+    const target: FixedAssetDescriptionTarget =
+      draft && draftItem
+        ? {
+            scope: "receipt",
+            receiptId: draft.receipt.id,
+            receiptItemId: draftItem.id,
+          }
+        : { scope: "purchase_order", articleId: article.id, purchaseOrderId };
+
+    openFixedAssetDescriptionEditor({
+      target,
+      description:
+        savedAssetDescriptions[article.id] ?? article.description ?? "",
+      series: article.fixedAssetSerialNumber ?? "",
+      canApplyToLine:
+        draft && draftItem
+          ? draft.items.some(
+              item =>
+                item.id !== draftItem.id &&
+                item.sourceItemId === sourceItemId &&
+                item.canCorrectFixedAssetDescription
+            )
+          : remainingArticles > 1,
+      reasonRequired: false,
+    });
+  };
 
   const openReceiptFixedAssetArticleDialog = (article: any) => {
     if (!article?.id) {
@@ -6387,6 +6536,15 @@ export default function Recepciones() {
                               })
                             : null;
                           const fixedAssetReceivedOffset = getReceivedFixedAssetUnitCount(item);
+                          const remainingFixedAssetArticles = Math.max(
+                            0,
+                            fixedAssetArticles.length - fixedAssetReceivedOffset
+                          );
+                          const singleFixedAssetArticle =
+                            fixedAssetArticles.length === 1 &&
+                            remainingFixedAssetArticles === 1
+                              ? fixedAssetArticles[0]
+                              : null;
                           const fixedAssetReceiptRows =
                             sourceType === "purchase_order" &&
                             isLineFixedAsset &&
@@ -6451,7 +6609,9 @@ export default function Recepciones() {
                                         >
                                           <td className="p-4">
                                             <div className="font-semibold">
-                                              {article?.description ||
+                                              {(article &&
+                                                (savedAssetDescriptions[article.id] ??
+                                                  article.description)) ||
                                                 item.itemName}
                                             </div>
                                             <div className="mt-2 flex flex-wrap gap-1.5">
@@ -6485,6 +6645,18 @@ export default function Recepciones() {
                                                 Serie:{" "}
                                                 {articleDetail.serialNumber}
                                               </div>
+                                            ) : null}
+                                            {article && canManageReceipts ? (
+                                              <EditAssetDescriptionButton
+                                                className="mt-2"
+                                                onClick={() =>
+                                                  openPurchaseOrderAssetDescription(
+                                                    article,
+                                                    item.id,
+                                                    remainingFixedAssetArticles
+                                                  )
+                                                }
+                                              />
                                             ) : null}
                                             {index === 0 ? (
                                               <div className="mt-2 flex flex-wrap items-center gap-1.5">
@@ -6592,7 +6764,10 @@ export default function Recepciones() {
                                 <tr className="border-b border-border/70">
                                   <td className="p-4">
                                     <div className="font-semibold">
-                                      {item.itemName}
+                                      {(singleFixedAssetArticle &&
+                                        (savedAssetDescriptions[singleFixedAssetArticle.id] ??
+                                          singleFixedAssetArticle.description)) ||
+                                        item.itemName}
                                       {isManualItem ? (
                                         <Badge
                                           variant="outline"
@@ -6628,6 +6803,17 @@ export default function Recepciones() {
                                       />
                                     ) : null}
                                     <div className="mt-2 flex max-w-[360px] flex-wrap items-center gap-1.5">
+                                      {singleFixedAssetArticle && canManageReceipts ? (
+                                        <EditAssetDescriptionButton
+                                          onClick={() =>
+                                            openPurchaseOrderAssetDescription(
+                                              singleFixedAssetArticle,
+                                              item.id,
+                                              remainingFixedAssetArticles
+                                            )
+                                          }
+                                        />
+                                      ) : null}
                                       {renderReceiptLineDetailsButton(
                                         item.id,
                                         receiptLineDetailsExpanded
@@ -7519,6 +7705,26 @@ export default function Recepciones() {
                                                               <td className="p-2">
                                                                 {serialNumber ||
                                                                   "—"}
+                                                                {article &&
+                                                                canManageReceipts &&
+                                                                !shouldRenderFixedAssetReceiptRows &&
+                                                                !singleFixedAssetArticle &&
+                                                                index >= fixedAssetReceivedOffset ? (
+                                                                  <div className="mt-1.5 space-y-1">
+                                                                    <div className="text-xs text-muted-foreground">
+                                                                      {savedAssetDescriptions[article.id] ?? article.description}
+                                                                    </div>
+                                                                    <EditAssetDescriptionButton
+                                                                      onClick={() =>
+                                                                        openPurchaseOrderAssetDescription(
+                                                                          article,
+                                                                          item.id,
+                                                                          remainingFixedAssetArticles
+                                                                        )
+                                                                      }
+                                                                    />
+                                                                  </div>
+                                                                ) : null}
                                                               </td>
                                                               <td className="p-2 font-mono text-xs">
                                                                 {temporaryCode ||
@@ -8529,6 +8735,33 @@ export default function Recepciones() {
                                         ))}
                                       </div>
                                     ) : null}
+                                    {receiptDetail.canCorrectFixedAssetDescription &&
+                                    item.canCorrectFixedAssetDescription ? (
+                                      <EditAssetDescriptionButton
+                                        onClick={() =>
+                                          openFixedAssetDescriptionEditor({
+                                            target: {
+                                              scope: "receipt",
+                                              receiptId: receiptDetail.receipt.id,
+                                              receiptItemId: item.id,
+                                            },
+                                            description: item.itemName,
+                                            series:
+                                              assetDetails.length === 1
+                                                ? assetDetails[0].serialNumber
+                                                : "",
+                                            canApplyToLine: receiptDetail.items.some(
+                                              sibling =>
+                                                sibling.id !== item.id &&
+                                                sibling.sourceItemId === item.sourceItemId &&
+                                                sibling.canCorrectFixedAssetDescription
+                                            ),
+                                            reasonRequired:
+                                              receiptDetail.receipt.status !== "borrador",
+                                          })
+                                        }
+                                      />
+                                    ) : null}
                                   </div>
                                 ) : null}
                               </td>
@@ -8679,6 +8912,154 @@ export default function Recepciones() {
                   </Button>
                 </div>
               </div>
+            ) : null}
+          </DialogContent>
+        </Dialog>
+
+        <Dialog
+          open={fixedAssetDescriptionEditor !== null}
+          onOpenChange={open => {
+            if (!open && !updateFixedAssetDescriptionMutation.isPending) {
+              setFixedAssetDescriptionEditor(null);
+            }
+          }}
+        >
+          <DialogContent
+            className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-lg"
+            onCloseAutoFocus={event => {
+              if (fixedAssetDescriptionTrigger.current?.isConnected) {
+                event.preventDefault();
+                fixedAssetDescriptionTrigger.current.focus();
+              }
+            }}
+          >
+            <DialogHeader className="pr-6">
+              <DialogTitle>Editar descripción del activo</DialogTitle>
+              <DialogDescription>
+                {fixedAssetDescriptionEditor?.series
+                  ? `Serie ${fixedAssetDescriptionEditor.series}`
+                  : "Actualice el nombre que identifica al activo."}
+              </DialogDescription>
+            </DialogHeader>
+            {fixedAssetDescriptionEditor ? (
+              <form
+                className="space-y-4"
+                onSubmit={event => {
+                  event.preventDefault();
+                  const description = normalizeArticleDescription(
+                    fixedAssetDescriptionEditor.description
+                  );
+                  const reason = fixedAssetDescriptionEditor.reason.trim();
+                  if (
+                    !description ||
+                    description.length > ARTICLE_DESCRIPTION_MAX_LENGTH ||
+                    (fixedAssetDescriptionEditor.reasonRequired && reason.length < 5) ||
+                    updateFixedAssetDescriptionMutation.isPending
+                  ) {
+                    return;
+                  }
+                  updateFixedAssetDescriptionMutation.mutate({
+                    ...fixedAssetDescriptionEditor.target,
+                    description,
+                    applyToLine: fixedAssetDescriptionEditor.applyToLine,
+                    ...(reason ? { reason } : {}),
+                  });
+                }}
+              >
+                <fieldset
+                  className="space-y-4"
+                  disabled={updateFixedAssetDescriptionMutation.isPending}
+                >
+                  <div className="space-y-2">
+                    <Label htmlFor="receipt-fixed-asset-description">
+                      Descripción del activo
+                    </Label>
+                    <Textarea
+                      id="receipt-fixed-asset-description"
+                      value={fixedAssetDescriptionEditor.description}
+                      maxLength={ARTICLE_DESCRIPTION_MAX_LENGTH}
+                      required
+                      onChange={event =>
+                        setFixedAssetDescriptionEditor({
+                          ...fixedAssetDescriptionEditor,
+                          description: event.currentTarget.value,
+                        })
+                      }
+                    />
+                  </div>
+                  {fixedAssetDescriptionEditor.canApplyToLine ? (
+                    <div className="flex items-start gap-2">
+                      <Checkbox
+                        id="receipt-fixed-asset-description-apply-line"
+                        checked={fixedAssetDescriptionEditor.applyToLine}
+                        onCheckedChange={checked =>
+                          setFixedAssetDescriptionEditor({
+                            ...fixedAssetDescriptionEditor,
+                            applyToLine: checked === true,
+                          })
+                        }
+                      />
+                      <Label
+                        className="leading-5"
+                        htmlFor="receipt-fixed-asset-description-apply-line"
+                      >
+                        Aplicar a todas las unidades editables de esta línea
+                      </Label>
+                    </div>
+                  ) : null}
+                  {fixedAssetDescriptionEditor.reasonRequired ? (
+                    <div className="space-y-2">
+                      <Label htmlFor="receipt-fixed-asset-description-reason">
+                        Motivo de la corrección
+                      </Label>
+                      <Textarea
+                        id="receipt-fixed-asset-description-reason"
+                        value={fixedAssetDescriptionEditor.reason}
+                        minLength={5}
+                        maxLength={1000}
+                        required
+                        placeholder="Describa por qué cambia la descripción."
+                        onChange={event =>
+                          setFixedAssetDescriptionEditor({
+                            ...fixedAssetDescriptionEditor,
+                            reason: event.currentTarget.value,
+                          })
+                        }
+                      />
+                    </div>
+                  ) : null}
+                </fieldset>
+                {updateFixedAssetDescriptionMutation.error ? (
+                  <p role="alert" className="text-sm text-destructive">
+                    {updateFixedAssetDescriptionMutation.error.message}
+                  </p>
+                ) : null}
+                <DialogFooter>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={updateFixedAssetDescriptionMutation.isPending}
+                    onClick={() => setFixedAssetDescriptionEditor(null)}
+                  >
+                    Cancelar
+                  </Button>
+                  <Button
+                    type="submit"
+                    className="gap-2"
+                    disabled={
+                      updateFixedAssetDescriptionMutation.isPending ||
+                      !fixedAssetDescriptionEditor.description.trim() ||
+                      (fixedAssetDescriptionEditor.reasonRequired &&
+                        fixedAssetDescriptionEditor.reason.trim().length < 5)
+                    }
+                  >
+                    {updateFixedAssetDescriptionMutation.isPending ? (
+                      <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+                    ) : null}
+                    Guardar descripción
+                  </Button>
+                </DialogFooter>
+              </form>
             ) : null}
           </DialogContent>
         </Dialog>

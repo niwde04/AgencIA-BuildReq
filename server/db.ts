@@ -13546,6 +13546,12 @@ export async function registerReceipt(
           });
         }
         receivedAssetsInBatch.set(source.id, claimed + quantity);
+        if (article) {
+          item.itemName = article.description;
+          if (item.fixedAssetSapItemCode === article.itemCode) {
+            item.fixedAssetName = article.description;
+          }
+        }
       }
       if (await isNonInventoryPurchaseOrderItem(item)) continue;
       if (!item.warehouseId) {
@@ -25196,6 +25202,483 @@ function listFixedAssetLineArticles(
       eq(sapCatalog.isActive, true)
     ))
     .orderBy(asc(sapCatalog.id));
+}
+
+type FixedAssetDescriptionDatabase = Pick<
+  NonNullable<Awaited<ReturnType<typeof getDb>>>,
+  "select"
+>;
+
+function canEditReceiptAssetDescription(
+  receiptStatus: string,
+  invoiceStatus?: string
+) {
+  if (receiptStatus === "borrador") {
+    return !invoiceStatus || invoiceStatus === "borrador";
+  }
+  return (
+    ["parcial", "completa", "cierre_incompleto"].includes(receiptStatus) &&
+    invoiceStatus === "rechazada"
+  );
+}
+
+function selectReceiptAssetDescriptionTargets(
+  db: FixedAssetDescriptionDatabase,
+  params: {
+    receiptId: number;
+    purchaseOrderId: number;
+    projectId: number;
+    itemId?: number;
+    sourceItemId?: number;
+  }
+) {
+  return db
+    .select({
+      item: receiptItems,
+      article: sapCatalog,
+      invoiceItem: {
+        id: invoiceItems.id,
+        invoiceId: invoiceItems.invoiceId,
+        purchaseOrderItemId: invoiceItems.purchaseOrderItemId,
+        itemName: invoiceItems.itemName,
+        fixedAssetSapItemCode: invoiceItems.fixedAssetSapItemCode,
+        fixedAssetName: invoiceItems.fixedAssetName,
+      },
+    })
+    .from(receiptItems)
+    .innerJoin(
+      purchaseOrderItems,
+      eq(purchaseOrderItems.id, receiptItems.sourceItemId)
+    )
+    .innerJoin(
+      sapCatalog,
+      and(
+        eq(sapCatalog.itemCode, receiptItems.sapItemCode),
+        or(
+          eq(
+            sapCatalog.fixedAssetSourcePurchaseOrderItemId,
+            purchaseOrderItems.id
+          ),
+          and(
+            isNull(sapCatalog.fixedAssetSourcePurchaseOrderItemId),
+            eq(sapCatalog.id, purchaseOrderItems.fixedAssetArticleId)
+          )
+        ),
+        or(
+          isNull(sapCatalog.fixedAssetSourcePurchaseOrderId),
+          eq(sapCatalog.fixedAssetSourcePurchaseOrderId, params.purchaseOrderId)
+        ),
+        or(
+          isNull(sapCatalog.projectId),
+          eq(sapCatalog.projectId, params.projectId)
+        ),
+        eq(sapCatalog.tipoArticulo, 3),
+        eq(sapCatalog.isActive, true)
+      )
+    )
+    .leftJoin(invoiceItems, eq(invoiceItems.receiptItemId, receiptItems.id))
+    .where(
+      and(
+        eq(receiptItems.receiptId, params.receiptId),
+        eq(purchaseOrderItems.purchaseOrderId, params.purchaseOrderId),
+        eq(receiptItems.isFixedAsset, true),
+        eq(receiptItems.quantityReceived, "1"),
+        params.itemId ? eq(receiptItems.id, params.itemId) : undefined,
+        params.sourceItemId
+          ? eq(receiptItems.sourceItemId, params.sourceItemId)
+          : undefined
+      )
+    )
+    .orderBy(asc(sapCatalog.id), asc(receiptItems.id));
+}
+
+type ReceiptAssetDescriptionTarget = Awaited<
+  ReturnType<typeof selectReceiptAssetDescriptionTargets>
+>[number];
+
+function isReceiptAssetDescriptionTarget(
+  target: ReceiptAssetDescriptionTarget,
+  invoiceId?: number
+) {
+  const serial = target.item.assetDetails[0]?.serialNumber
+    ?.trim()
+    .toUpperCase();
+  return (
+    target.item.assetDetails.length <= 1 &&
+    (target.item.receivedArticleId === null ||
+      target.item.receivedArticleId === target.article.id) &&
+    (!serial ||
+      serial === target.article.fixedAssetSerialNumber?.trim().toUpperCase()) &&
+    (invoiceId
+      ? target.invoiceItem?.invoiceId === invoiceId &&
+        (target.invoiceItem.purchaseOrderItemId === null ||
+          target.invoiceItem.purchaseOrderItemId === target.item.sourceItemId)
+      : !target.invoiceItem)
+  );
+}
+
+async function isQualityOnlyAssetCorrection(
+  db: Pick<NonNullable<Awaited<ReturnType<typeof getDb>>>, "execute">,
+  invoiceId: number
+) {
+  const result = await db.execute(sql`
+    select private.invoice_quality_reversal_active(${invoiceId}) as active
+  `);
+  return result.rows[0]?.active === true;
+}
+
+export async function getEditableReceiptAssetDescriptionIds(
+  detail: NonNullable<Awaited<ReturnType<typeof getReceiptById>>>
+) {
+  const { receipt, invoice, purchaseOrder } = detail;
+  if (
+    receipt.sourceType !== "purchase_order" ||
+    !receipt.projectId ||
+    purchaseOrder?.projectId !== receipt.projectId ||
+    (receipt.status === "borrador" && purchaseOrder.status === "anulada") ||
+    !canEditReceiptAssetDescription(receipt.status, invoice?.status) ||
+    (invoice &&
+      (invoice.purchaseOrderId !== receipt.sourceId ||
+        invoice.projectId !== receipt.projectId)) ||
+    !detail.items.some(item => item.isFixedAsset)
+  )
+    return [];
+  const db = await getDb();
+  if (
+    !db ||
+    (invoice &&
+      (await hasInvoiceQualityReversal(db)) &&
+      (await isQualityOnlyAssetCorrection(db, invoice.id)))
+  )
+    return [];
+
+  const targets = await selectReceiptAssetDescriptionTargets(db, {
+    receiptId: receipt.id,
+    purchaseOrderId: receipt.sourceId,
+    projectId: receipt.projectId,
+  });
+  return targets
+    .filter(target => isReceiptAssetDescriptionTarget(target, invoice?.id))
+    .map(target => target.item.id);
+}
+
+type FixedAssetDescriptionChange = {
+  description: string;
+  applyToLine?: boolean;
+  reason?: string;
+  actorId: number;
+  projectId?: number | null;
+  allowedProjectIds?: number[];
+} & (
+  | { scope: "purchase_order"; purchaseOrderId: number; articleId: number }
+  | { scope: "receipt"; receiptId: number; receiptItemId: number }
+);
+
+export async function updateReceiptFixedAssetDescription(
+  params: FixedAssetDescriptionChange
+) {
+  const description = normalizeArticleDescription(params.description);
+  if (
+    description.length > 500 ||
+    !description.replace(
+      /\bACTIVO\s+FIJO\s+TEMPORAL\b|[\s.,:;/()_-]+/g,
+      ""
+    )
+  ) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: "Ingrese la descripción real del activo fijo",
+    });
+  }
+  const reason = params.reason?.trim();
+  const db = await getDb();
+  if (!db) throw new Error("DB not available");
+  const qualityReversalAvailable =
+    params.scope === "receipt" && (await hasInvoiceQualityReversal(db));
+
+  function assertProject(projectId: number | null) {
+    if (
+      projectId === null ||
+      (params.projectId !== undefined && params.projectId !== projectId) ||
+      (params.allowedProjectIds &&
+        !params.allowedProjectIds.includes(projectId))
+    ) {
+      throw new TRPCError({
+        code: "FORBIDDEN",
+        message: "No tiene acceso a activos fijos de este proyecto",
+      });
+    }
+  }
+
+  return db.transaction(async tx => {
+    const now = new Date();
+    if (params.scope === "purchase_order") {
+      const [source] = await tx
+        .select({
+          id: purchaseOrderItems.id,
+          projectId: purchaseOrders.projectId,
+        })
+        .from(purchaseOrderItems)
+        .innerJoin(
+          purchaseOrders,
+          eq(purchaseOrders.id, purchaseOrderItems.purchaseOrderId)
+        )
+        .innerJoin(
+          sapCatalog,
+          and(
+            eq(sapCatalog.id, params.articleId),
+            or(
+              eq(
+                sapCatalog.fixedAssetSourcePurchaseOrderItemId,
+                purchaseOrderItems.id
+              ),
+              and(
+                isNull(sapCatalog.fixedAssetSourcePurchaseOrderItemId),
+                eq(sapCatalog.id, purchaseOrderItems.fixedAssetArticleId)
+              )
+            )
+          )
+        )
+        .where(eq(purchaseOrders.id, params.purchaseOrderId));
+      if (!source) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "El activo no pertenece a esta orden de compra",
+        });
+      }
+      assertProject(source.projectId);
+      const line = await assertFixedAssetPurchaseOrderUnlocked(tx, {
+        purchaseOrderItemId: source.id,
+        receiptTracking: true,
+      });
+      if (!line || line.purchaseOrderId !== params.purchaseOrderId) {
+        throw new TRPCError({
+          code: "CONFLICT",
+          message: "La línea ya no pertenece a esta orden de compra",
+        });
+      }
+      assertProject(line.projectId);
+      const counts = await getFixedAssetLineUnitCounts(tx, line);
+      const pending = (await listFixedAssetLineArticles(tx, line).for("update"))
+        .slice(counts.received)
+        .filter(
+          article =>
+            article.tipoArticulo === 3 &&
+            (article.projectId === null ||
+              article.projectId === line.projectId) &&
+            (article.fixedAssetSourcePurchaseOrderId === null ||
+              article.fixedAssetSourcePurchaseOrderId ===
+                line.purchaseOrderId) &&
+            (article.fixedAssetSourcePurchaseOrderItemId === null ||
+              article.fixedAssetSourcePurchaseOrderItemId === line.id)
+        );
+      if (!pending.some(article => article.id === params.articleId)) {
+        throw new TRPCError({
+          code: "CONFLICT",
+          message: "El activo ya se recibió o dejó de pertenecer a esta orden",
+        });
+      }
+      const articles = params.applyToLine
+        ? pending
+        : pending.filter(article => article.id === params.articleId);
+      const changed = articles.filter(
+        article => article.description !== description
+      );
+      if (changed.length) {
+        await tx
+          .update(sapCatalog)
+          .set({ description, updatedAt: now, updatedById: params.actorId })
+          .where(
+            inArray(
+              sapCatalog.id,
+              changed.map(article => article.id)
+            )
+          );
+        await tx.insert(purchaseOrderAuditLogs).values(
+          changed.map(article => ({
+            purchaseOrderId: line.purchaseOrderId,
+            purchaseOrderItemId: line.id,
+            action: "corregir_descripcion_activo_fijo",
+            field: "description",
+            oldValue: article.description,
+            newValue: description,
+            changedById: params.actorId,
+            note: [article.itemCode, reason].filter(Boolean).join(" · "),
+          }))
+        );
+      }
+      return {
+        articleIds: articles.map(article => article.id),
+        receiptItemIds: [],
+      };
+    }
+
+    // Corrections that void a receipt also lock its invoice first.
+    const [invoice] = await tx
+      .select()
+      .from(invoices)
+      .where(eq(invoices.receiptId, params.receiptId))
+      .for("update");
+    const [receipt] = await tx
+      .select()
+      .from(receipts)
+      .where(eq(receipts.id, params.receiptId))
+      .for("update");
+    if (
+      !receipt ||
+      receipt.sourceType !== "purchase_order" ||
+      receipt.projectId === null
+    ) {
+      throw new TRPCError({
+        code: "NOT_FOUND",
+        message: "Recepción de compra no encontrada",
+      });
+    }
+    assertProject(receipt.projectId);
+    const [order] = await tx
+      .select({
+        projectId: purchaseOrders.projectId,
+        status: purchaseOrders.status,
+      })
+      .from(purchaseOrders)
+      .where(eq(purchaseOrders.id, receipt.sourceId));
+    if (
+      order?.projectId !== receipt.projectId ||
+      (receipt.status === "borrador" && order.status === "anulada") ||
+      !canEditReceiptAssetDescription(receipt.status, invoice?.status) ||
+      (invoice &&
+        (invoice.purchaseOrderId !== receipt.sourceId ||
+          invoice.projectId !== receipt.projectId ||
+          (qualityReversalAvailable &&
+            (await isQualityOnlyAssetCorrection(tx, invoice.id)))))
+    ) {
+      throw new TRPCError({
+        code: "CONFLICT",
+        message:
+          "La descripción solo se puede editar en un borrador vigente o antes de reenviar una factura rechazada",
+      });
+    }
+    if (receipt.status !== "borrador" && (reason?.length ?? 0) < 5) {
+      throw new TRPCError({
+        code: "BAD_REQUEST",
+        message: "Ingrese un motivo de al menos 5 caracteres",
+      });
+    }
+    const [selectedItem] = await tx
+      .select({ sourceItemId: receiptItems.sourceItemId })
+      .from(receiptItems)
+      .where(
+        and(
+          eq(receiptItems.receiptId, receipt.id),
+          eq(receiptItems.id, params.receiptItemId)
+        )
+      );
+    if (!selectedItem?.sourceItemId) {
+      throw new TRPCError({
+        code: "NOT_FOUND",
+        message: "La línea no pertenece a esta recepción de activos fijos",
+      });
+    }
+    const targets = (
+      await selectReceiptAssetDescriptionTargets(tx, {
+        receiptId: receipt.id,
+        purchaseOrderId: receipt.sourceId,
+        projectId: receipt.projectId,
+        itemId: params.applyToLine ? undefined : params.receiptItemId,
+        sourceItemId: selectedItem.sourceItemId,
+      }).for("update", { of: [receiptItems, sapCatalog] })
+    ).filter(target => isReceiptAssetDescriptionTarget(target, invoice?.id));
+    if (
+      !targets.some(target => target.item.id === params.receiptItemId) ||
+      new Set(targets.map(target => target.article.id)).size !== targets.length
+    ) {
+      throw new TRPCError({
+        code: "CONFLICT",
+        message:
+          "No se pudo identificar la ficha de cada unidad de esta recepción",
+      });
+    }
+
+    const changedArticleIds = targets
+      .filter(target => target.article.description !== description)
+      .map(target => target.article.id);
+    if (changedArticleIds.length) {
+      await tx
+        .update(sapCatalog)
+        .set({ description, updatedAt: now, updatedById: params.actorId })
+        .where(inArray(sapCatalog.id, changedArticleIds));
+    }
+    const auditRows: (typeof purchaseOrderAuditLogs.$inferInsert)[] = [];
+    for (const { item, article, invoiceItem } of targets) {
+      const receiptIsAssetDestination =
+        item.fixedAssetSapItemCode === article.itemCode;
+      const invoiceIsAssetDestination =
+        invoiceItem?.fixedAssetSapItemCode === article.itemCode;
+      const receiptChanged =
+        item.itemName !== description ||
+        (receiptIsAssetDestination && item.fixedAssetName !== description);
+      const invoiceChanged =
+        invoiceItem &&
+        (invoiceItem.itemName !== description ||
+          (invoiceIsAssetDestination &&
+            invoiceItem.fixedAssetName !== description));
+      if (receiptChanged) {
+        await tx
+          .update(receiptItems)
+          .set({
+            itemName: description,
+            ...(receiptIsAssetDestination
+              ? { fixedAssetName: description }
+              : {}),
+          })
+          .where(eq(receiptItems.id, item.id));
+      }
+      if (invoiceChanged) {
+        await tx
+          .update(invoiceItems)
+          .set({
+            itemName: description,
+            ...(invoiceIsAssetDestination
+              ? { fixedAssetName: description }
+              : {}),
+          })
+          .where(eq(invoiceItems.id, invoiceItem.id));
+      }
+      if (
+        receiptChanged ||
+        invoiceChanged ||
+        article.description !== description
+      ) {
+        auditRows.push({
+          purchaseOrderId: receipt.sourceId,
+          purchaseOrderItemId: item.sourceItemId,
+          action: "corregir_descripcion_activo_fijo",
+          field: "description",
+          oldValue: receiptChanged
+            ? item.itemName
+            : invoiceChanged
+              ? invoiceItem.itemName
+              : article.description,
+          newValue: description,
+          changedById: params.actorId,
+          note: [
+            article.itemCode,
+            receipt.receiptNumber,
+            invoice?.invoiceDocumentNumber,
+            reason,
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        });
+      }
+    }
+    if (auditRows.length)
+      await tx.insert(purchaseOrderAuditLogs).values(auditRows);
+    return {
+      articleIds: targets.map(target => target.article.id),
+      receiptItemIds: targets.map(target => target.item.id),
+    };
+  });
 }
 
 export async function savePurchaseOrderFixedAssetDraftLine(params: {

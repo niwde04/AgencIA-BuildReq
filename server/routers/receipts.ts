@@ -24,6 +24,7 @@ import {
   ASSET_CONDITION_VALUES,
   normalizeFixedAssetDetails,
 } from "@shared/fixed-assets";
+import { ARTICLE_DESCRIPTION_MAX_LENGTH } from "@shared/article-descriptions";
 import {
   parsePurchaseOrderAdditionalTaxCodes,
   parsePurchaseOrderTaxBreakdown,
@@ -207,6 +208,12 @@ const fixedAssetDetailSchema = z.object({
   motorSeries: z.string().trim().max(120).nullish(),
   plateOrCode: z.string().trim().max(120).nullish(),
 });
+
+const fixedAssetDescriptionFields = {
+  description: z.string().trim().min(1).max(ARTICLE_DESCRIPTION_MAX_LENGTH),
+  applyToLine: z.boolean().optional(),
+  reason: z.string().trim().max(1000).optional(),
+};
 
 type ReceiptLineTargetFields = {
   targetType: "subproyecto" | "activo_fijo" | null;
@@ -856,7 +863,46 @@ export const receiptsRouter = router({
       if (detail.receipt.projectId) {
         assertProjectScopedAccess(ctx.user, detail.receipt.projectId);
       }
-      return detail;
+      const editableIds = new Set(canAccessReceipts(ctx.user)
+        ? await db.getEditableReceiptAssetDescriptionIds(detail)
+        : []);
+      return {
+        ...detail,
+        canCorrectFixedAssetDescription: editableIds.size > 0,
+        items: detail.items.map(item => ({
+          ...item,
+          canCorrectFixedAssetDescription: editableIds.has(item.id),
+        })),
+      };
+    }),
+
+  updateFixedAssetDescription: protectedProcedure
+    .input(z.discriminatedUnion("scope", [
+      z.object({
+        scope: z.literal("purchase_order"),
+        purchaseOrderId: z.number().int().positive(),
+        articleId: z.number().int().positive(),
+        ...fixedAssetDescriptionFields,
+      }),
+      z.object({
+        scope: z.literal("receipt"),
+        receiptId: z.number().int().positive(),
+        receiptItemId: z.number().int().positive(),
+        ...fixedAssetDescriptionFields,
+      }),
+    ]))
+    .mutation(({ ctx, input }) => {
+      if (!canAccessReceipts(ctx.user)) {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "No tiene permisos para corregir activos en Recepciones",
+        });
+      }
+      return db.updateReceiptFixedAssetDescription({
+        ...input,
+        actorId: ctx.user.id,
+        allowedProjectIds: getProjectScopeIds(ctx.user),
+      });
     }),
 
   lookupFiscalDocumentRange: protectedProcedure
