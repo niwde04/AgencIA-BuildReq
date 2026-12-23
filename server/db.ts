@@ -3249,9 +3249,15 @@ export async function listProjectStockForItems(params: {
   });
 }
 
+type WarehouseStockUnitBalance = {
+  unit: string | null;
+  quantity: string;
+};
+
 export async function listVisibleWarehouseStockForItems(params: {
   warehouseIds: number[];
   hideQuantities?: boolean;
+  includeUnitBreakdown?: boolean;
   items: Array<{
     id: number;
     sapItemCode?: string | null;
@@ -3381,13 +3387,35 @@ export async function listVisibleWarehouseStockForItems(params: {
       projectCode: string | null;
       projectName: string | null;
       quantity: string;
+      unitBreakdown?: WarehouseStockUnitBalance[];
       storageLocations?: Array<{
         storageLocation: string | null;
         label: string;
         quantity: string;
+        unitBreakdown?: WarehouseStockUnitBalance[];
       }>;
     }>
   >();
+
+  function addUnitBreakdown(
+    previous: WarehouseStockUnitBalance[] = [],
+    row: { unit: string | null; quantity: string }
+  ) {
+    if (!params.includeUnitBreakdown) return {};
+    const unit = normalizeInventoryUnitValue(row.unit);
+    const current = previous.find(balance => balance.unit === unit);
+    const quantity = toDecimalString(
+      parseDecimal(current?.quantity) + parseDecimal(row.quantity)
+    );
+    return {
+      unitBreakdown: [
+        ...previous.filter(balance => balance.unit !== unit),
+        { unit, quantity },
+      ].sort((left, right) =>
+        (left.unit ?? "").localeCompare(right.unit ?? "")
+      ),
+    };
+  }
 
   for (const item of params.items) {
     const sapItemCode = item.sapItemCode?.trim() || null;
@@ -3422,6 +3450,9 @@ export async function listVisibleWarehouseStockForItems(params: {
         projectCode: projects.code,
         projectName: projects.name,
         storageLocation: inventoryItems.storageLocation,
+        unit: params.includeUnitBreakdown
+          ? inventoryItems.unit
+          : sql<string | null>`null`,
         quantity: sql<string>`coalesce(sum(${inventoryItems.currentStock}), 0)`,
       })
       .from(inventoryItems)
@@ -3437,7 +3468,8 @@ export async function listVisibleWarehouseStockForItems(params: {
         inventoryItems.projectId,
         projects.code,
         projects.name,
-        inventoryItems.storageLocation
+        inventoryItems.storageLocation,
+        ...(params.includeUnitBreakdown ? [inventoryItems.unit] : [])
       )
       .orderBy(asc(projects.code), asc(warehouses.displayName));
 
@@ -3445,7 +3477,14 @@ export async function listVisibleWarehouseStockForItems(params: {
       Array.from(visibleWarehouseOptionsByScope.entries()).map(
         ([scopeKey, option]) => [
           scopeKey,
-          { ...option, quantity: "0.00", storageLocations: [] },
+          {
+            ...option,
+            quantity: "0.00",
+            ...(params.includeUnitBreakdown
+              ? { unitBreakdown: [] as WarehouseStockUnitBalance[] }
+              : {}),
+            storageLocations: [],
+          },
         ]
       )
     );
@@ -3453,7 +3492,12 @@ export async function listVisibleWarehouseStockForItems(params: {
       string,
       Map<
         string,
-        { storageLocation: string | null; label: string; quantity: string }
+        {
+          storageLocation: string | null;
+          label: string;
+          quantity: string;
+          unitBreakdown?: WarehouseStockUnitBalance[];
+        }
       >
     >();
 
@@ -3480,6 +3524,7 @@ export async function listVisibleWarehouseStockForItems(params: {
         projectCode: isUnclassifiedStock ? null : row.projectCode,
         projectName: isUnclassifiedStock ? "Por clasificar" : row.projectName,
         quantity: toDecimalString(nextQuantity),
+        ...addUnitBreakdown(existing?.unitBreakdown, row),
         storageLocations: existing?.storageLocations ?? [],
       });
 
@@ -3496,6 +3541,7 @@ export async function listVisibleWarehouseStockForItems(params: {
         quantity: toDecimalString(
           parseDecimal(currentLocation?.quantity) + parseDecimal(row.quantity)
         ),
+        ...addUnitBreakdown(currentLocation?.unitBreakdown, row),
       });
       storageLocationsByScope.set(scopeKey, scopeStorageLocations);
     }

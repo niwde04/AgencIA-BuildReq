@@ -222,6 +222,7 @@ export const inventoryRouter = router({
     .input(
       z.object({
         includeQuantities: z.boolean().optional(),
+        includeUnitBreakdown: z.boolean().optional(),
         items: z
           .array(
             z.object({
@@ -275,6 +276,9 @@ export const inventoryRouter = router({
       return db.listVisibleWarehouseStockForItems({
         warehouseIds: visibleWarehouses.map(warehouse => Number(warehouse.id)),
         hideQuantities,
+        ...(input.includeUnitBreakdown && !hideQuantities
+          ? { includeUnitBreakdown: true }
+          : {}),
         items: input.items,
       });
     }),

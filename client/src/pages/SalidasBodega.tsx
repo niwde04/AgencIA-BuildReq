@@ -53,6 +53,7 @@ import { toast } from "sonner";
 import { getPrintLogoMarkup, printWindowWhenReady } from "@/lib/print-logo";
 import { getReadablePrintStyles } from "@/lib/readable-print-styles";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import { normalizeInventoryUnitValue, normalizeUnitValue } from "@shared/units";
 
 const PAGE_SIZE = 50;
 
@@ -431,6 +432,110 @@ function QuantityPill({
       {unit ? ` ${unit}` : ""}
     </span>
   );
+}
+
+type StockUnitBalance = { unit: string | null; quantity: string };
+type StockBalance = {
+  quantity?: string | number;
+  unitBreakdown?: StockUnitBalance[];
+};
+
+function combineStockBalances(
+  scopes: Array<StockBalance | undefined>
+): StockBalance {
+  const quantitiesByUnit = new Map<string | null, number>();
+  let quantity = 0;
+  let hasMissingBreakdown = false;
+
+  for (const scope of scopes) {
+    const scopeQuantity = parseQuantity(scope?.quantity);
+    quantity += scopeQuantity;
+    if (scopeQuantity > 0 && !scope?.unitBreakdown?.length) {
+      hasMissingBreakdown = true;
+    }
+    for (const balance of scope?.unitBreakdown ?? []) {
+      const unit = normalizeInventoryUnitValue(balance.unit);
+      quantitiesByUnit.set(
+        unit,
+        (quantitiesByUnit.get(unit) ?? 0) + parseQuantity(balance.quantity)
+      );
+    }
+  }
+
+  return {
+    quantity,
+    unitBreakdown: hasMissingBreakdown
+      ? undefined
+      : Array.from(quantitiesByUnit, ([unit, total]) => ({
+          unit,
+          quantity: total.toFixed(2),
+        })),
+  };
+}
+
+function StockBalanceDisplay({
+  stock,
+  referenceUnit,
+  label,
+  tone,
+}: {
+  stock: StockBalance | undefined;
+  referenceUnit: string | null | undefined;
+  label?: string;
+  tone?: "available" | "neutral" | "danger";
+}) {
+  const balances = (stock?.unitBreakdown ?? []).filter(
+    balance => parseQuantity(balance.quantity) > 0
+  );
+
+  if (balances.length === 0 && parseQuantity(stock?.quantity) > 0) {
+    return <span className="text-[11px] text-muted-foreground">Sin unidad</span>;
+  }
+
+  return (
+    <span className="inline-flex flex-wrap justify-end gap-1">
+      {(balances.length ? balances : [{ unit: referenceUnit, quantity: "0" }]).map(
+        ({ unit, quantity }) =>
+          label !== undefined ? (
+            <QuantityPill
+              key={unit ?? ""}
+              value={quantity}
+              unit={unit ?? (balances.length ? "sin unidad" : null)}
+              label={label}
+              tone={tone ?? (balances.length ? "available" : "neutral")}
+            />
+          ) : (
+            <span key={unit ?? ""} className="whitespace-nowrap">
+              {formatQuantity(quantity)}
+              {unit ? ` ${unit}` : balances.length ? " sin unidad" : ""}
+            </span>
+          )
+      )}
+    </span>
+  );
+}
+
+function getConflictingStockUnits(
+  stock: StockBalance | undefined,
+  requestUnit: string | null | undefined
+) {
+  const requestedUnit = normalizeUnitValue(
+    normalizeInventoryUnitValue(requestUnit)
+  );
+  const conflicting = new Set<string>();
+  if (requestedUnit) {
+    for (const balance of stock?.unitBreakdown ?? []) {
+      const unit = normalizeUnitValue(normalizeInventoryUnitValue(balance.unit));
+      if (
+        unit &&
+        unit !== requestedUnit &&
+        parseQuantity(balance.quantity) > 0
+      ) {
+        conflicting.add(unit);
+      }
+    }
+  }
+  return Array.from(conflicting);
 }
 
 function getDeliveryScopeKey(
@@ -1225,6 +1330,7 @@ export default function SalidasBodega() {
     trpc.inventory.visibleWarehouseStockForItems.useQuery(
       {
         includeQuantities: true,
+        includeUnitBreakdown: true,
         items: deliveryStockItems,
       },
       {
@@ -1296,16 +1402,14 @@ export default function SalidasBodega() {
     },
     [deliveryScopeStockByItemId, isDeliveryScopeBlocked]
   );
-  const getDeliveryScopeStockQuantity = useCallback(
-    (item: any, projectId: number, warehouseId: number) => {
-      if (!projectId || !warehouseId) return 0;
-      const scope = deliveryScopeStockByItemId
-        .get(item.id)
-        ?.get(getDeliveryScopeKey(projectId, warehouseId));
-      return Number(scope?.quantity ?? 0);
-    },
-    [deliveryScopeStockByItemId]
-  );
+  const getDeliveryScopeStock = (
+    itemId: number,
+    projectId: number,
+    warehouseId: number
+  ): StockBalance | undefined =>
+    deliveryScopeStockByItemId
+      .get(itemId)
+      ?.get(getDeliveryScopeKey(projectId, warehouseId));
   const getDeliveryStorageLocationOptions = useCallback(
     (item: any, projectId: number, warehouseId: number) => {
       if (!projectId || !warehouseId) return [];
@@ -3771,7 +3875,7 @@ export default function SalidasBodega() {
                             Ya despachado
                           </th>
                           <th className="w-[104px] px-2 py-3 text-right text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                            Disponible
+                            Disponible en origen
                           </th>
                           <th className="w-[350px] px-2 py-3 text-left text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                             Origen
@@ -3783,7 +3887,7 @@ export default function SalidasBodega() {
                             Despachar
                           </th>
                           <th className="w-[86px] px-2 py-3 text-right text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                            Saldo
+                            Pendiente requisición
                           </th>
                         </tr>
                       </thead>
@@ -3814,11 +3918,8 @@ export default function SalidasBodega() {
                             );
                           const pendingQuantity =
                             getDeliveryPendingQuantity(item);
-                          const quantity = Number(
-                            deliveryQuantityByItemId[item.id] ?? 0
-                          );
-                          const balanceQuantity = Math.max(
-                            pendingQuantity - quantity,
+                          const requestPendingQuantity = Math.max(
+                            requestedQuantity - alreadyDispatched,
                             0
                           );
                           const warehouseOptions =
@@ -3883,12 +3984,33 @@ export default function SalidasBodega() {
                                 Number(project.id) ===
                                 selectedDestinationProjectId
                             );
-                          const destinationStockQuantity =
-                            getDeliveryScopeStockQuantity(
-                              item,
-                              selectedDestinationProjectId,
-                              selectedDestinationWarehouseId
-                            );
+                          const originStock = selectedWarehouseBlocked
+                            ? undefined
+                            : selectedStorageLocationValue
+                              ? storageLocationOptions.find(
+                                  (location: any) =>
+                                    encodeStorageLocationValue(
+                                      location.storageLocation
+                                    ) === selectedStorageLocationValue
+                                )
+                              : getDeliveryScopeStock(
+                                  item.id,
+                                  selectedProjectId,
+                                  selectedWarehouseId
+                                );
+                          const destinationStock = getDeliveryScopeStock(
+                            item.id,
+                            selectedDestinationProjectId,
+                            selectedDestinationWarehouseId
+                          );
+                          const originConflicts = getConflictingStockUnits(
+                            originStock,
+                            item.unit
+                          );
+                          const destinationConflicts = getConflictingStockUnits(
+                            destinationStock,
+                            item.unit
+                          );
                           const canDeliver =
                             pendingQuantity > 0 &&
                             Boolean(selectedStorageLocationValue) &&
@@ -3913,6 +4035,26 @@ export default function SalidasBodega() {
                                     Pendiente de código SAP
                                   </p>
                                 ) : null}
+                                {originConflicts.length ||
+                                destinationConflicts.length ? (
+                                  <div className="mt-2 space-y-1 text-xs">
+                                    <Badge
+                                      variant="outline"
+                                      className="border-amber-300 text-amber-800 dark:text-amber-300"
+                                    >
+                                      Unidades distintas
+                                    </Badge>
+                                    <p className="text-muted-foreground">
+                                      Requisición en {item.unit}.
+                                      {originConflicts.length
+                                        ? ` Origen en ${originConflicts.join(", ")}.`
+                                        : ""}
+                                      {destinationConflicts.length
+                                        ? ` Destino en ${destinationConflicts.join(", ")}.`
+                                        : ""}
+                                    </p>
+                                  </div>
+                                ) : null}
                               </td>
                               <td className="px-2 py-3 align-top">
                                 {renderDeliveryTargetSelector(item)}
@@ -3926,8 +4068,14 @@ export default function SalidasBodega() {
                                 {item.unit || ""}
                               </td>
                               <td className="px-2 py-3 text-right align-top font-medium">
-                                {formatQuantity(availableQuantity)}{" "}
-                                {item.unit || ""}
+                                {selectedProjectId && selectedWarehouseId ? (
+                                  <StockBalanceDisplay
+                                    stock={originStock}
+                                    referenceUnit={item.unit}
+                                  />
+                                ) : (
+                                  "—"
+                                )}
                               </td>
                               <td className="px-2 py-3 align-top">
                                 <div className="w-full max-w-[334px] space-y-2">
@@ -3979,16 +4127,22 @@ export default function SalidasBodega() {
                                                       warehouse
                                                     )}
                                                   </span>
-                                                  <QuantityPill
-                                                    value={warehouse.quantity}
-                                                    unit={item.unit}
-                                                    tone={
-                                                      Number(
-                                                        warehouse.quantity ?? 0
-                                                      ) > 0
-                                                        ? "available"
-                                                        : "neutral"
-                                                    }
+                                                  <StockBalanceDisplay
+                                                    stock={combineStockBalances(
+                                                      getDeliveryProjectOptions(
+                                                        item,
+                                                        Number(warehouse.warehouseId)
+                                                      ).filter(
+                                                        project =>
+                                                          !isDeliveryScopeBlocked(
+                                                            item,
+                                                            Number(project.projectId),
+                                                            Number(warehouse.warehouseId)
+                                                          )
+                                                      )
+                                                    )}
+                                                    referenceUnit={item.unit}
+                                                    label="Disp."
                                                   />
                                                 </span>
                                               </SelectItem>
@@ -4044,10 +4198,6 @@ export default function SalidasBodega() {
                                                 projectId,
                                                 selectedWarehouseId
                                               );
-                                            const quantityValue = Number(
-                                              project.quantity ?? 0
-                                            );
-
                                             return (
                                               <SelectItem
                                                 key={getDeliveryScopeKey(
@@ -4069,25 +4219,15 @@ export default function SalidasBodega() {
                                                       project
                                                     )}
                                                   </span>
-                                                  <QuantityPill
-                                                    value={
-                                                      blockedScope
-                                                        ? 0
-                                                        : project.quantity
-                                                    }
-                                                    unit={item.unit}
+                                                  <StockBalanceDisplay
+                                                    stock={blockedScope ? undefined : project}
+                                                    referenceUnit={item.unit}
                                                     label={
                                                       blockedScope
                                                         ? "Origen"
                                                         : "Disp."
                                                     }
-                                                    tone={
-                                                      blockedScope
-                                                        ? "danger"
-                                                        : quantityValue > 0
-                                                          ? "available"
-                                                          : "neutral"
-                                                    }
+                                                    tone={blockedScope ? "danger" : undefined}
                                                   />
                                                 </span>
                                               </SelectItem>
@@ -4153,9 +4293,10 @@ export default function SalidasBodega() {
                                                       location.storageLocation
                                                     )}
                                                   </span>
-                                                  <QuantityPill
-                                                    value={location.quantity}
-                                                    unit={item.unit}
+                                                  <StockBalanceDisplay
+                                                    stock={location}
+                                                    referenceUnit={item.unit}
+                                                    label="Disp."
                                                   />
                                                 </span>
                                               </SelectItem>
@@ -4166,7 +4307,7 @@ export default function SalidasBodega() {
                                     </Select>
                                   </div>
                                 </div>
-                                <p className="mt-1 max-w-[334px] truncate text-[10px] text-muted-foreground">
+                                <p className="mt-1 max-w-[334px] break-words text-[11px] text-muted-foreground">
                                   Origen:{" "}
                                   {selectedProjectOption
                                     ? getStockProjectLabel(
@@ -4187,11 +4328,17 @@ export default function SalidasBodega() {
                                         )
                                       )
                                     : "ubicación pendiente"}{" "}
-                                  · Disponible:{" "}
-                                  <span className="font-semibold text-emerald-700">
-                                    {formatQuantity(availableQuantity)}{" "}
-                                    {item.unit || ""}
-                                  </span>
+                                  {selectedProjectId && selectedWarehouseId ? (
+                                    <>
+                                      {" "}· Disponible en origen{" "}
+                                      <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                        <StockBalanceDisplay
+                                          stock={originStock}
+                                          referenceUnit={item.unit}
+                                        />
+                                      </span>
+                                    </>
+                                  ) : null}
                                 </p>
                               </td>
                               <td className="px-2 py-3 align-top">
@@ -4237,19 +4384,17 @@ export default function SalidasBodega() {
                                               const warehouseId = Number(
                                                 warehouse.id
                                               );
-                                              const warehouseStock =
+                                              const warehouseStock = combineStockBalances(
                                                 getDeliveryDestinationProjectOptions(
                                                   warehouseId
-                                                ).reduce(
-                                                  (sum: number, project: any) =>
-                                                    sum +
-                                                    getDeliveryScopeStockQuantity(
-                                                      item,
-                                                      Number(project.id),
-                                                      warehouseId
-                                                    ),
-                                                  0
-                                                );
+                                                ).map(project =>
+                                                  getDeliveryScopeStock(
+                                                    item.id,
+                                                    Number(project.id),
+                                                    warehouseId
+                                                  )
+                                                )
+                                              );
 
                                               return (
                                                 <SelectItem
@@ -4266,15 +4411,10 @@ export default function SalidasBodega() {
                                                         warehouse
                                                       )}
                                                     </span>
-                                                    <QuantityPill
-                                                      value={warehouseStock}
-                                                      unit={item.unit}
+                                                    <StockBalanceDisplay
+                                                      stock={warehouseStock}
+                                                      referenceUnit={item.unit}
                                                       label="Actual"
-                                                      tone={
-                                                        warehouseStock > 0
-                                                          ? "available"
-                                                          : "neutral"
-                                                      }
                                                     />
                                                   </span>
                                                 </SelectItem>
@@ -4330,9 +4470,9 @@ export default function SalidasBodega() {
                                               const projectId = Number(
                                                 project.id
                                               );
-                                              const stockQuantity =
-                                                getDeliveryScopeStockQuantity(
-                                                  item,
+                                              const projectStock =
+                                                getDeliveryScopeStock(
+                                                  item.id,
                                                   projectId,
                                                   selectedDestinationWarehouseId
                                                 );
@@ -4352,15 +4492,10 @@ export default function SalidasBodega() {
                                                         project
                                                       )}
                                                     </span>
-                                                    <QuantityPill
-                                                      value={stockQuantity}
-                                                      unit={item.unit}
+                                                    <StockBalanceDisplay
+                                                      stock={projectStock}
+                                                      referenceUnit={item.unit}
                                                       label="Actual"
-                                                      tone={
-                                                        stockQuantity > 0
-                                                          ? "available"
-                                                          : "neutral"
-                                                      }
                                                     />
                                                   </span>
                                                 </SelectItem>
@@ -4372,7 +4507,7 @@ export default function SalidasBodega() {
                                     </Select>
                                   </div>
                                 </div>
-                                <p className="mt-1 max-w-[334px] truncate text-[10px] text-muted-foreground">
+                                <p className="mt-1 max-w-[334px] break-words text-[11px] text-muted-foreground">
                                   Destino:{" "}
                                   {selectedDestinationProjectOption
                                     ? getProjectOptionLabel(
@@ -4385,11 +4520,17 @@ export default function SalidasBodega() {
                                         selectedDestinationWarehouseOption
                                       )
                                     : "almacén físico"}{" "}
-                                  · Existencia actual:{" "}
-                                  <span className="font-semibold text-emerald-700">
-                                    {formatQuantity(destinationStockQuantity)}{" "}
-                                    {item.unit || ""}
-                                  </span>
+                                  {selectedDestinationProjectId && selectedDestinationWarehouseId ? (
+                                    <>
+                                      {" "}· Saldo en destino{" "}
+                                      <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                        <StockBalanceDisplay
+                                          stock={destinationStock}
+                                          referenceUnit={item.unit}
+                                        />
+                                      </span>
+                                    </>
+                                  ) : null}
                                 </p>
                               </td>
                               <td className="px-2 py-3">
@@ -4420,14 +4561,9 @@ export default function SalidasBodega() {
                               </td>
                               <td className="px-2 py-3 text-right align-top">
                                 <p className="font-mono">
-                                  {formatQuantity(balanceQuantity)}{" "}
+                                  {formatQuantity(requestPendingQuantity)}{" "}
                                   {item.unit || ""}
                                 </p>
-                                {balanceQuantity > 0 ? (
-                                  <p className="text-[10px] text-muted-foreground">
-                                    Pendiente
-                                  </p>
-                                ) : null}
                               </td>
                             </tr>
                           );
